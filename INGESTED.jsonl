@@ -2,3 +2,6 @@
 {"at": "2026-12-16T10:30Z", "kind": "report", "outcome": "refused", "path": "inbox/gemini/2026-12-16-profile.md", "reason": "TL;DR before <details> must be at most 5 non-empty lines", "sha": "12ce9ce6ce7c7dfd1cd384b0e9f18185f1fa04f2"}
 {"at": "2026-12-16T10:30Z", "kind": "evidence", "outcome": "refused", "path": "inbox/gemini/2026-12-16-proof-vs-speed-review.md", "reason": "TL;DR before <details> must be at most 5 non-empty lines", "sha": "a5603bd1ed782a503cd54a092a8f1e0be95e54b6"}
 {"agent": "Muse", "at": "2026-12-16T10:30Z", "kind": "report", "outcome": "routed", "path": "inbox/muse/2026-12-16-profile.md", "sha": "d7cf7b8b8fcedbab0935aee141d695e045e0b61b", "target": "wiki", "to": "wiki:Inbox-Muse-2026-12-16-profile"}
+{"at": "2026-12-16T10:31Z", "outcome": "reset", "path": "inbox/gemini/2026-12-16-error-taxonomy-contracts.md", "reason": "TL;DR rule relaxed to advice (operator, 16 Dec)"}
+{"at": "2026-12-16T10:31Z", "outcome": "reset", "path": "inbox/gemini/2026-12-16-profile.md", "reason": "TL;DR rule relaxed to advice (operator, 16 Dec)"}
+{"at": "2026-12-16T10:31Z", "outcome": "reset", "path": "inbox/gemini/2026-12-16-proof-vs-speed-review.md", "reason": "TL;DR rule relaxed to advice (operator, 16 Dec)"}

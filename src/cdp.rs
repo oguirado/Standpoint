@@ -948,6 +948,18 @@ impl Port {
         )?;
         Ok(field(&reply, "/sessionId")?.to_owned())
     }
+
+    fn detach_page(&mut self, session: &str) -> Result<()> {
+        self.rpc(
+            "Target.detachFromTarget",
+            json!({"sessionId":session}),
+            false,
+        )
+        .map(|_| ())
+        // Even a pre-send deadline leaves the attachment outstanding.
+        .inspect_err(|_| self.valid = false)
+    }
+
     fn bind_target(&mut self, target: &str, root_only: bool) -> Result<()> {
         self.dialog = None;
         self.clear_owned_world();
@@ -1244,7 +1256,7 @@ impl Port {
                 tabs.event(event, &res["params"]);
             }
         }
-        if event == "Target.detachedFromTarget" {
+        if event == "Target.detachedFromTarget" && res.get("sessionId").is_none() {
             let id = res["params"]["sessionId"].as_str();
             if id.is_none_or(|id| Some(id) == self.session.as_deref()) {
                 require(self.owned && id.is_some(), "attachment_lost")?;
@@ -1278,13 +1290,18 @@ impl Port {
                 _ => {}
             }
         }
-        if res["sessionId"].as_str() == self.session.as_deref()
+        if self.session.is_some()
+            && res["sessionId"].as_str() == self.session.as_deref()
             && matches!(
                 res["method"].as_str(),
                 Some("Page.frameNavigated" | "Page.navigatedWithinDocument" | "Page.frameDetached")
             )
         {
-            if let Some(root) = &self.root_frame {
+            if let Some(root) = self
+                .root_frame
+                .as_ref()
+                .or_else(|| self.dialog.as_ref().map(|dialog| &dialog.frame))
+            {
                 let path = if res["method"] == "Page.frameNavigated" {
                     "/params/frame/id"
                 } else {
@@ -1526,6 +1543,7 @@ impl Port {
         let mut detached = false;
         let mut detach_confirmed = false;
         let mut closed = false;
+        let mut retired = false;
         let mut acknowledged = None;
         for _ in 0..256 {
             let s = match self.transport.receive(self.owned)? {
@@ -1536,7 +1554,7 @@ impl Port {
             let mut res: Value = serde_json::from_str(&s)?;
             if res.get("id").is_none() {
                 let event = field(&res, "/method")?;
-                if event == "Target.detachedFromTarget" {
+                if event == "Target.detachedFromTarget" && res.get("sessionId").is_none() {
                     let id = res["params"]["sessionId"].as_str();
                     detach_confirmed |= id.is_some() && id == detaching;
                     detached |= session.is_some() && id == session;
@@ -1545,6 +1563,7 @@ impl Port {
                     }
                 }
                 let serial = self.dialog_serial;
+                let generation = self.generation;
                 if let Some(dialog) = self.receive_event(event, &res)?
                     && handling == Some(dialog.serial)
                 {
@@ -1554,10 +1573,15 @@ impl Port {
                         "unsettled_browser_input",
                     )?;
                     closed = true;
-                    if let Some(result) = acknowledged {
-                        self.valid = true;
-                        return Ok(result);
-                    }
+                }
+                // A matching detach or rotation can retire the dialog before
+                // Chrome sends its close event. The command still needs its ACK.
+                retired |= handling.is_some() && self.generation != generation;
+                if (closed || retired)
+                    && let Some(result) = acknowledged
+                {
+                    self.valid = true;
+                    return Ok(result);
                 }
                 if self.dialog_serial != serial
                     && handling.is_none()
@@ -1610,12 +1634,12 @@ impl Port {
                 });
             }
             require(valid_cdp_result(&res), "foreign_or_failed_reply")?;
-            if handling.is_some() && !closed && !detached {
+            if handling.is_some() && !closed && !retired {
                 acknowledged = Some(res["result"].take());
                 continue;
             }
             self.valid = true;
-            require(!detached, "stale_target")?;
+            require(!detached || retired, "stale_target")?;
             return Ok(res["result"].take());
         }
         Err(Fault::refuse("cdp_event_limit"))
@@ -1626,20 +1650,17 @@ impl Port {
     }
     fn root_document(&mut self, single: bool) -> Result<Document> {
         let v = self.read_query(ReadQuery::Frames)?;
-        self.document_from(&v, single)
+        self.document_from(&v, single, self.root_frame.as_deref())
     }
 
-    fn document_from(&self, v: &Value, single: bool) -> Result<Document> {
+    fn document_from(&self, v: &Value, single: bool, pinned: Option<&str>) -> Result<Document> {
         require(
             !single || v["frameTree"].get("childFrames").is_none(),
             "ambiguous_document",
         )?;
         let frame = &v["frameTree"]["frame"];
         let id = field(frame, "/id")?;
-        require(
-            self.root_frame.as_ref().is_none_or(|root| root == id),
-            "foreign_frame",
-        )?;
+        require(pinned.is_none_or(|root| root == id), "foreign_frame")?;
         let loader = field(frame, "/loaderId")?;
         let url = frame["url"].as_str().ok_or_else(invalid_cdp_reply)?;
         require(!url.is_empty(), "rotated_document")?;
@@ -2880,6 +2901,7 @@ struct PendingHover {
     field: BrowserField,
     screen: [i64; 2],
     promise: String,
+    route: x11::HoverMotion,
 }
 
 // A hint for rechecking one already published row. No selector, AX state,
@@ -3257,11 +3279,7 @@ impl ProfilePort {
             }
         })();
         if self.port.valid && !matches!(&result, Err(error) if error.code == "stale_target") {
-            self.port.rpc(
-                "Target.detachFromTarget",
-                json!({"sessionId":session}),
-                false,
-            )?;
+            self.port.detach_page(&session)?;
         }
         result
     }
@@ -3450,7 +3468,7 @@ impl ProfilePort {
                     Some((doc, None))
                 }
                 Err(e) if e.code == "js_dialog_open" => self
-                    .sample_pending_dialog((p, x, w), url)?
+                    .sample_pending_dialog((p, x, w), Some(url))?
                     .map(|(doc, serial)| (doc, Some(serial))),
                 Err(e)
                     if !matches!(
@@ -3567,14 +3585,51 @@ impl ProfilePort {
     fn sample_pending_dialog(
         &mut self,
         (p, x, w): OwnedSurface<'_>,
-        requested_url: &str,
+        startup_url: Option<&str>,
     ) -> Result<Option<(OwnedDocument, u64)>> {
+        let Some(dialog) = self.port.dialog.clone() else {
+            return Ok(None);
+        };
+        let target = self
+            .owned_target
+            .clone()
+            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
         p.recheck()?;
         p.confirm(x, w, true)?;
         let contexts = self.default_contexts()?;
         let context = field(&contexts, "/defaultBrowserContextId")?;
-        let (window, page) = self.sample(x, w, context)?;
-        self.pending_dialog_document(window, &page, context, requested_url)
+        // The attached page is already known. Sampling tab visibility would
+        // send commands to the paused renderer.
+        let reply = self
+            .port
+            .rpc("Target.getTargetInfo", json!({"targetId":target}), false)?;
+        let page = &reply["targetInfo"];
+        require(
+            page["targetId"] == target
+                && page["type"] == "page"
+                && page["browserContextId"] == context
+                && page.get("subtype").is_none(),
+            "stale_browser_target",
+        )?;
+        let window = self.port.read_query(ReadQuery::Window(&target))?["windowId"]
+            .as_i64()
+            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+        require(
+            self.port.dialog.as_ref() == Some(&dialog)
+                && self.logical.is_none_or(|old| old == window)
+                && self.port.tabs.as_ref().is_none_or(|tabs| {
+                    tabs.window == window
+                        && tabs.context == context
+                        && tabs
+                            .targets
+                            .iter()
+                            .any(|tab| tab.id == target && tab.selected)
+                })
+                && (self.port.root_frame.is_some() || startup_url.is_some()),
+            "stale_browser_target",
+        )?;
+        let requested_url = startup_url.unwrap_or(field(page, "/url")?);
+        self.pending_dialog_document(window, page, context, requested_url)
     }
 
     fn pending_dialog_document(
@@ -3685,23 +3740,26 @@ impl ProfilePort {
                 result => return result,
             }
         }
-        if let Some((pending, Some(serial))) = &self.pending_doc
-            && self
-                .port
-                .dialog
-                .as_ref()
-                .is_some_and(|dialog| dialog.serial != *serial)
+        for doc in previous
+            .into_iter()
+            .chain(self.pending_doc.as_ref().map(|(doc, _)| doc))
         {
-            let url = pending.root.url.clone();
-            self.pending_doc = self
-                .sample_pending_dialog(surface, &url)?
-                .map(|(doc, serial)| (doc, Some(serial)));
+            if matches!(self.dialog_for(doc), Ok(Some(_))) {
+                return Ok(doc.clone());
+            }
         }
-        previous
-            .filter(|doc| doc.world != 0)
-            .or_else(|| self.pending_doc.as_ref().map(|(doc, _)| doc))
-            .cloned()
-            .ok_or_else(|| Fault::refuse("stale_browser_target"))
+        // A chained launch dialog may arrive before the first live frame tree.
+        let startup_url = self.pending_doc.as_ref().and_then(|(doc, serial)| {
+            (serial.is_some()
+                && doc.root.frame.is_empty()
+                && doc.root.generation == self.port.generation)
+                .then(|| doc.root.url.clone())
+        });
+        let (doc, serial) = self
+            .sample_pending_dialog(surface, startup_url.as_deref())?
+            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+        self.pending_doc = Some((doc.clone(), Some(serial)));
+        Ok(doc)
     }
 
     pub(crate) fn check_owned_dialog(
@@ -3827,20 +3885,39 @@ impl ProfilePort {
             json!({"enabled":false}),
         )?;
         let result = read(self);
-        if self.port.valid && self.port.session == session && self.port.dialog.is_none() {
-            self.port
-                .call(
-                    "Emulation.setFocusEmulationEnabled",
-                    json!({"enabled":true}),
-                )
-                .inspect_err(|_| self.invalidate())?;
-        }
+        self.restore_focus_emulation(session.as_deref())?;
         let value = result?;
         require(
             revision == self.port.world_revision && self.can_fuse(doc),
             "rotated_document",
         )?;
         Ok(value)
+    }
+
+    fn enable_focus_emulation(&mut self) -> Result<()> {
+        let session = self.port.session.clone();
+        self.port
+            .call(
+                "Emulation.setFocusEmulationEnabled",
+                json!({"enabled":true}),
+            )
+            .map(|_| ())
+            .inspect_err(|_| {
+                if self.port.session == session && self.port.dialog.is_none() {
+                    self.invalidate();
+                }
+            })
+    }
+
+    fn restore_focus_emulation(&mut self, session: Option<&str>) -> Result<()> {
+        if self.port.valid
+            && session.is_some()
+            && self.port.session.as_deref() == session
+            && self.port.dialog.is_none()
+        {
+            self.enable_focus_emulation()?;
+        }
+        Ok(())
     }
 
     fn fused_document(&mut self, doc: &OwnedDocument) -> Result<OwnedDocument> {
@@ -3903,7 +3980,9 @@ impl ProfilePort {
             .as_i64()
             .ok_or_else(|| Fault::refuse("missing_window"))?;
         require(window == tabs.window, "stale_target")?;
-        let root = self.port.document_from(&frames, true)?;
+        let root = self
+            .port
+            .document_from(&frames, true, self.port.root_frame.as_deref())?;
         let url = checked_frame_url(page, &root, &frames)?;
         require(status["url"] == url, "rotated_document")?;
         let (history_entry, history_back, history_forward) = navigation_history(&history, &url)?;
@@ -3932,8 +4011,7 @@ impl ProfilePort {
 
     fn owned_root(&mut self) -> Result<(Value, Document)> {
         let frames = self.port.read_query(ReadQuery::Frames)?;
-        self.port.root_frame = None;
-        let root = self.port.document_from(&frames, false)?;
+        let root = self.port.document_from(&frames, false, None)?;
         self.port.root_frame = Some(root.frame.clone());
         Ok((frames, root))
     }
@@ -3959,6 +4037,7 @@ impl ProfilePort {
         let contexts = self.default_contexts()?;
         let context = field(&contexts, "/defaultBrowserContextId")?;
         // Measure the real active tab with focus emulation suspended.
+        let mut suspended = None;
         if self.port.session.is_some() {
             let result = self.port.call(
                 "Emulation.setFocusEmulationEnabled",
@@ -3966,8 +4045,22 @@ impl ProfilePort {
             );
             if self.port.session.is_some() {
                 result?;
+                suspended = self.port.session.clone();
             }
         }
+        let result = self.sample_document_with_focus_suspended(context, initial, &mut suspended);
+        if result.is_err() {
+            self.restore_focus_emulation(suspended.as_deref())?;
+        }
+        result
+    }
+
+    fn sample_document_with_focus_suspended(
+        &mut self,
+        context: &str,
+        initial: impl FnOnce(&mut Self, &str) -> Result<(i64, Value)>,
+        suspended: &mut Option<String>,
+    ) -> Result<OwnedDocument> {
         let (window, page) = if self.port.tabs.is_some() {
             self.sample_owned_tabs()?
         } else {
@@ -3981,11 +4074,7 @@ impl ProfilePort {
             if let Some(session) = self.port.session.take() {
                 self.port.root_frame = None;
                 self.port.dialog = None;
-                self.port.rpc(
-                    "Target.detachFromTarget",
-                    json!({"sessionId":session}),
-                    false,
-                )?;
+                self.port.detach_page(&session)?;
             }
             let bound = self.port.bind_target(target, false);
             if bound.is_ok()
@@ -4033,10 +4122,8 @@ impl ProfilePort {
         require(status["visible"] == true, "foreign_target")?;
         let visibility = status["epoch"].as_u64().ok_or_else(invalid_cdp_reply)?;
         // Structured input also needs page focus when Chrome's omnibox holds it.
-        self.port.call(
-            "Emulation.setFocusEmulationEnabled",
-            json!({"enabled":true}),
-        )?;
+        *suspended = None;
+        self.enable_focus_emulation()?;
         let (history_entry, history_back, history_forward) = if self.port.tabs.is_some() {
             let history = self.port.read_query(ReadQuery::History)?;
             navigation_history(&history, &frame_url)?
@@ -4613,12 +4700,13 @@ impl ProfilePort {
                 "functionDeclaration":r#"function(x, y, timeout, run, sx, sy) {
                     if (!this.isConnected || this.ownerDocument !== document ||
                         !this.contains(document.elementFromPoint(x, y))) return null;
-                    return new Promise(resolve => {
+                    let landed = false, wrongPoint = false, quietTimer;
+                    const sample = new Promise(resolve => {
                         let frame, previous;
-                        let landed = false, wrongPoint = false;
                         const finish = value => {
                             removeEventListener("pointermove", moved, true);
                             cancelAnimationFrame(frame);
+                            clearTimeout(quietTimer);
                             clearTimeout(timer);
                             resolve(value);
                         };
@@ -4667,17 +4755,19 @@ impl ProfilePort {
                         }, timeout);
                         addEventListener("pointermove", moved, true);
                     });
+                    if (run) return sample;
+                    // Give native motion time to reach the renderer. If it is
+                    // silent, offer a second transport while keeping this
+                    // listener and its original deadline.
+                    const quiet = new Promise(resolve => {
+                        quietTimer = setTimeout(() => {
+                            if (!landed && !wrongPoint) resolve({quiet: true});
+                        }, 150);
+                    });
+                    return Object.assign(Promise.race([sample, quiet]), {sample});
                 }"#
             }))?;
-            let promise = armed["result"]["objectId"]
-                .as_str()
-                .filter(|id| {
-                    !id.is_empty()
-                        && armed.get("exceptionDetails").is_none()
-                        && armed["result"]["subtype"] == "promise"
-                })
-                .ok_or_else(|| click_fault("pre_hover_arm", Fault::refuse("stale_browser_target")))?
-                .to_owned();
+            let promise = Self::hover_promise(&armed)?.to_owned();
             require(
                 self.port.world_revision == revision
                     && self.port.session.as_ref() == Some(&session),
@@ -4699,11 +4789,9 @@ impl ProfilePort {
             require(self.port.valid, "attachment_lost")?;
             require(self.port.dialog.is_none(), "js_dialog_open")?;
             self.port.transport.live()?;
-            if send_motion()? == x11::HoverMotion::Cdp {
-                self.port.call(
-                    "Input.dispatchMouseEvent",
-                    json!({"type":"mouseMoved","x":x,"y":y,"buttons":0}),
-                )?;
+            let route = send_motion()?;
+            if route == x11::HoverMotion::Cdp {
+                self.cdp_hover_motion(control.point)?;
             }
             self.pending_hover = Some(PendingHover {
                 motion,
@@ -4712,6 +4800,7 @@ impl ProfilePort {
                 field: control.clone(),
                 screen,
                 promise,
+                route,
             });
             Ok(motion)
         })();
@@ -4720,6 +4809,25 @@ impl ProfilePort {
         } else {
             result
         }
+    }
+
+    fn hover_promise(reply: &Value) -> Result<&str> {
+        reply["result"]["objectId"]
+            .as_str()
+            .filter(|id| {
+                !id.is_empty()
+                    && reply.get("exceptionDetails").is_none()
+                    && reply["result"]["subtype"] == "promise"
+            })
+            .ok_or_else(|| click_fault("pre_hover_arm", Fault::refuse("stale_browser_target")))
+    }
+
+    fn cdp_hover_motion(&mut self, [x, y]: [i64; 2]) -> Result<()> {
+        self.port.call(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseMoved","x":x,"y":y,"buttons":0}),
+        )?;
+        Ok(())
     }
 
     fn finish_hover(
@@ -4746,10 +4854,31 @@ impl ProfilePort {
                 "stale_probe",
             )?;
             require(original(&self.port), "rotated_document")?;
-            let reply = self.port.call(
+            let mut reply = self.port.call(
                 "Runtime.awaitPromise",
                 json!({"promiseObjectId":pending.promise,"returnByValue":true}),
             )?;
+            if window.is_none()
+                && reply.get("exceptionDetails").is_none()
+                && reply["result"]["value"]["quiet"] == true
+            {
+                require(original(&self.port), "rotated_document")?;
+                let full = self.port.call(
+                    "Runtime.callFunctionOn",
+                    json!({"objectId":pending.promise, "objectGroup":"standpoint-owned-control",
+                           "functionDeclaration":"function() { return this.sample; }"}),
+                )?;
+                let sample = Self::hover_promise(&full)?;
+                require(original(&self.port), "rotated_document")?;
+                if pending.route == x11::HoverMotion::X11 {
+                    require(self.port.dialog.is_none(), "js_dialog_open")?;
+                    self.cdp_hover_motion(target.point)?;
+                }
+                reply = self.port.call(
+                    "Runtime.awaitPromise",
+                    json!({"promiseObjectId":sample,"returnByValue":true}),
+                )?;
+            }
             let sample = &reply["result"]["value"];
             require(
                 reply.get("exceptionDetails").is_none() && sample.is_object(),
@@ -5737,10 +5866,8 @@ impl ProfilePort {
         }
         delivery.pressed = surface.guard(field, input, copy || paste, delivery.window.is_some())?;
         if let Some(text) = copied {
-            require(
-                self.field_value(doc, field).ok().as_ref() == before.as_ref(),
-                "stale_browser_target",
-            )?;
+            let current = self.field_value(doc, field)?;
+            require(Some(&current) == before.as_ref(), "stale_browser_target")?;
             surface.check_document(self, doc)?;
             *delivery.attempted = true;
             let sha256 = crate::frame::digest(text.as_bytes());
@@ -6074,8 +6201,7 @@ impl ProfilePort {
             && let Some(sid) = self.port.session.take()
         {
             self.port.root_frame = None;
-            self.port
-                .rpc("Target.detachFromTarget", json!({"sessionId":sid}), false)?;
+            self.port.detach_page(&sid)?;
         }
         result
     }
@@ -6642,10 +6768,12 @@ fn element_projection(
         let n = by_backend[&backend[i]];
         let prop = |k| property(Some(n), k);
         let attr = |k: &str| attrs[i].get(k).map(String::as_str);
-        let editable = match string(strings, &names[i])?.to_ascii_uppercase().as_str() {
+        let native = string(strings, &names[i])?.to_ascii_uppercase();
+        let input_type = attr("type").unwrap_or("text").to_ascii_lowercase();
+        let editable = match native.as_str() {
             "TEXTAREA" => true,
             "INPUT" => matches!(
-                attr("type").unwrap_or("text"),
+                input_type.as_str(),
                 "text" | "search" | "email" | "url" | "tel" | "number"
             ),
             _ => matches!(
@@ -6654,8 +6782,10 @@ fn element_projection(
             ),
         } || matches!(prop("editable").as_str(), Some("plaintext" | "richtext"));
         let value = n["value"]["value"].as_str();
+        let text_role = matches!(role(i), "textbox" | "combobox" | "searchbox")
+            || (role(i) == "spinbutton" && native == "INPUT" && input_type == "number");
         require(
-            matches!(role(i), "textbox" | "combobox")
+            text_role
                 && editable
                 && prop("readonly") != true
                 && prop("disabled") != true

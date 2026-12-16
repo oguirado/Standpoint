@@ -1,5 +1,6 @@
 use crate::{
     Fault, Result,
+    authority::{authority_live, deadline_display_lock},
     budget::{Kind, RequestBudget},
     frame::digest,
     require, token,
@@ -25,7 +26,7 @@ use std::{
     os::unix::{ffi::OsStrExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, TryLockError, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -4451,9 +4452,16 @@ impl Owned {
             }
             Seat::Join(d, asked) => (d, asked, false),
         };
-        let mut c = d.lock().map_err(Fault::runtime)?;
+        let mut c = if fresh {
+            // This display has no other holders. Record it before checking the
+            // cutoff so rollback can remove the newly allocated server staging.
+            d.try_lock().map_err(Fault::runtime)?
+        } else {
+            deadline_display_lock(&d)?
+        };
         c.admit(&self.dir, asked)?;
         self.program = Some(Program::new(Some(d.clone()), baseline));
+        authority_live()?;
         self.program.as_mut().unwrap().audited_launcher =
             binary.as_ref().is_some_and(|b| b.launcher.is_some());
         let x = if fresh {
@@ -4583,7 +4591,7 @@ impl Owned {
         let (pid, start) = self.launch_application(&mut cmd)?;
         let group = self.children.last().unwrap().pgid;
         info["app"] = self.last_group();
-        let mut c = d.lock().map_err(Fault::runtime)?;
+        let mut c = deadline_display_lock(&d)?;
         c.members.insert(self.dir.clone(), Some(group));
         c.advance();
         drop(c);
@@ -4935,7 +4943,15 @@ impl Owned {
         self.remove_staging()?;
         let p = self.program.as_mut().unwrap();
         if let Some(d) = p.display.clone() {
-            let mut c = d.lock().map_err(Fault::cleanup)?;
+            // An expired rollback can still release an uncontended display.
+            // Waiting for a sibling must respect any active request cutoff.
+            let mut c = match d.try_lock() {
+                Ok(c) => c,
+                Err(TryLockError::WouldBlock) => {
+                    deadline_display_lock(&d).map_err(Fault::cleanup)?
+                }
+                Err(TryLockError::Poisoned(error)) => return Err(Fault::cleanup(error)),
+            };
             c.members.remove(&self.dir);
             c.advance();
             if c.members.is_empty() {

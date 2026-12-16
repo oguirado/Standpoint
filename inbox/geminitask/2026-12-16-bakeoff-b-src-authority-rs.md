@@ -8,7 +8,7 @@ role: reviewer
 # Independent Defect & Contract-Drift Review: `src/authority.rs`
 
 - **Repository / Commit:** `oguirado/Standpoint` @ `80865eed7552de393e5fb2d4ee1224b9a18970d6` (`v0.0.15`)
-- **Module:** `src/authority.rs` (blob SHA `51077bd0e6f01fa538e708f2cd1224b9a18970d6` verified against `51077bd0e6f01fa538e708f2cd124731e6874ade`, 12,571 lines, including `src/custody.rs` and `pub mod grounding`)
+- **Module:** `src/authority.rs` (blob SHA `51077bd0e6f01fa538e708f2cd124731e6874ade`, 12,571 lines, including `src/custody.rs` and `pub mod grounding`)
 - **Review Start (UTC):** `2026-12-16T10:49:39Z`
 - **Review End (UTC):** `2026-12-16T10:58:56Z`
 

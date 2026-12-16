@@ -2880,6 +2880,7 @@ struct PendingHover {
     field: BrowserField,
     screen: [i64; 2],
     promise: String,
+    route: x11::HoverMotion,
 }
 
 // A hint for rechecking one already published row. No selector, AX state,
@@ -2992,7 +2993,7 @@ impl HoverQualifier for ProfilePort {
         // event and stable hit. This proves semantic landing, not inert hover
         // for an accelerated raster profile.
         let result = self.bounded(window.deadline(), |this| {
-            this.finish_hover(target, motion, Some(window))
+            this.finish_hover(target, motion, Some(window), None)
         });
         // Expiry before entering finish_hover also consumes the motion.
         self.pending_hover = None;
@@ -4560,10 +4561,10 @@ impl ProfilePort {
         doc: &OwnedDocument,
         w: &x11::Witness,
         control: &BrowserField,
-        motion: impl FnOnce() -> Result<x11::HoverMotion>,
+        mut send_motion: impl FnMut() -> Result<x11::HoverMotion>,
     ) -> Result<()> {
-        let motion = self.begin_hover(doc, w, control, None, motion)?;
-        self.finish_hover(control, motion, None)
+        let motion = self.begin_hover(doc, w, control, None, &mut send_motion)?;
+        self.finish_hover(control, motion, None, Some(&mut send_motion))
     }
 
     fn begin_hover(
@@ -4613,12 +4614,17 @@ impl ProfilePort {
                 "functionDeclaration":r#"function(x, y, timeout, run, sx, sy) {
                     if (!this.isConnected || this.ownerDocument !== document ||
                         !this.contains(document.elementFromPoint(x, y))) return null;
-                    return new Promise(resolve => {
+                    let landed = false, wrongPoint = false, done = false, quietTimer;
+                    const hit = () => this.isConnected && this.ownerDocument === document &&
+                        document.hasFocus() && this.contains(document.elementFromPoint(x, y));
+                    const canRetry = () => !done && !landed && !wrongPoint && hit();
+                    const sample = new Promise(resolve => {
                         let frame, previous;
-                        let landed = false, wrongPoint = false;
                         const finish = value => {
+                            done = true;
                             removeEventListener("pointermove", moved, true);
                             cancelAnimationFrame(frame);
+                            clearTimeout(quietTimer);
                             clearTimeout(timer);
                             resolve(value);
                         };
@@ -4667,17 +4673,18 @@ impl ProfilePort {
                         }, timeout);
                         addEventListener("pointermove", moved, true);
                     });
+                    if (run) return sample;
+                    // Give native delivery a head start. Keep its listener
+                    // and deadline for the eventual landing proof.
+                    const quiet = new Promise(resolve => {
+                        quietTimer = setTimeout(() => {
+                            if (canRetry()) resolve({quiet: true});
+                        }, 150);
+                    });
+                    return Object.assign(Promise.race([sample, quiet]), {sample, canRetry});
                 }"#
             }))?;
-            let promise = armed["result"]["objectId"]
-                .as_str()
-                .filter(|id| {
-                    !id.is_empty()
-                        && armed.get("exceptionDetails").is_none()
-                        && armed["result"]["subtype"] == "promise"
-                })
-                .ok_or_else(|| click_fault("pre_hover_arm", Fault::refuse("stale_browser_target")))?
-                .to_owned();
+            let promise = Self::hover_promise(&armed, "pre_hover_arm")?.to_owned();
             require(
                 self.port.world_revision == revision
                     && self.port.session.as_ref() == Some(&session),
@@ -4699,7 +4706,8 @@ impl ProfilePort {
             require(self.port.valid, "attachment_lost")?;
             require(self.port.dialog.is_none(), "js_dialog_open")?;
             self.port.transport.live()?;
-            if send_motion()? == x11::HoverMotion::Cdp {
+            let route = send_motion()?;
+            if route == x11::HoverMotion::Cdp {
                 self.port.call(
                     "Input.dispatchMouseEvent",
                     json!({"type":"mouseMoved","x":x,"y":y,"buttons":0}),
@@ -4712,6 +4720,7 @@ impl ProfilePort {
                 field: control.clone(),
                 screen,
                 promise,
+                route,
             });
             Ok(motion)
         })();
@@ -4722,11 +4731,49 @@ impl ProfilePort {
         }
     }
 
+    fn hover_promise<'a>(reply: &'a Value, phase: &str) -> Result<&'a str> {
+        reply["result"]["objectId"]
+            .as_str()
+            .filter(|id| {
+                !id.is_empty()
+                    && reply.get("exceptionDetails").is_none()
+                    && reply["result"]["subtype"] == "promise"
+            })
+            .ok_or_else(|| click_fault(phase, Fault::refuse("stale_browser_target")))
+    }
+
+    fn await_hover(&mut self, promise: &str) -> Result<Value> {
+        self.port.call(
+            "Runtime.awaitPromise",
+            json!({"promiseObjectId":promise,"returnByValue":true}),
+        )
+    }
+
+    fn retry_hover_without_ack(&mut self, session: &str, [x, y]: [i64; 2]) -> Result<()> {
+        let port = &mut self.port;
+        require(port.valid, "attachment_lost")?;
+        require(port.dialog.is_none(), "js_dialog_open")?;
+        require(port.interrupted.len() < 256, "cdp_event_limit")?;
+        port.transport.live()?;
+        port.seq += 1;
+        let id = port.seq;
+        let move_only = json!({"id":id,"sessionId":session,"method":"Input.dispatchMouseEvent",
+                               "params":{"type":"mouseMoved","x":x,"y":y,"buttons":0}});
+        port.valid = false;
+        port.transport.send(move_only.to_string())?;
+        // A late ACK can be drained by the promise RPC. The renderer sample
+        // is the delivery proof, and a missing ACK must not replace it.
+        port.interrupted.insert(id, Some(session.to_owned()));
+        port.valid = true;
+        Ok(())
+    }
+
     fn finish_hover(
         &mut self,
         target: &BrowserField,
         motion: Stamp,
         window: Option<&StepWindow<'_>>,
+        mut recheck: Option<&mut dyn FnMut() -> Result<x11::HoverMotion>>,
     ) -> Result<()> {
         let pending = self
             .pending_hover
@@ -4746,10 +4793,35 @@ impl ProfilePort {
                 "stale_probe",
             )?;
             require(original(&self.port), "rotated_document")?;
-            let reply = self.port.call(
-                "Runtime.awaitPromise",
-                json!({"promiseObjectId":pending.promise,"returnByValue":true}),
-            )?;
+            let mut reply = self.await_hover(&pending.promise)?;
+            let mut retried = false;
+            if let Some(recheck) = recheck.as_deref_mut()
+                && reply.get("exceptionDetails").is_none()
+                && reply["result"]["value"]["quiet"] == true
+            {
+                require(original(&self.port), "rotated_document")?;
+                let full = self.port.call(
+                    "Runtime.callFunctionOn",
+                    json!({"objectId":pending.promise,"objectGroup":"standpoint-owned-control",
+                           "functionDeclaration":"function() { return this.sample; }"}),
+                )?;
+                let sample = Self::hover_promise(&full, "pre_hover_stability")?;
+                if pending.route == x11::HoverMotion::X11 {
+                    let ready = self.port.call(
+                        "Runtime.callFunctionOn",
+                        json!({"objectId":pending.promise,"returnByValue":true,
+                               "functionDeclaration":"function() { return this.canRetry(); }"}),
+                    )?;
+                    if ready.get("exceptionDetails").is_none() && ready["result"]["value"] == true {
+                        require(original(&self.port), "rotated_document")?;
+                        x11::recheck_owned_hover(pending.screen, recheck)
+                            .map_err(|fault| click_fault("pre_hover_point", fault))?;
+                        self.retry_hover_without_ack(&pending.session, target.point)?;
+                        retried = true;
+                    }
+                }
+                reply = self.await_hover(sample)?;
+            }
             let sample = &reply["result"]["value"];
             require(
                 reply.get("exceptionDetails").is_none() && sample.is_object(),
@@ -4772,7 +4844,13 @@ impl ProfilePort {
                 _ => {}
             }
             check_click_point(sample, target.point, pending.screen)
-                .map_err(|fault| click_fault("pre_hover_point", fault))
+                .map_err(|fault| click_fault("pre_hover_point", fault))?;
+            if retried && let Some(recheck) = recheck {
+                require(original(&self.port), "rotated_document")?;
+                x11::recheck_owned_hover(pending.screen, recheck)
+                    .map_err(|fault| click_fault("pre_hover_point", fault))?;
+            }
+            Ok(())
         })();
         let released = self.release_controls(result);
         if let Some(window) = window {

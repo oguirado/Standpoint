@@ -858,7 +858,7 @@ def browser_click_diagnostic(reply):
         reason = detail.get("reason") if detail.get("stage") == "browser_input" else None
         if not isinstance(reason, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
             reason = None
-    return {
+    diagnostic = {
         "delivery": {
             "status": token(delivery.get("status")),
             "dispatch_count": count if type(count) is int and count in (0, 1) else None,
@@ -866,6 +866,19 @@ def browser_click_diagnostic(reply):
         },
         "effect": {"kind": token(effect.get("kind")), "status": token(effect.get("status"))} if effect else None,
     }
+    trace = {}
+    if reason and (rpc := re.search(r"_t([0-9]{1,4})_b([0-9]{1,4})$", reason)):
+        trace.update(rpc_elapsed_ms=int(rpc[1]), rpc_remaining_ms=int(rpc[2]))
+    timing = reply.get("timing")
+    stages = timing.get("stages") if isinstance(timing, dict) else None
+    for stage in stages[:24] if isinstance(stages, list) else ():
+        if isinstance(stage, dict) and stage.get("name") == "poll_wait":
+            ms = stage.get("ms")
+            if type(ms) in (int, float) and 0 <= ms <= 60_000:
+                trace["poll_wait_ms"] = ms
+    if trace:
+        diagnostic["trace"] = trace
+    return diagnostic
 
 
 def browser_page_diagnostic(sample, box, frame):

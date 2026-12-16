@@ -223,38 +223,63 @@ impl Transport {
             }
         }
     }
-    fn live(&self) -> Result<()> {
-        let end = match self {
+    fn end(&self) -> Instant {
+        match self {
             Self::Socket(ws) => ws.get_ref().end,
             Self::Pipe { writer, .. } => writer.end,
-        };
-        require(Instant::now() < end, "child_deadline")
+        }
     }
-    fn send(&mut self, mut data: String) -> Result<()> {
+    fn live(&self) -> Result<()> {
+        require(Instant::now() < self.end(), "child_deadline")
+    }
+    fn send(&mut self, mut data: String, trace: bool) -> Result<()> {
         match self {
-            Self::Socket(ws) => ws
-                .send(Message::text(data))
-                .map_err(|_| Fault::refuse("cdp_send_failed")),
+            Self::Socket(ws) => ws.send(Message::text(data)).map_err(|error| {
+                let edge = match error {
+                    tungstenite::Error::Io(error) if error.kind() == io::ErrorKind::TimedOut => {
+                        "timeout"
+                    }
+                    _ => "io",
+                };
+                transport_fault("cdp_send_failed", edge, trace)
+            }),
             Self::Pipe { writer, .. } => {
                 data.push(char::from(0));
-                writer
-                    .write_all(data.as_bytes())
-                    .map_err(|_| Fault::refuse("cdp_send_failed"))
+                writer.write_all(data.as_bytes()).map_err(|error| {
+                    let edge = if error.kind() == io::ErrorKind::TimedOut {
+                        "timeout"
+                    } else {
+                        "io"
+                    };
+                    transport_fault("cdp_send_failed", edge, trace)
+                })
             }
         }
     }
-    fn receive(&mut self, owned: bool) -> Result<Message> {
+    fn receive(&mut self, owned: bool, trace: bool) -> Result<Message> {
         self.live()?;
         match self {
             Self::Socket(ws) => {
-                let msg = ws.read().map_err(|_| Fault::refuse("cdp_read_failed"))?;
+                let msg = ws.read().map_err(|error| {
+                    let edge = match error {
+                        tungstenite::Error::Io(error)
+                            if error.kind() == io::ErrorKind::TimedOut =>
+                        {
+                            "timeout"
+                        }
+                        tungstenite::Error::ConnectionClosed
+                        | tungstenite::Error::AlreadyClosed => "eof",
+                        _ => "io",
+                    };
+                    transport_fault("cdp_read_failed", edge, trace)
+                })?;
                 if matches!(msg, Message::Ping(_)) {
                     ws.flush().map_err(|_| Fault::refuse("cdp_send_failed"))?;
                 }
                 Ok(msg)
             }
-            Self::Pipe { reader, record, .. } => Self::pipe_message(reader, record, owned)?
-                .ok_or_else(|| Fault::refuse("cdp_read_failed")),
+            Self::Pipe { reader, record, .. } => Self::pipe_message(reader, record, owned, trace)?
+                .ok_or_else(|| transport_fault("cdp_read_failed", "timeout", trace)),
         }
     }
 
@@ -262,6 +287,7 @@ impl Transport {
         reader: &mut BufReader<Timed<UnixStream>>,
         record: &mut Vec<u8>,
         owned: bool,
+        trace: bool,
     ) -> Result<Option<Message>> {
         // An idle wait can expire in the middle of a record. The next read
         // must continue the same frame, including when an RPC is now in flight.
@@ -270,15 +296,19 @@ impl Transport {
         match reader.take(remaining as u64).read_until(0, record) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(None),
-            Err(_) => return Err(Fault::refuse("cdp_read_failed")),
+            Err(_) => return Err(transport_fault("cdp_read_failed", "io", trace)),
         }
-        require(
-            record.len() <= limit && record.pop() == Some(0),
-            "invalid_cdp_frame",
-        )?;
+        if record.len() > limit {
+            return Err(transport_fault("invalid_cdp_frame", "limit", trace));
+        }
+        let empty = record.is_empty();
+        if record.pop() != Some(0) {
+            let edge = if empty { "eof" } else { "truncated" };
+            return Err(transport_fault("invalid_cdp_frame", edge, trace));
+        }
         Ok(Some(Message::text(
             String::from_utf8(std::mem::take(record))
-                .map_err(|_| Fault::refuse("invalid_cdp_frame"))?,
+                .map_err(|_| transport_fault("invalid_cdp_frame", "encoding", trace))?,
         )))
     }
 
@@ -288,10 +318,74 @@ impl Transport {
         };
         let end = reader.get_ref().end;
         reader.get_mut().end = end.min(until);
-        let message = Self::pipe_message(reader, record, owned);
+        let message = Self::pipe_message(reader, record, owned, false);
         reader.get_mut().end = end;
         message
     }
+}
+
+fn transport_fault(code: &str, edge: &str, trace: bool) -> Fault {
+    let mut fault = Fault::refuse(code);
+    if trace {
+        fault.detail = edge.into();
+    }
+    fault
+}
+
+fn click_rpc(method: &str, params: &Value) -> &'static str {
+    match method {
+        "Input.dispatchMouseEvent" => match params["type"].as_str() {
+            Some("mouseMoved") => "mouse_move",
+            Some("mousePressed") => "mouse_press",
+            Some("mouseReleased") => "mouse_release",
+            _ => "mouse_event",
+        },
+        "Runtime.awaitPromise" => "wait",
+        "Runtime.callFunctionOn" => "call",
+        "Runtime.evaluate" => "eval",
+        "Runtime.releaseObjectGroup" => "group",
+        "DOM.getNodeForLocation" => "hit",
+        "DOM.resolveNode" => "node",
+        "DOMSnapshot.captureSnapshot" => "dom",
+        "Accessibility.getFullAXTree" => "ax",
+        "Page.getFrameTree" => "frames",
+        "Page.getNavigationHistory" => "history",
+        "Page.getLayoutMetrics" => "layout",
+        "Page.createIsolatedWorld" => "world",
+        "Page.enable" => "page_enable",
+        "DOM.enable" => "dom_enable",
+        "Accessibility.enable" => "ax_enable",
+        "Runtime.enable" => "runtime_on",
+        "Page.setLifecycleEventsEnabled" => "lifecycle",
+        "Emulation.setFocusEmulationEnabled" => "focus",
+        "Target.getTargets" => "targets",
+        "Target.getTargetInfo" => "target",
+        "Target.attachToTarget" => "attach",
+        "Target.detachFromTarget" => "detach",
+        "Browser.getWindowForTarget" => "window",
+        "Browser.getWindowBounds" => "bounds",
+        "Browser.getBrowserCommandLine" => "argv",
+        "Target.getBrowserContexts" => "contexts",
+        _ => "other",
+    }
+}
+
+pub(crate) fn click_fault(phase: &str, mut fault: Fault) -> Fault {
+    if let Some(rpc) = fault.detail.strip_prefix("rpc_") {
+        fault.detail = format!("{}_{phase}_{rpc}", fault.code);
+    } else if !fault.detail.starts_with(&format!("{}_", fault.code)) {
+        fault.detail = format!("{}_{phase}", fault.code);
+    }
+    if fault.detail.len() > 64
+        && let Some((reason, timing)) = fault.detail.rsplit_once("_t")
+        && let Some((elapsed, budget)) = timing.split_once("_b")
+        && [elapsed, budget]
+            .into_iter()
+            .all(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        fault.detail = reason.into();
+    }
+    fault
 }
 const MAX_OWNED_TABS: usize = 16;
 
@@ -439,6 +533,7 @@ struct Port {
     // interrupted request and its flattened session can be consumed later.
     interrupted: HashMap<u64, String>,
     lifecycle: Option<LifecycleWatch>,
+    click_trace: bool,
 }
 
 enum LifecycleWatch {
@@ -687,6 +782,7 @@ impl Port {
             world_revision: 0,
             interrupted: HashMap::new(),
             lifecycle: None,
+            click_trace: false,
         }
     }
     fn socket(port: u16, browser_id: &str, w: &x11::Witness, end: Instant) -> Result<Self> {
@@ -802,10 +898,20 @@ impl Port {
         let before = self.seq;
         let result = (|| {
             for kind in ["mousePressed", "mouseReleased"] {
-                self.call(
+                let result = self.call(
                     "Input.dispatchMouseEvent",
                     json!({"type":kind,"x":x,"y":y,"button":"left","clickCount":1}),
-                )?;
+                );
+                if self.click_trace {
+                    let phase = if kind == "mousePressed" {
+                        "press"
+                    } else {
+                        "release"
+                    };
+                    result.map_err(|fault| click_fault(phase, fault))?;
+                } else {
+                    result?;
+                }
             }
             Ok(())
         })();
@@ -832,26 +938,71 @@ impl Port {
         self.session_rpc(method, params, session.as_deref())
     }
     fn session_rpc(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
-        require(self.valid, "attachment_lost")?;
-        self.transport.live()?;
-        if method == "Page.handleJavaScriptDialog" {
-            require(
-                self.dialog.is_some() && session.is_some() && session == self.session.as_deref(),
-                "stale_browser_target",
-            )?;
-        } else {
-            require(session.is_none() || self.dialog.is_none(), "js_dialog_open")?;
-        }
-        self.valid = false;
-        self.exchange(method, params, session).map_err(|mut fault| {
-            if matches!(
-                fault.code.as_str(),
-                "cdp_send_failed" | "cdp_read_failed" | "invalid_cdp_frame"
-            ) {
+        let trace = self.click_trace.then(|| {
+            let rpc = click_rpc(method, &params);
+            let started = Instant::now();
+            (
+                rpc,
+                started,
+                self.transport.end().saturating_duration_since(started),
+            )
+        });
+        let trace_fault = |mut fault: Fault, blocked: bool| {
+            if let Some((rpc, started, budget)) = trace {
+                let edge = match (fault.code.as_str(), fault.detail.as_str()) {
+                    ("cdp_send_failed", "timeout") => "send_timeout",
+                    ("cdp_send_failed", _) => "send_io",
+                    ("cdp_read_failed", "timeout") => "ack_timeout",
+                    ("cdp_read_failed", "eof") => "ack_eof",
+                    ("cdp_read_failed", _) => "ack_io",
+                    ("invalid_cdp_frame", "eof") => "ack_eof",
+                    ("invalid_cdp_frame", "truncated") => "ack_truncated",
+                    ("invalid_cdp_frame" | "unexpected_cdp_frame", _) => "ack_frame",
+                    ("child_deadline", _) => "ack_deadline",
+                    ("foreign_or_failed_reply", "rejected") => "ack_rejected",
+                    ("foreign_or_failed_reply", _) => "ack_foreign",
+                    ("attachment_lost" | "stale_target" | "rotated_document", _) => "ack_detached",
+                    _ => "ack_fault",
+                };
+                let (elapsed, budget) = if blocked && fault.code == "child_deadline" {
+                    (0, 0)
+                } else {
+                    (
+                        started.elapsed().as_millis().min(9999),
+                        budget.as_millis().min(9999),
+                    )
+                };
+                fault.detail = format!("rpc_{rpc}_{edge}_t{elapsed}_b{budget}");
+                return fault;
+            }
+            if !blocked
+                && matches!(
+                    fault.code.as_str(),
+                    "cdp_send_failed" | "cdp_read_failed" | "invalid_cdp_frame"
+                )
+            {
                 fault.detail = format!("{method}: {}", fault.code);
             }
             fault
-        })
+        };
+        (|| {
+            require(self.valid, "attachment_lost")?;
+            self.transport.live()?;
+            if method == "Page.handleJavaScriptDialog" {
+                require(
+                    self.dialog.is_some()
+                        && session.is_some()
+                        && session == self.session.as_deref(),
+                    "stale_browser_target",
+                )
+            } else {
+                require(session.is_none() || self.dialog.is_none(), "js_dialog_open")
+            }
+        })()
+        .map_err(|fault| trace_fault(fault, true))?;
+        self.valid = false;
+        self.exchange(method, params, session)
+            .map_err(|fault| trace_fault(fault, false))
     }
 
     fn dialog_event(&mut self, event: &str, res: &Value) -> Result<Option<JavaScriptDialog>> {
@@ -1061,13 +1212,13 @@ impl Port {
             .as_ref()
             .filter(|_| method == "Page.handleJavaScriptDialog")
             .map(|dialog| dialog.serial);
-        self.transport.send(req.to_string())?;
+        self.transport.send(req.to_string(), self.click_trace)?;
         let mut detached = false;
         let mut detach_confirmed = false;
         let mut closed = false;
         let mut acknowledged = None;
         for _ in 0..256 {
-            let s = match self.transport.receive(self.owned)? {
+            let s = match self.transport.receive(self.owned, self.click_trace)? {
                 Message::Text(s) => s,
                 Message::Ping(_) | Message::Pong(_) => continue,
                 _ => return Err(Fault::refuse("unexpected_cdp_frame")),
@@ -1147,11 +1298,11 @@ impl Port {
                     && error["code"] == -32000
                     && error["message"]
                         == "Command line not returned because --enable-automation not set.";
-                return Err(Fault::refuse(if unexposed {
-                    "command_line_unavailable"
+                return Err(if unexposed {
+                    Fault::refuse("command_line_unavailable")
                 } else {
-                    "foreign_or_failed_reply"
-                }));
+                    transport_fault("foreign_or_failed_reply", "rejected", self.click_trace)
+                });
             }
             require(valid_cdp_result(&res), "foreign_or_failed_reply")?;
             if handling.is_some() && !closed && !detached {
@@ -1909,6 +2060,10 @@ pub(crate) struct ProfilePort {
     tab_view: Vec<Value>,
 }
 impl ProfilePort {
+    pub(crate) fn trace_click(&mut self, enabled: bool) {
+        self.port.click_trace = enabled;
+    }
+
     #[cfg(test)]
     pub(crate) fn evaluate_browser_fixture(&mut self, expression: &str) -> Result<Value> {
         self.owned_deadline();
@@ -3139,7 +3294,9 @@ impl ProfilePort {
             let promise = armed["result"]["objectId"]
                 .as_str()
                 .filter(|_| armed["result"]["subtype"] == "promise")
-                .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+                .ok_or_else(|| {
+                    click_fault("pre_hover_arm", Fault::refuse("stale_browser_target"))
+                })?;
             self.port.call(
                 "Input.dispatchMouseEvent",
                 json!({"type":"mouseMoved","x":x,"y":y,"buttons":0}),
@@ -3149,8 +3306,10 @@ impl ProfilePort {
                 json!({"promiseObjectId":promise,"returnByValue":true}),
             )?;
             let sample = &reply["result"]["value"];
-            require(sample.is_object(), "stale_browser_target")?;
+            require(sample.is_object(), "stale_browser_target")
+                .map_err(|fault| click_fault("pre_hover_stability", fault))?;
             check_click_point(sample, control.point, screen)
+                .map_err(|fault| click_fault("pre_hover_point", fault))
         })();
         self.release_controls(result)
     }
@@ -3910,7 +4069,14 @@ impl ProfilePort {
                 };
                 match result {
                     Err(error) if error.code != "js_dialog_open" => {
-                        Ok((json!({"kind":"unproved","reason":error.code}), None))
+                        let mut effect = json!({"kind":"unproved","reason":error.code});
+                        if this.port.click_trace {
+                            let detail = click_fault("post_effect", error).detail;
+                            if detail.len() <= 64 {
+                                effect["diagnostic"] = json!(detail);
+                            }
+                        }
+                        Ok((effect, None))
                     }
                     result => result,
                 }

@@ -445,6 +445,7 @@ class Settlement:
     browser_documents: tuple[str, str] | None = None
     browser_tab_effect: dict | None = None
     browser_dialog: str | None = None
+    browser_click_diagnostic: str | None = None
     expected_save: tuple[bytes, ...] = ()
     program_controls: ProgramControls | None = None
     program_target: dict | None = None
@@ -546,6 +547,21 @@ class BrowserActionRefused(Exception):
         super().__init__(code)
         self.code = code
         self.error_detail = {"stage": "browser_input", "reason": reason} if reason else None
+
+
+def _native_click_detail(error):
+    detail = getattr(error, "detail", None)
+    code = getattr(error, "code", None)
+    if (getattr(error, "rc", None) != 2 or not isinstance(detail, str)
+            or not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code)
+            or (code != "delivery_uncertain" and not detail.startswith(f"{code}_"))
+            or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", detail)):
+        return None
+    try:
+        from standpoint._native import HostError
+    except ImportError:
+        return None
+    return detail if isinstance(error, HostError) else None
 
 
 def _observe_failure(error):
@@ -825,6 +841,8 @@ class OwnedBrowser:
                 raise BrowserActionRefused("CANCELLED") from exc
             if getattr(exc, "code", None) in _BROWSER_INPUT_STALE:
                 reason = "stale_target" if exc.code in {"stale_target", "stale_browser_target"} else None
+                if kind == "click":
+                    reason = _native_click_detail(exc) or reason
                 raise BrowserActionRefused("STALE_FRAME", reason=reason) from exc
             if getattr(exc, "code", None) in _UNSUPPORTED:
                 raise BrowserActionRefused("UNSUPPORTED_CAPABILITY", reason=exc.code) from exc
@@ -840,6 +858,7 @@ class OwnedBrowser:
         browser_documents = None
         tab_effect = None
         browser_dialog = None
+        click_diagnostic = None
         if isinstance(effect, dict):
             if tab_command is not None and (effect.get("kind"), effect.get("operation")) == ("tab_changed", operation):
                 before, after = effect.get("before_document_id"), effect.get("after_document_id")
@@ -865,6 +884,10 @@ class OwnedBrowser:
                 browser_effect = ("structured-field-value", native_action["target"])
             elif kind == "click" and effect.get("kind") == "focused_control":
                 browser_effect = ("structured-field-focus", native_action["target"])
+            elif kind == "click" and effect.get("kind") == "unproved":
+                detail = effect.get("diagnostic")
+                if isinstance(detail, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", detail):
+                    click_diagnostic = detail
             elif not modal and kind in {"click", "key"} and effect.get("kind") == "document_changed":
                 before, after = effect.get("before_document_id"), effect.get("after_document_id")
                 if wire.sha256(before) and wire.sha256(after) and before == observation.document_id and before != after:
@@ -876,7 +899,7 @@ class OwnedBrowser:
             evidence = ()
         return Settlement(proof["control_epoch"], evidence, browser_effect=browser_effect,
                           browser_documents=browser_documents, browser_tab_effect=tab_effect,
-                          browser_dialog=browser_dialog)
+                          browser_dialog=browser_dialog, browser_click_diagnostic=click_diagnostic)
 
 
 class SessionActor:
@@ -1313,6 +1336,8 @@ class SessionActor:
         if not wire.positive(settled.control_epoch) or settled.control_epoch != epoch:
             return self._verification(proposal, delivery_evidence(None)), None
         delivery = {"status": "delivered", "dispatch_count": 1}
+        if settled.browser_click_diagnostic is not None:
+            delivery["reason"] = settled.browser_click_diagnostic
         frame = after = retained = None
         proof = None
         try:
@@ -2147,7 +2172,12 @@ class SessionActor:
                         native_body=trace.get("proposal")))
                     evidence = self._native_evidence(trace.get("reply"))
                 except (OSError, ValueError, KeyError, TypeError):
-                    result = self._verification(proposal, delivery_evidence(None, attempted=not cancellation.cancelled))
+                    delivery = delivery_evidence(None, attempted=not cancellation.cancelled)
+                    if cdp and settled is None and action["kind"] == "click" and delivery["status"] == "unknown":
+                        reason = _native_click_detail(error) or getattr(error, "code", None)
+                        if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+                            delivery["reason"] = reason
+                    result = self._verification(proposal, delivery)
                 result.update(decision_sha256=proposal.supplied.sha256, planner_calls=[])
                 if result["status"] == "refused":
                     code = "CANCELLED" if cancellation.cancelled else "REFUSED"

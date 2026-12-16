@@ -846,11 +846,17 @@ def browser_click_diagnostic(reply):
     delivery = result.get("delivery") or {}
     effect = result.get("effect")
     count = delivery.get("dispatch_count")
+    detail = reply.get("error_detail") or {}
+    reason = delivery.get("reason")
+    if not isinstance(reason, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+        reason = detail.get("reason") if detail.get("stage") == "browser_input" else None
+        if not isinstance(reason, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+            reason = None
     return {
         "delivery": {
             "status": token(delivery.get("status")),
             "dispatch_count": count if type(count) is int and count in (0, 1) else None,
-            "reason": token(delivery.get("reason")),
+            "reason": reason,
         },
         "effect": {"kind": token(effect.get("kind")), "status": token(effect.get("status"))} if effect else None,
     }
@@ -913,6 +919,9 @@ def browser_case(rpc, inputs, report):
                 # Preserve the last event under the release logger's reason limit.
                 detail = json.dumps(diagnostic)
                 if len(str(error)) + 1 + len(detail) > 1024:
+                    detail = json.dumps(diagnostic, separators=(",", ":"))
+                while len(str(error)) + 1 + len(detail) > 1024 and len(diagnostic["events"]) > 1:
+                    diagnostic["events"].pop(0)
                     detail = json.dumps(diagnostic, separators=(",", ":"))
                 raise SmokeError(f"{error} {detail}") from error
             row["stage"] = "type"

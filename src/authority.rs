@@ -2521,13 +2521,16 @@ impl Binding {
             .ok_or_else(|| Fault::refuse("epoch_exhausted"))?;
         self.grant.take();
         let mut attempted = false;
-        let result = timed("cdp", || {
+        let click = matches!(input, BrowserInput::Click { .. });
+        let mut phase = "pre_doc";
+        let result = timed("cdp", || -> Result<Output> {
             let b = self.owned_browser.as_mut().unwrap();
             let at = b
                 .publication
                 .take()
                 .filter(|at| at.frame == id)
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
+            b.port.trace_click(click);
             owned_cdp_deadline(&mut b.port)?;
             let surface = (&b.profile, &self.x, &self.w);
             let (mut effect, successor) = if let Some(accept) = modal_key {
@@ -2556,6 +2559,7 @@ impl Binding {
             } else {
                 b.port
                     .check_owned_document(surface.0, surface.1, surface.2, &at.document)?;
+                phase = "pre_project";
                 require(at.document.tab_selected, "unsupported_capability")?;
                 let field = at.field(input.target())?;
                 require(
@@ -2578,7 +2582,7 @@ impl Binding {
                     .port
                     .owned_fields(&at.document, &self.w, id, self.sequence)?;
                 require(current.iter().any(|f| f == field), "stale_browser_target")?;
-                if matches!(input, BrowserInput::Click { .. }) {
+                if click {
                     x11::grabbed(&self.x, || {
                         require(
                             !x11::browser_surface(&self.x, &self.w)?
@@ -2587,23 +2591,28 @@ impl Binding {
                             "stale_browser_target",
                         )
                     })?;
+                    phase = "pre_hover";
                     b.port.hover_control(&at.document, &self.w, field)?;
+                    phase = "pre_reproject";
                     owned_cdp_deadline(&mut b.port)?;
                     let after = b
                         .port
                         .owned_fields(&at.document, &self.w, id, self.sequence)?;
                     require(after.iter().any(|f| f == field), "stale_browser_target")?;
                 }
+                phase = "pre_input";
                 match b
                     .port
                     .owned_input(surface, &at.document, field, &input, next, &mut attempted)
                 {
                     Err(error) if attempted && error.code == "js_dialog_open" => {
+                        phase = "post_dialog";
                         (b.port.dialog_opened(&at.document)?, None)
                     }
                     result => result?,
                 }
             };
+            phase = "post_epoch";
             if let Some(successor) = successor {
                 let after_id = b.document_id(&successor)?;
                 require(after_id != at.document_id, "rotated_document")?;
@@ -2620,10 +2629,29 @@ impl Binding {
                 vec![],
             ))
         });
-        if attempted && result.is_err() {
+        if click {
+            self.owned_browser.as_mut().unwrap().port.trace_click(false);
+        }
+        if attempted && let Err(error) = &result {
             self.uncertain = true;
             self.revoke();
-            return Err(Fault::refuse("delivery_uncertain"));
+            let mut fault = Fault::refuse("delivery_uncertain");
+            if click {
+                fault.detail.clone_from(&error.code);
+                let phase = if phase.starts_with("pre_") {
+                    "post_input"
+                } else {
+                    phase
+                };
+                let traced = crate::cdp::click_fault(phase, error.clone()).detail;
+                if traced.len() <= 64 && !traced.starts_with(&format!("{}_pre_", error.code)) {
+                    fault.detail = traced;
+                }
+            }
+            return Err(fault);
+        }
+        if click {
+            return result.map_err(|fault| crate::cdp::click_fault(phase, fault));
         }
         result
     }

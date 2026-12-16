@@ -29,3 +29,21 @@
 {"at": "2026-12-16T11:30Z", "kind": "report", "outcome": "refused", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-x11.md", "reason": "missing agent", "sha": "7c8d3c96821db098519bc90aee071912de15cd7a"}
 {"at": "2026-12-16T11:30Z", "kind": "report", "outcome": "refused", "path": "inbox/geminitask/2026-12-16-bakeoff-b-standpoint-coordinator.md", "reason": "missing agent", "sha": "ea32a425f30222d6fb7fec404d6fd7d21db80cc7"}
 {"at": "2026-12-16T11:30Z", "kind": "report", "outcome": "refused", "path": "inbox/geminitask/2026-12-16-bakeoff-b-standpoint-mcp.md", "reason": "missing agent", "sha": "198c0fde1d1d99045bbfdcb053dcca2f28acf257"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-authority.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-cdp.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-coordinator.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-environment.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-mcp.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-authority.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-authority-rs.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-cdp.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-cdp-rs.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-environment.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-environment-rs.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-x11.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-x11-rs.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-standpoint-coordinator.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-standpoint-coordinator-py.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-standpoint-mcp.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-standpoint-mcp-py.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}
+{"at": "2026-12-16T11:34Z", "outcome": "reset", "path": "inbox/geminitask/2026-12-16-bakeoff-b-x11.md", "reason": "identity fields now inferred from the path (maintainer brief omitted them)"}

@@ -1,7 +1,9 @@
 """Private stdio transport authority and serialized native session lifecycles."""
 
+from collections import Counter
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -12,8 +14,9 @@ import os
 from pathlib import Path
 import re
 from select import POLLIN, poll
+import sqlite3
 import stat
-from threading import Event, Lock, RLock, Timer
+from threading import Condition, Event, Lock, RLock, Timer, get_ident
 import time
 from types import SimpleNamespace
 from uuid import uuid4
@@ -54,6 +57,11 @@ from standpoint.session import DisplayRangeExhausted, LaunchPrerequisiteError, d
 
 FACADE_SECONDS = 15
 MAX_OPEN_SESSIONS = 16
+# A connection can replay its last 256 admitted request IDs. A trim batch may retain
+# older replies briefly. In-flight work and the live open/current proposal stay pinned.
+_REPLAY_REQUESTS = 256
+_JOURNAL_BATCH = 32
+_EVIDENCE_NAME = re.compile(r"[a-f0-9]{64}\.(?:json|png)")
 _REVALIDATION_RESERVE = 1.0
 _ORIGINAL_OPERATIONS = {SESSION_OPEN, OBSERVE, PROPOSE, SESSION_RESUME, SESSION_CLOSE}
 _TIMEOUT = {"type": "integer", "minimum": 0, "maximum": 30000}
@@ -335,8 +343,10 @@ def _original_next_action(reply, action, replace_actions):
 
 
 class Observation:
-    def __init__(self, identity, session, frame, metadata, window, targets=(), document_id=None, *, scale=1.0):
+    def __init__(self, identity, session, frame, metadata, window, targets=(), document_id=None, *,
+                 scale=1.0, request_id=None):
         self.identity, self.frame, self.metadata = identity, frame, metadata
+        self.request_id = request_id
         self.session, self.window = session, window
         self.persist_native = None
         self.targets = targets
@@ -437,6 +447,127 @@ class ClosedProposal:
     identity: str
     outcome: Outcome | None
     recovery: tuple | None = None
+
+
+def _pending_verification(proposal):
+    if proposal is None:
+        return _hold("verification", "proposal_unavailable", "inspect_session")
+    return _hold("verification", "proposal_pending", "wait_verify", retry_after_ms=50,
+                 result=verification_result(proposal.identity, proposal.observation_id,
+                                            delivery_evidence(None), pending=True))
+
+
+@dataclass
+class _ClosedSession:
+    """Lease-free close and verification receipts retained for journal replay."""
+
+    identity: str
+    close_context: dict
+    close_request_id: str
+    proposals: dict
+
+    state = "CLOSED"
+    session = browser = None
+
+    def admits(self, request):
+        context = request["context"]
+        if request["op"] == WAIT_VERIFY:
+            proposal = self.proposals.get(request["args"]["proposal_id"])
+            return proposal is not None and context == proposal.context
+        return (request["op"] == SESSION_CLOSE
+                and all(context[key] == value for key, value in self.close_context.items()))
+
+    def matches_replay(self, request, saved):
+        return request["op"] == SESSION_CLOSE and self.admits(request)
+
+    def close(self):
+        return Outcome(True, "OK", {"session_id": self.identity, "state": self.state})
+
+    def verify(self, request):
+        proposal = self.proposals[request["args"]["proposal_id"]]
+        outcome = proposal.outcome
+        return (replace(outcome, result=_past_result(outcome.result)) if outcome is not None
+                else _pending_verification(proposal))
+
+
+class _TransportJournal(RequestStore):
+    def __init__(self, path, *, namespace):
+        self.admissions = 0
+        super().__init__(path, namespace=namespace)
+
+    def _enable_wal(self, db):
+        # This store is created in a new private directory. Release freed pages
+        # on commit, including pages that held a large reply or native body.
+        db.execute("PRAGMA auto_vacuum=FULL")
+        super()._enable_wal(db)
+
+    def claim(self, request_id, sha):
+        saved = super().claim(request_id, sha)
+        if saved is None:
+            self.admissions += 1
+        return saved
+
+    def trim(self, pinned):
+        with self._transaction() as db:
+            expired = {key for (key,) in db.execute(
+                "SELECT id FROM requests WHERE namespace=? ORDER BY rowid DESC LIMIT -1 OFFSET ?",
+                (self.namespace, _REPLAY_REQUESTS))} - pinned
+            keys = [(self.namespace, key) for key in expired]
+            db.executemany("DELETE FROM observation_claims WHERE namespace=? AND request_id=?", keys)
+            db.executemany("DELETE FROM requests WHERE namespace=? AND id=?", keys)
+            replies = [json.loads(body) for (body,) in db.execute(
+                "SELECT reply FROM requests WHERE namespace=? AND reply IS NOT NULL", (self.namespace,))]
+        self.admissions = 0
+        return expired, replies
+
+
+class _TransportEvidence(ObservationEvidence):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.lock = Lock()
+        self.active = {}
+
+    @contextmanager
+    def track(self):
+        worker = get_ident()
+        with self.lock:
+            self.active[worker] = set()
+        try:
+            yield
+        finally:
+            with self.lock:
+                del self.active[worker]
+
+    def publish(self, data, extension, limit):
+        with self.lock:
+            ref = super().publish(data, extension, limit)
+            if (refs := self.active.get(get_ident())) is not None:
+                refs.add(Path(ref["path"]).name)
+            return ref
+
+    def sweep(self, retained, *, shutdown=False):
+        from standpoint.cli import _directory_fd, _require_same_directory
+
+        with self.lock, _directory_fd(self.directory) as fd:
+            self._check_directory(fd)
+            for refs in self.active.values():
+                retained.update(refs)
+            for name in os.listdir(fd):
+                artifact = _EVIDENCE_NAME.fullmatch(name)
+                journal = shutdown and name in {"requests.sqlite", "requests.sqlite-shm", "requests.sqlite-wal"}
+                if (artifact or journal) and name not in retained:
+                    os.unlink(name, dir_fd=fd)
+            _require_same_directory(self.directory, fd)
+            if shutdown:
+                self.directory.rmdir()
+
+
+def _evidence_names(result, evidence):
+    for ref in evidence:
+        yield Path(ref["path"]).name
+    for observed in (result, result.get("observation", {})):
+        if ref := observed.get("image", {}).get("evidence"):
+            yield Path(ref["path"]).name
 
 
 class DispatchCancellation:
@@ -1229,6 +1360,8 @@ class SessionActor:
         self.published_lease = None
         self.prior_close_lease = None
         self.proposals = {}
+        self.expired_proposals = set()
+        self.open_request_id = None
         self.program_image = None
         self.browser = None
         self.opened = None
@@ -1377,11 +1510,7 @@ class SessionActor:
                 pass
         return ()
 
-    def pending_verification(self, proposal):
-        if proposal is None:
-            return _hold("verification", "proposal_unavailable", "inspect_session")
-        return _hold("verification", "proposal_pending", "wait_verify", retry_after_ms=50,
-                     result=self._verification(proposal, delivery_evidence(None), pending=True))
+    pending_verification = staticmethod(_pending_verification)
 
     def _terminal(self, proposal, settled):
         original, body = proposal.metadata, settled.native_body
@@ -2329,7 +2458,8 @@ class SessionActor:
                 return Outcome(False, "STALE_FRAME")
             self.observation = Observation(identity, self.session, frame, metadata, window, tuple(retained_targets),
                                            document_id=document_id,
-                                           scale=getattr(request, "scale", None) or _request_scale())
+                                           scale=getattr(request, "scale", None) or _request_scale(),
+                                           request_id=request.get("request_id"))
             self.observation.program_controls = controls
             self.observation.windows = windows
             self.observation.raster = "click_at" in result["capabilities"]["actions"]
@@ -2878,8 +3008,10 @@ class SerialVmActor(SessionActor):
         context = _context(self.lease)
         metadata = dict(frame_id=identity, sequence=sequence, generation=generation,
                         control_epoch=context["control_epoch"])
+        request_id = request.get("request_id") if isinstance(request, Mapping) else getattr(request, "request_id", None)
         self.observation = Observation(identity, self.session, text, metadata, None,
-                                       scale=getattr(request, "scale", None) or _request_scale())
+                                       scale=getattr(request, "scale", None) or _request_scale(),
+                                       request_id=request_id)
         return Outcome(True, "OK", {
             "schema": OBSERVATION_SCHEMA, "session_id": self.identity, "context": context,
             "observation_id": identity,
@@ -2944,8 +3076,8 @@ class TransportCoordinator(Dispatcher):
         self.identity = LaneIdentity("agent", f"transport-{uuid4().hex}")
         self.state = Path(state) / self.identity.agent_instance
         self.state.mkdir(mode=0o700)
-        self.images = ObservationEvidence(self.state, self.identity, directory_identity=self.state.stat(),
-                                          prefix=self.state.name + "/")
+        self.images = _TransportEvidence(self.state, self.identity, directory_identity=self.state.stat(),
+                                         prefix=self.state.name + "/")
         self.allocate = allocate
         self.programs = ProgramInventory()
         self.browsers = BrowserInventory(state)
@@ -2953,6 +3085,8 @@ class TransportCoordinator(Dispatcher):
         self.vm_registry = vm_registry
         self.vm_cursor = uuid4().hex
         self.lock = Lock()
+        self.calls_finished = Condition(self.lock)
+        self.active_requests = Counter()
         try:
             configured_limit = int(os.environ.get("STANDPOINT_MAX_SESSIONS", ""))
         except ValueError:
@@ -2961,7 +3095,7 @@ class TransportCoordinator(Dispatcher):
         self.shutdown_lock = Lock()
         self.stopping = Event()
         # An opening actor becomes listable after publication or a cleanup failure.
-        self.sessions, self.flights = {}, {}
+        self.sessions, self.closed_sessions, self.flights = {}, {}, {}
         self.responses = {}
         self.listing = set()
         self.closed = None
@@ -2971,7 +3105,7 @@ class TransportCoordinator(Dispatcher):
                     SESSION_LIST: self._list, SESSION_OPEN: SessionActor.open,
                     SESSION_CLOSE: SessionActor.close, SESSION_RESUME: SessionActor.resume, OBSERVE: SessionActor.observe,
                     PROPOSE: SessionActor.propose, WAIT_VERIFY: SessionActor.verify}
-        requests = RequestStore(self.state / "requests.sqlite", namespace=self.identity.agent_instance)
+        requests = _TransportJournal(self.state / "requests.sqlite", namespace=self.identity.agent_instance)
         super().__init__(requests, authority=None, handlers=handlers, observation_image=self.images.read_image)
         # Publish the context and check raster revocation in the same critical section.
         self._contexts_lock = RLock()
@@ -3194,11 +3328,65 @@ class TransportCoordinator(Dispatcher):
             if pending:
                 return _hold("session_list", "session_status_pending", "retry_session_list", retry_after_ms=50)
         with self.lock:
-            return Outcome(True, "OK", {"sessions": [actor.snapshot() for actor in self.sessions.values()]})
+            return Outcome(True, "OK", {"sessions": [actor.snapshot() for actor in self.sessions.values()
+                                                      if actor.state != "CLOSED"]})
+
+    def _trim_journal(self):
+        pinned = set(self.active_requests) | self.flights.keys()
+        for actor in self.sessions.values():
+            pinned.add(actor.open_request_id)
+            if (proposal := actor.proposal) is not None:
+                pinned.add(proposal.request_id)
+            observed = actor.observation
+            if (getattr(observed, "request_id", None) is not None and observed.frame is not None
+                    and observation_remaining_ns(observed.expires_ns) > 0):
+                pinned.add(observed.request_id)
+        _, replies = self.requests.trim(pinned)
+        # A claim can still be replayable after a failed terminal write.
+        with self.requests._transaction() as db:
+            incomplete = {key for (key,) in db.execute(
+                "SELECT id FROM requests WHERE namespace=? AND reply IS NULL", (self.requests.namespace,))}
+        retained_requests = pinned | incomplete | {reply["request_id"] for reply in replies}
+        retained_proposals = {reply["result"].get("proposal_id") for reply in replies
+                              if reply["op"] in {PROPOSE, WAIT_VERIFY}}
+        retained_closes = {reply["result"].get("session_id") for reply in replies if reply["op"] == SESSION_CLOSE}
+
+        def replayable(proposal):
+            return proposal.request_id in retained_requests or proposal.identity in retained_proposals
+
+        for key, closed in tuple(self.closed_sessions.items()):
+            closed.proposals = {key: proposal for key, proposal in closed.proposals.items() if replayable(proposal)}
+            if closed.close_request_id not in retained_requests and key not in retained_closes and not closed.proposals:
+                del self.closed_sessions[key]
+        retained = {name for reply in replies for name in _evidence_names(reply["result"], reply["evidence"])}
+        for actor in self.sessions.values():
+            proposals = actor.proposals.copy()
+            actor.expired_proposals = {key for key, proposal in proposals.items() if not replayable(proposal)}
+            self._prune_proposals(actor)
+        for actor in (*self.sessions.values(), *self.closed_sessions.values()):
+            for proposal in actor.proposals.copy().values():
+                outcome = proposal.outcome
+                if outcome is not None:
+                    retained.update(_evidence_names(outcome.result, outcome.evidence))
+        self.images.sweep(retained)
+
+    @staticmethod
+    def _prune_proposals(actor):
+        # A queued verifier may still hold a proposal from before the trim.
+        if not actor.busy and (expired := getattr(actor, "expired_proposals", None)):
+            for key in expired:
+                actor.proposals.pop(key, None)
+            expired.clear()
 
     def _record(self, request, sha, outcome):
         reply = _reply(request, sha, outcome)
+        proposal_id = request["args"].get("proposal_id") if request["op"] == WAIT_VERIFY else None
+        if proposal_id is not None:
+            reply["result"].setdefault("proposal_id", proposal_id)
         self.requests.complete(request["request_id"], sha, reply)
+        if proposal_id is not None and (actor := self.sessions.get(request["context"]["session_id"])) is not None:
+            # A busy actor may already have deferred reclamation for this proposal.
+            actor.expired_proposals.discard(proposal_id)
         return reply
 
     def _publish_context(self, actor, request, sha, reply):
@@ -3222,6 +3410,10 @@ class TransportCoordinator(Dispatcher):
         return reply
 
     def _run(self, actor, request, sha, *, pending=None):
+        with self.images.track():
+            return self._run_tracked(actor, request, sha, pending=pending)
+
+    def _run_tracked(self, actor, request, sha, *, pending):
         op = request["op"]
         try:
             if op in {SESSION_OPEN, OBSERVE, PROPOSE} and getattr(request, "scale", None) is None:
@@ -3271,7 +3463,10 @@ class TransportCoordinator(Dispatcher):
                             self.programs.witness(actor.program_image)
                     if pending is not None:
                         reply = _reply(request, sha, outcome)
+                        proposal_id = request["args"]["proposal_id"]
+                        reply["result"].setdefault("proposal_id", proposal_id)
                         self.requests.finish_wait(request["request_id"], sha, pending, reply)
+                        actor.expired_proposals.discard(proposal_id)
                         return reply
                     return self._record(request, sha, outcome)
                 except Exception:
@@ -3288,7 +3483,12 @@ class TransportCoordinator(Dispatcher):
                     self.flights.pop(request["request_id"], None)
                     self.responses.pop(request["request_id"], None)
                     actor.pending_jobs -= 1
+                    self._prune_proposals(actor)
                     if actor.state == "CLOSED":
+                        self.sessions.pop(actor.identity, None)
+                        if op == SESSION_CLOSE and actor.close_context is not None:
+                            self.closed_sessions[actor.identity] = _ClosedSession(
+                                actor.identity, actor.close_context, request["request_id"], actor.proposals)
                         actor.pool.shutdown(wait=False)
         finally:
             if retired is not None:
@@ -3332,10 +3532,12 @@ class TransportCoordinator(Dispatcher):
 
     def _recover_proposal(self, actor, proposal):
         try:
-            actor._rejoin(proposal)
+            with self.images.track() if hasattr(self, "images") else nullcontext():
+                actor._rejoin(proposal)
         finally:
             with self.lock:
                 actor.pending_jobs -= 1
+                self._prune_proposals(actor)
 
     def _wait_original(self, request, identity, sha, deadline):
         key, original = request["request_id"], request["args"]["original_request_id"]
@@ -3440,7 +3642,8 @@ class TransportCoordinator(Dispatcher):
         if terminal["op"] == PROPOSE and result.get("delivery", {}).get("status") == "unknown":
             proposal_id = result.get("proposal_id")
             with self.lock:
-                pair = next(((actor, actor.proposals[proposal_id]) for actor in self.sessions.values()
+                pair = next(((actor, actor.proposals[proposal_id])
+                             for actor in (*self.sessions.values(), *getattr(self, "closed_sessions", {}).values())
                              if proposal_id in actor.proposals), None)
                 if pair is not None:
                     actor, proposal = pair
@@ -3520,8 +3723,58 @@ class TransportCoordinator(Dispatcher):
             return self._publish_context(actor, request, sha, saved)
 
     def _dispatch(self, request, identity):
-        # Durable replies can predate structured error details.
-        return _with_error_detail(self._dispatch_request(request, identity))
+        keys = {request["request_id"]}
+        if original := request["args"].get("original_request_id"):
+            keys.add(original)
+        with self._track_requests(keys, request=request):
+            # Durable replies can predate structured error details.
+            return _with_error_detail(self._dispatch_request(request, identity))
+
+    def dispatch_mcp(self, tool, params, identity):
+        with self._mcp_reply_scope(params):
+            return super().dispatch_mcp(tool, params, identity)
+
+    def dispatch_mcp_call(self, tool, params, identity, call):
+        from standpoint.mcp import _dispatch_bound_call
+
+        with self._mcp_reply_scope(params):
+            return _dispatch_bound_call(self, tool, params, identity, call)
+
+    def _mcp_reply_scope(self, params):
+        request_id = params.get("request_id") if isinstance(params, dict) else None
+        return self._track_requests({request_id}) if isinstance(request_id, str) else nullcontext()
+
+    @contextmanager
+    def _track_requests(self, keys, *, request=None):
+        with self.calls_finished:
+            registered = not self.stopping.is_set()
+            if registered:
+                # A verification can be admitted before it has a reply to retain its proposal.
+                if request is not None and request["op"] == WAIT_VERIFY:
+                    session = request["context"].get("session_id")
+                    actor = self.sessions.get(session) or self.closed_sessions.get(session)
+                    if actor is not None:
+                        proposal = actor.proposals.get(request["args"].get("proposal_id"))
+                        if proposal is not None and proposal.context == request["context"]:
+                            keys.add(proposal.request_id)
+                self.active_requests.update(keys)
+        try:
+            yield
+        finally:
+            if registered:
+                with self.calls_finished:
+                    for key in keys:
+                        self.active_requests[key] -= 1
+                        if self.active_requests[key] == 0:
+                            del self.active_requests[key]
+                    if not self.stopping.is_set() and self.requests.admissions >= _JOURNAL_BATCH:
+                        try:
+                            self._trim_journal()
+                        except (OSError, sqlite3.Error, ValueError):
+                            # The next sweep can retry a transient storage failure.
+                            pass
+                    if not self.active_requests:
+                        self.calls_finished.notify_all()
 
     def _dispatch_request(self, request, identity):
         started = getattr(request, "started", time.monotonic())
@@ -3542,7 +3795,10 @@ class TransportCoordinator(Dispatcher):
         with self.lock:
             if identity != self.identity or self.stopping.is_set():
                 return denied
-            actor = self.sessions.get(request["context"].get("session_id"))
+            session_id = request["context"].get("session_id")
+            actor = self.sessions.get(session_id)
+            if actor is None and op in {SESSION_CLOSE, PROPOSE, WAIT_VERIFY}:
+                actor = self.closed_sessions.get(session_id)
             if not _unbound(request) and actor is None:
                 return denied
             if op == PROPOSE:
@@ -3613,6 +3869,9 @@ class TransportCoordinator(Dispatcher):
                 claim = self.requests.claim(request_id, sha)
                 if claim is not None:
                     return _reply(request, sha, Outcome(False, "UNCERTAIN_OUTCOME"))
+                if op == SESSION_CLOSE and isinstance(actor, _ClosedSession):
+                    # A dry-run reply has no session ID for the journal sweep to read.
+                    actor.close_request_id = request_id
                 if request["dry_run"]:
                     return self._record(request, sha, _hold(op, "dry_run", "submit_new_request"))
                 if op in {CAPABILITIES, LAUNCH_LIST}:
@@ -3621,15 +3880,14 @@ class TransportCoordinator(Dispatcher):
                     self.listing.add(request_id)
                 else:
                     if op == SESSION_OPEN:
-                        active = set(self.flights.values()) | {
-                            owner for owner in self.sessions.values() if owner.state != "CLOSED"
-                        }
+                        active = set(self.flights.values()) | set(self.sessions.values())
                         if len(active) >= self.max_open_sessions:
                             return self._record(request, sha, _hold("session_open", "active_session_limit",
                                                                   "close_session_and_submit_new_request"))
                         actor_type = (self.vm_actor if request["args"]["launch"]["kind"] == "vm" and self.vm_actor
                                       else SessionActor)
                         actor = actor_type(self.identity, self.allocate, self.stopping, self.images, self.requests)
+                        actor.open_request_id = request_id
                     elif actor.state == "CLOSED":
                         outcome = actor.close() if op == SESSION_CLOSE else actor.verify(request)
                         return self._record(request, sha, outcome)
@@ -3695,4 +3953,14 @@ class TransportCoordinator(Dispatcher):
                 clean = False
             finally:
                 actor.pool.shutdown(wait=True)
+        with self.calls_finished:
+            self.calls_finished.wait_for(lambda: not self.active_requests)
+            self.sessions = {key: actor for key, actor in self.sessions.items() if actor.state != "CLOSED"}
+            self.closed_sessions.clear()
+        self.clear_action_contexts()
+        try:
+            self.images.sweep(set(), shutdown=True)
+        except (OSError, ValueError):
+            clean = False
+        RequestStore._locks.pop(self.requests.path.resolve(), None)
         return clean

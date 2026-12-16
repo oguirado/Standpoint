@@ -43,11 +43,18 @@ let clicks = 0, inputs = 0;
 const events = [];
 const geometry = () => ({screenX, screenY, outerWidth, outerHeight, innerWidth, innerHeight,
                          devicePixelRatio, focused: document.hasFocus()});
+const rendererStarted = performance.now();
+let rafMs = null;
+requestAnimationFrame(() => { rafMs = Math.round(performance.now() - rendererStarted); });
 let atClick;
 function report() {
     const state = {clicks, inputs, value: field.value};
     // Keep typed and stale replay readbacks byte-for-byte comparable.
-    if (!inputs) Object.assign(state, {geometry: atClick || geometry(), events});
+    if (!inputs) Object.assign(state, {geometry: atClick || geometry(), events, renderer: {
+        visibilityState: document.visibilityState, hidden: document.hidden,
+        raf_fired: rafMs !== null, raf_ms: rafMs,
+        sample_ms: Math.round(performance.now() - rendererStarted),
+    }});
     fetch("/state", { method: "POST", cache: "no-store",
         body: JSON.stringify(state) }).catch(() => {});
 }
@@ -848,6 +855,9 @@ def browser_click_diagnostic(reply):
     def token(value):
         return value if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", value) else None
 
+    def bounded_ms(value):
+        return type(value) in (int, float) and 0 <= value <= 60_000
+
     result = reply.get("result") or {}
     delivery = result.get("delivery") or {}
     effect = result.get("effect")
@@ -858,7 +868,7 @@ def browser_click_diagnostic(reply):
         reason = detail.get("reason") if detail.get("stage") == "browser_input" else None
         if not isinstance(reason, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
             reason = None
-    return {
+    diagnostic = {
         "delivery": {
             "status": token(delivery.get("status")),
             "dispatch_count": count if type(count) is int and count in (0, 1) else None,
@@ -866,6 +876,24 @@ def browser_click_diagnostic(reply):
         },
         "effect": {"kind": token(effect.get("kind")), "status": token(effect.get("status"))} if effect else None,
     }
+    trace = {}
+    if reason and (rpc := re.search(r"_t([0-9]{1,4})_b([0-9]{1,4})$", reason)):
+        trace.update(rpc_elapsed_ms=int(rpc[1]), rpc_remaining_ms=int(rpc[2]))
+    timing = reply.get("timing")
+    if isinstance(timing, dict):
+        total = timing.get("total_ms")
+        if bounded_ms(total):
+            trace["total_ms"] = total
+        stages = timing.get("stages")
+        for stage in stages[:24] if isinstance(stages, list) else ():
+            if isinstance(stage, dict) and stage.get("name") == "dispatch":
+                ms = stage.get("ms")
+                if bounded_ms(ms):
+                    trace["dispatch_ms"] = ms
+                break
+    if trace:
+        diagnostic["trace"] = trace
+    return diagnostic
 
 
 def browser_page_diagnostic(sample, box, frame):
@@ -898,9 +926,21 @@ def browser_page_diagnostic(sample, box, frame):
         events.append(dict(type=row["type"], **coords, focused=focused(row),
                            tag=row.get("tag") if row.get("tag") in ("HTML", "BODY", "LABEL", "INPUT") else None,
                            id=row.get("id") if row.get("id") in ("", "field") else None))
-    return dict(page_clicks=integer(sample.get("clicks")), target_box=target,
-                frame_size={key: integer(frame.get(key)) for key in ("width", "height")},
-                screen_point=point, geometry=window, events=events)
+    diagnostic = dict(page_clicks=integer(sample.get("clicks")), target_box=target,
+                      frame_size={key: integer(frame.get(key)) for key in ("width", "height")},
+                      screen_point=point, geometry=window, events=events)
+    renderer = sample.get("renderer", {} if not sample else None)
+    if isinstance(renderer, dict):
+        visibility = renderer.get("visibilityState")
+        trace = {"visibilityState": visibility if visibility in ("visible", "hidden") else None}
+        for key in ("hidden", "raf_fired"):
+            value = renderer.get(key)
+            trace[key] = value if type(value) is bool else None
+        for key in ("raf_ms", "sample_ms"):
+            value = renderer.get(key)
+            trace[key] = value if type(value) in (int, float) and 0 <= value <= 60_000 else None
+        diagnostic["renderer"] = trace
+    return diagnostic
 
 
 def browser_case(rpc, inputs, report):

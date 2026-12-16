@@ -1532,6 +1532,7 @@ pub(crate) struct Candidate {
     pub dir: PathBuf,
     pub id: String,
     window_name: Option<String>,
+    fresh: bool,
     package: Option<ChromePackage>,
     sealed: Option<WindowSeal>,
 }
@@ -1690,6 +1691,7 @@ impl Candidate {
             root: root.into(),
             dir: dir.into(),
             window_name: None,
+            fresh: false,
             package,
             sealed: None,
         })
@@ -1962,6 +1964,9 @@ impl Candidate {
         ]);
         if let Some(name) = &self.window_name {
             cmd.arg(format!("--window-name={name}"));
+        }
+        if self.fresh {
+            cmd.arg(FRESH_BROWSER_BACKGROUNDING);
         }
         Ok(cmd)
     }
@@ -2534,11 +2539,14 @@ pub(crate) fn discover(app: Option<&str>, root: Option<&Path>) -> Result<Value> 
     };
     Ok(json!({"applications":[row],"effective_dependencies":dependencies}))
 }
+pub(crate) const FRESH_BROWSER_BACKGROUNDING: &str = "--disable-backgrounding-occluded-windows";
+
 /// The packaged Google Chrome on a fresh owned root, prepared for its startup window name.
 pub(crate) fn fixture(root: &Path) -> Result<Candidate> {
     let launcher = Path::new(LAUNCHER);
     let package = ChromePackage::resolve(launcher)?;
     let mut p = Candidate::new(launcher, root, &root.join("Default"), Some(package))?;
+    p.fresh = true;
     p.prepare()?;
     // A fresh profile can acquire credentials once its browser runs. Track the same private
     // staging directory as a clone, with the owner record outside the browser's user-data root.

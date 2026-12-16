@@ -533,6 +533,13 @@ def _dispatch_bound_call(dispatcher, tool, params, identity, call):
 
 
 def _tool_reply(message_id, dispatcher, name, arguments, identity, started, *, call=None):
+    # Keep request evidence pinned through context publication and the last file read.
+    scope = getattr(type(dispatcher), "_mcp_reply_scope", None)
+    with scope(dispatcher, arguments) if scope is not None else nullcontext():
+        return _render_tool_reply(message_id, dispatcher, name, arguments, identity, started, call=call)
+
+
+def _render_tool_reply(message_id, dispatcher, name, arguments, identity, started, *, call):
     # The cooperative dispatcher binds only an authenticated, request-scoped
     # owner and carries this clock through its last pre-input check.
     cooperative = getattr(dispatcher, "dispatch_mcp_call", None) if call is not None else None

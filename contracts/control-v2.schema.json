@@ -551,13 +551,44 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["stage", "reason"],
+          "dependentRequired": {"launch_reason": ["child_stderr_tail"], "cause": ["child_stderr_tail"]},
           "oneOf": [
-            {"required": ["executable", "argv_class", "exit_status"]},
+            {
+              "required": ["executable", "argv_class", "exit_status"],
+              "not": {"required": ["child_stderr_tail"]}
+            },
             {"properties": {"stage": {"enum": ["browser_input", "browser_observe"]}}, "maxProperties": 2},
             {
               "properties": {"stage": {"enum": ["allocation", "program_open"]}},
               "required": ["next_action"],
-              "maxProperties": 5
+              "maxProperties": 5,
+              "not": {"required": ["child_stderr_tail"]}
+            },
+            {
+              "required": ["child_stderr_tail"],
+              "oneOf": [
+                {
+                  "properties": {"stage": {"const": "program_open"}},
+                  "required": ["exit_status", "next_action"],
+                  "propertyNames": {"enum": ["stage", "reason", "exit_status", "next_action",
+                                             "child_stderr_tail", "launch_reason"]}
+                },
+                {
+                  "properties": {"stage": {"const": "browser_launch"}},
+                  "required": ["executable", "argv_class", "exit_status"],
+                  "propertyNames": {"enum": ["stage", "reason", "executable", "argv_class", "exit_status",
+                                             "next_action", "child_stderr_tail", "launch_reason", "cause"]}
+                }
+              ],
+              "if": {"properties": {"child_stderr_tail": {"type": "null"}}},
+              "then": {
+                "properties": {"reason": {"const": "not_captured"}},
+                "required": ["launch_reason"]
+              },
+              "else": {
+                "properties": {"reason": {"not": {"const": "not_captured"}}},
+                "not": {"required": ["launch_reason"]}
+              }
             }
           ],
           "properties": {
@@ -569,7 +600,25 @@
             "mode": {"type": "string", "pattern": "^[0-7]{4}$"},
             "length_bytes": {"type": "integer", "minimum": 1},
             "limit_bytes": {"type": "integer", "minimum": 1},
-            "exit_status": {"type": ["integer", "null"]}
+            "exit_status": {"type": ["integer", "null"]},
+            "child_stderr_tail": {
+              "description": "Redacted child stderr, or null if uncaptured. The producer also limits the UTF-8 encoding to 512 bytes.",
+              "type": ["string", "null"],
+              "maxLength": 512,
+              "pattern": "^[^\\n]*(?:\\n[^\\n]*){0,2}(?![\\s\\S])"
+            },
+            "launch_reason": {"type": "string", "pattern": "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?![\\s\\S])"},
+            "cause": {
+              "description": "Sanitized operating system cause reported by a Browser launcher.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "errno"],
+              "properties": {
+                "kind": {"enum": ["not_found", "permission_denied", "invalid_input", "unsupported", "timed_out",
+                                  "already_exists", "storage_full", "other"]},
+                "errno": {"type": ["integer", "null"], "minimum": -2147483648, "maximum": 2147483647}
+              }
+            }
           }
         }
       },

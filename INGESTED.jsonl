@@ -23,3 +23,9 @@
 {"at": "2026-12-16T11:10Z", "kind": "report", "outcome": "refused", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-x11-rs.md", "reason": "missing agent", "sha": "dcb7025b126b2af0e860fec6cc26dce15a68f805"}
 {"at": "2026-12-16T11:20Z", "kind": "report", "outcome": "refused", "path": "inbox/geminitask/2026-12-16-bakeoff-b-standpoint-coordinator-py.md", "reason": "missing agent", "sha": "51c8ddfdd5577912c10372b15d9794bc8d2a9d44"}
 {"at": "2026-12-16T11:20Z", "kind": "report", "outcome": "refused", "path": "inbox/geminitask/2026-12-16-bakeoff-b-standpoint-mcp-py.md", "reason": "missing agent", "sha": "5cc75d1b87d53d262078c096f9ae8c77fd94a1ac"}
+{"at": "2026-12-16T11:30Z", "kind": "report", "outcome": "refused", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-authority.md", "reason": "missing agent", "sha": "94732cbbd5ba85d7b04f64df27fead892f00dbb1"}
+{"at": "2026-12-16T11:30Z", "kind": "report", "outcome": "refused", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-cdp.md", "reason": "missing agent", "sha": "1c30b2128b5367e8dae411c3a793a03ed9748d81"}
+{"at": "2026-12-16T11:30Z", "kind": "report", "outcome": "refused", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-environment.md", "reason": "missing agent", "sha": "a0b0ed5f0b9644ceed4ebf60d062d5c290311407"}
+{"at": "2026-12-16T11:30Z", "kind": "report", "outcome": "refused", "path": "inbox/geminitask/2026-12-16-bakeoff-b-src-x11.md", "reason": "missing agent", "sha": "7c8d3c96821db098519bc90aee071912de15cd7a"}
+{"at": "2026-12-16T11:30Z", "kind": "report", "outcome": "refused", "path": "inbox/geminitask/2026-12-16-bakeoff-b-standpoint-coordinator.md", "reason": "missing agent", "sha": "ea32a425f30222d6fb7fec404d6fd7d21db80cc7"}
+{"at": "2026-12-16T11:30Z", "kind": "report", "outcome": "refused", "path": "inbox/geminitask/2026-12-16-bakeoff-b-standpoint-mcp.md", "reason": "missing agent", "sha": "198c0fde1d1d99045bbfdcb053dcca2f28acf257"}

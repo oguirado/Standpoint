@@ -2147,7 +2147,16 @@ class SessionActor:
                         native_body=trace.get("proposal")))
                     evidence = self._native_evidence(trace.get("reply"))
                 except (OSError, ValueError, KeyError, TypeError):
-                    result = self._verification(proposal, delivery_evidence(None, attempted=not cancellation.cancelled))
+                    delivery = delivery_evidence(None, attempted=not cancellation.cancelled)
+                    if cdp and settled is None and action["kind"] == "click" and delivery["status"] == "unknown":
+                        reason = getattr(error, "code", None)
+                        if reason == "delivery_uncertain":
+                            detail = getattr(error, "detail", None)
+                            if isinstance(detail, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", detail):
+                                reason = detail
+                        if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+                            delivery["reason"] = reason
+                    result = self._verification(proposal, delivery)
                 result.update(decision_sha256=proposal.supplied.sha256, planner_calls=[])
                 if result["status"] == "refused":
                     code = "CANCELLED" if cancellation.cancelled else "REFUSED"

@@ -2521,7 +2521,7 @@ impl Binding {
             .ok_or_else(|| Fault::refuse("epoch_exhausted"))?;
         self.grant.take();
         let mut attempted = false;
-        let result = timed("cdp", || {
+        let result = timed("cdp", || -> Result<Output> {
             let b = self.owned_browser.as_mut().unwrap();
             let at = b
                 .publication
@@ -2620,10 +2620,14 @@ impl Binding {
                 vec![],
             ))
         });
-        if attempted && result.is_err() {
+        if attempted && let Err(error) = &result {
             self.uncertain = true;
             self.revoke();
-            return Err(Fault::refuse("delivery_uncertain"));
+            let mut fault = Fault::refuse("delivery_uncertain");
+            if matches!(input, BrowserInput::Click { .. }) {
+                fault.detail.clone_from(&error.code);
+            }
+            return Err(fault);
         }
         result
     }

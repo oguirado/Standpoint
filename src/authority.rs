@@ -1,5 +1,7 @@
 #[path = "custody.rs"]
 pub mod custody;
+#[path = "run_executor.rs"]
+pub mod run_executor;
 #[path = "run_grounding.rs"]
 mod run_grounding;
 use crate::{
@@ -866,6 +868,7 @@ struct WatchedWindows {
     /// Also observe events consumed by refresh and publication during settlement.
     raster: Option<RasterFence>,
     search: Option<run_grounding::SearchDamage>,
+    run_region: Option<run_executor::RegionCheck>,
 }
 
 struct ProgramWindows {
@@ -2687,6 +2690,16 @@ impl Binding {
     }
 
     fn browser_input(&mut self, id: &str, input: BrowserInput) -> Result<Output> {
+        self.browser_input_checked(id, input, None)
+    }
+
+    fn browser_input_checked(
+        &mut self,
+        id: &str,
+        input: BrowserInput,
+        mut press: Option<run_executor::BrowserPress<'_, '_>>,
+    ) -> Result<Output> {
+        let entry = Instant::now();
         self.browser_publication(id)?;
         self.owned.as_mut().unwrap().sample_source_access();
         let b = self.owned_browser.as_ref().unwrap();
@@ -2741,8 +2754,12 @@ impl Binding {
                 .take()
                 .filter(|at| at.frame == id)
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
-            b.port.trace_click(click);
+            if click {
+                let child = DEADLINE.get().and_then(|deadline| deadline.child_end);
+                b.port.start_click_trace(entry, child, press.is_none());
+            }
             owned_cdp_deadline(&mut b.port)?;
+            b.port.trace_click_cutoff();
             let surface = (&b.profile, self.x.as_ref(), &self.w);
             let (mut effect, successor) = if let Some(accept) = modal_key {
                 let effect = b.port.owned_dialog_input(
@@ -2770,6 +2787,7 @@ impl Binding {
             } else {
                 b.port
                     .check_owned_document(surface.0, surface.1, surface.2, &at.document)?;
+                b.port.trace_click_phase("document_ms");
                 phase = "pre_project";
                 require(at.document.tab_selected, "unsupported_capability")?;
                 let field = at.field(input.target())?;
@@ -2793,6 +2811,7 @@ impl Binding {
                     .port
                     .owned_fields(&at.document, &self.w, id, self.sequence)?;
                 require(current.iter().any(|f| f == field), "stale_browser_target")?;
+                b.port.trace_click_phase("projection_ms");
                 if click {
                     x11::grabbed(&self.x, || {
                         require(
@@ -2802,10 +2821,19 @@ impl Binding {
                             "stale_browser_target",
                         )
                     })?;
+                    b.port.trace_click_phase("surface_ms");
                     phase = "pre_hover";
                     // OwnedBrowser is admitted only by open_owned_browser with Placement::New.
+                    b.port.trace_click_phase("hover_ms");
                     b.port.hover_control(&at.document, &self.w, field, || {
-                        hover_browser_field(&self.x, &self.w, field)
+                        if let Some(press) = &mut press {
+                            press.check()?;
+                        }
+                        let motion = hover_browser_field(&self.x, &self.w, field)?;
+                        if let Some(press) = &mut press {
+                            press.moved();
+                        }
+                        Ok(motion)
                     })?;
                     phase = "pre_reproject";
                     owned_cdp_deadline(&mut b.port)?;
@@ -2815,6 +2843,9 @@ impl Binding {
                     require(after.iter().any(|f| f == field), "stale_browser_target")?;
                 }
                 phase = "pre_input";
+                if let Some(press) = &mut press {
+                    press.before_send(&self.x, &self.w)?;
+                }
                 match b
                     .port
                     .owned_input(surface, &at.document, field, &input, next, &mut attempted)
@@ -2843,7 +2874,11 @@ impl Binding {
             ))
         });
         if click {
-            self.owned_browser.as_mut().unwrap().port.trace_click(false);
+            self.owned_browser
+                .as_mut()
+                .unwrap()
+                .port
+                .finish_click_trace();
         }
         self.finish_browser_input(result, attempted, click, phase)
     }
@@ -3388,6 +3423,18 @@ impl Binding {
         focus: Option<FocusProgram>,
         program_target: Option<ProgramTarget<'_>>,
         input: Option<RasterDispatch<'_, '_>>,
+    ) -> Result<Output> {
+        self.dispatch_checked(frame, g, focus, program_target, input, None)
+    }
+
+    fn dispatch_checked(
+        &mut self,
+        frame: &str,
+        g: &Gesture,
+        focus: Option<FocusProgram>,
+        program_target: Option<ProgramTarget<'_>>,
+        input: Option<RasterDispatch<'_, '_>>,
+        mut press: Option<run_executor::ProgramPress<'_, '_>>,
     ) -> Result<Output> {
         let (raster, mut wake, run_hover, guard) = match input {
             Some(input) => {
@@ -3963,6 +4010,11 @@ impl Binding {
             } else {
                 staged.as_ref().map(|_| 1)
             };
+            if run_hover.is_some()
+                && let Some(condition) = &dead.run_region
+            {
+                condition.check(&self.x, &self.w)?;
+            }
             if stage_click && staged.is_none() {
                 let proof = raster.expect("staged raster proof");
                 let (left, top, width, height) = proof.region;
@@ -4007,6 +4059,10 @@ impl Binding {
                 .take()
                 .map(|record| record?.begin(&self.x, &self.w, owned_hit.as_ref(), &strokes, owned))
                 .transpose()?;
+            if let Some(press) = &mut press {
+                require(self.credits.contains(frame), "stale_frame")?;
+                press.check(&self.x, &self.w)?;
+            }
             authority_live()?;
             if let Some(run) = run_hover {
                 run.window.check()?;
@@ -4118,6 +4174,12 @@ impl Binding {
             }
             Ok(delivery)
         });
+        if run_hover.is_some()
+            && let Some(wake) = wake
+        {
+            wake.run_motion =
+                moved.get() || attempted && matches!(g, Gesture::Click(..) | Gesture::Pointer(_));
+        }
         if moved.get() && outcome.is_err() {
             // A failed hover may have consumed authority events or changed the
             // visible receiver. Require a new publication before another action.
@@ -4715,6 +4777,7 @@ impl Binding {
     }
 }
 struct Live {
+    run_owner: crate::run_reactor::Owner,
     display: u16,
     pid: u32,
     start_time: u64,
@@ -4771,6 +4834,7 @@ impl Service {
         self.live.insert(
             id,
             Live {
+                run_owner: crate::run_reactor::Owner::default(),
                 display,
                 pid: b.w.pid,
                 start_time: b.w.start_time,
@@ -7614,6 +7678,7 @@ impl RasterFence {
 /// Reuse the checked motion's DAMAGE subscription after the button. A hit
 /// wakes a full capture; silence never licenses skipping an intervening tick.
 struct RasterWake<'x> {
+    run_motion: bool,
     x: &'x X,
     damage: Option<x11::HoverDamage<'x>>,
     moved: bool,
@@ -8844,6 +8909,7 @@ impl Visual {
         };
         let x = Arc::clone(&b.x);
         let mut wake = RasterWake {
+            run_motion: false,
             x: &x,
             damage: None,
             moved: false,
@@ -8862,6 +8928,9 @@ impl Visual {
                 }),
             )
         });
+        if hover.is_some() {
+            record["motion"] = json!(wake.run_motion);
+        }
         let delivery = b.activation.as_mut().and_then(|a| a.delivery.take());
         let (dispatch_ns, dispatch_end_mono_ns) = delivery.as_ref().map_or_else(
             || (ns(dispatch), crate::action::mono_ns()),

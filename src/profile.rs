@@ -1532,6 +1532,7 @@ pub(crate) struct Candidate {
     pub dir: PathBuf,
     pub id: String,
     window_name: Option<String>,
+    fresh: bool,
     package: Option<ChromePackage>,
     sealed: Option<WindowSeal>,
 }
@@ -1690,9 +1691,16 @@ impl Candidate {
             root: root.into(),
             dir: dir.into(),
             window_name: None,
+            fresh: false,
             package,
             sealed: None,
         })
+    }
+
+    fn fresh(binary: &Path, root: &Path, package: Option<ChromePackage>) -> Result<Self> {
+        let mut candidate = Self::new(binary, root, &root.join("Default"), package)?;
+        candidate.fresh = true;
+        Ok(candidate)
     }
 
     pub fn recheck(&self) -> Result<()> {
@@ -1948,7 +1956,11 @@ impl Candidate {
             .as_ref()
             .ok_or_else(|| Fault::refuse("launcher_unqualified"))?;
         // The packaged shell launcher uses its own path to locate its sibling Chrome image.
-        let mut cmd = std::process::Command::new(&package.launcher.path);
+        self.command_for(&package.launcher.path)
+    }
+
+    fn command_for(&self, launcher: &Path) -> Result<std::process::Command> {
+        let mut cmd = std::process::Command::new(launcher);
         for (prefix, path) in self.switches()? {
             let mut arg = std::ffi::OsString::from(prefix);
             arg.push("=");
@@ -1962,6 +1974,9 @@ impl Candidate {
         ]);
         if let Some(name) = &self.window_name {
             cmd.arg(format!("--window-name={name}"));
+        }
+        if self.fresh {
+            cmd.arg(FRESH_BROWSER_BACKGROUNDING);
         }
         Ok(cmd)
     }
@@ -2534,11 +2549,13 @@ pub(crate) fn discover(app: Option<&str>, root: Option<&Path>) -> Result<Value> 
     };
     Ok(json!({"applications":[row],"effective_dependencies":dependencies}))
 }
+pub(crate) const FRESH_BROWSER_BACKGROUNDING: &str = "--disable-backgrounding-occluded-windows";
+
 /// The packaged Google Chrome on a fresh owned root, prepared for its startup window name.
 pub(crate) fn fixture(root: &Path) -> Result<Candidate> {
     let launcher = Path::new(LAUNCHER);
     let package = ChromePackage::resolve(launcher)?;
-    let mut p = Candidate::new(launcher, root, &root.join("Default"), Some(package))?;
+    let mut p = Candidate::fresh(launcher, root, Some(package))?;
     p.prepare()?;
     // A fresh profile can acquire credentials once its browser runs. Track the same private
     // staging directory as a clone, with the owner record outside the browser's user-data root.
@@ -2847,6 +2864,59 @@ mod unit_tests {
             );
         }
         assert!(check(&root.join("."), b"--profile-directory=Default").unwrap());
+    }
+
+    #[test]
+    fn x86g_fresh_command() {
+        let scratch = Scratch::new("fresh-command");
+        let default = scratch.join("Default");
+        private_dir(&default).unwrap();
+        private_write(default.join("Preferences"), b"{}").unwrap();
+        let launcher = env::current_exe().unwrap();
+        for fresh in [false, true] {
+            let candidate = if fresh {
+                Candidate::fresh(&launcher, &scratch, None)
+            } else {
+                Candidate::new(&launcher, &scratch, &default, None)
+            }
+            .unwrap();
+            assert_eq!(
+                candidate.command().unwrap_err().code,
+                "launcher_unqualified"
+            );
+            for translate in [false, true] {
+                let mut cmd = candidate.command_for(&launcher).unwrap();
+                if translate {
+                    cmd.arg("--disable-features=Translate");
+                }
+                let count = |cmd: &std::process::Command, switch: &str| {
+                    cmd.get_args().filter(|arg| *arg == switch).count()
+                };
+                assert_eq!(
+                    count(&cmd, "--disable-backgrounding-occluded-windows"),
+                    usize::from(fresh)
+                );
+                let _pipe = crate::cdp::ProfilePort::pipe(&mut cmd).unwrap();
+                for switch in [
+                    "--disable-backgrounding-occluded-windows",
+                    "--disable-renderer-backgrounding",
+                    "--disable-background-timer-throttling",
+                ] {
+                    assert_eq!(count(&cmd, switch), usize::from(fresh), "{switch}");
+                }
+                assert_eq!(
+                    cmd.get_args()
+                        .filter_map(|arg| arg.to_str()?.strip_prefix("--disable-features="))
+                        .last(),
+                    match (fresh, translate) {
+                        (true, true) => Some("Translate,CalculateNativeWinOcclusion"),
+                        (true, false) => Some("CalculateNativeWinOcclusion"),
+                        (false, true) => Some("Translate"),
+                        (false, false) => None,
+                    }
+                );
+            }
+        }
     }
 
     #[test]

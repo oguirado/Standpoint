@@ -1,5 +1,7 @@
 #[path = "custody.rs"]
 pub mod custody;
+#[path = "run_grounding.rs"]
+mod run_grounding;
 use crate::{
     Fault, Result,
     action::{Action, FocusProgram, History, Ledger, PointerAction, Proposal},
@@ -801,6 +803,7 @@ struct WatchedWindows {
     child_focus: Option<(u32, u8)>,
     /// Also observe events consumed by refresh and publication during settlement.
     raster: Option<RasterFence>,
+    search: Option<run_grounding::SearchDamage>,
 }
 
 struct ProgramWindows {
@@ -1094,6 +1097,11 @@ fn joined(before: &Frame, after: &Frame, ack: &Value) -> bool {
     let drawable = |f: &Frame| (f.xid, f.pid, f.start_time, f.width, f.height);
     before.host == after.host
         && before.session == after.session
+        && before.frame_id != after.frame_id
+        && before.source == after.source
+        && before.stride == after.stride
+        && before.depth == after.depth
+        && before.bpp == after.bpp
         && ack["frame_id"].as_str() == Some(&before.frame_id)
         && ack["control_epoch"].as_u64() == Some(after.control_epoch)
         && before.control_epoch.checked_add(1) == Some(after.control_epoch)
@@ -1893,6 +1901,9 @@ fn drain_pending(
         }
         if let Some(fence) = &mut windows.raster {
             fence.note(&event);
+        }
+        if let Some(search) = &mut windows.search {
+            search.note(&event);
         }
         *control += u64::from(windows.program_event(&event, x11::root(x), main));
         let window = match event {
@@ -3313,15 +3324,20 @@ impl Binding {
         program_target: Option<ProgramTarget<'_>>,
         input: Option<RasterDispatch<'_, '_>>,
     ) -> Result<Output> {
-        let (raster, mut wake, run_hover) = match input {
+        let (raster, mut wake, run_hover, guard) = match input {
             Some(input) => {
                 require(
                     std::ptr::eq(input.wake.x, self.x.as_ref()),
                     "display_peer_mismatch",
                 )?;
-                (Some(input.proof), Some(input.wake), input.hover)
+                (
+                    Some(input.proof),
+                    Some(input.wake),
+                    input.hover,
+                    input.guard,
+                )
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
         authority_live()?;
         self.holder.ai()?;
@@ -3669,6 +3685,7 @@ impl Binding {
                 x11::unobscured(&self.x, &self.w)?;
             } else if let (Some(_), Some(proof)) = (browser, raster) {
                 let popups = x11::browser_surface(&self.x, &self.w)?;
+                require(guard.is_none() || popups.is_empty(), "stale_browser_target")?;
                 let readback = proof.browser_readback.borrow();
                 if let Some(field) = readback
                     .as_ref()
@@ -3749,6 +3766,17 @@ impl Binding {
                         == (self.w.start_time, self.w.executable.clone()),
                     "stale_process",
                 )?;
+                if let Some(guard) = guard {
+                    use run_grounding::GuardPhase;
+                    // This grab covers both the new search and the motion or
+                    // press. No CDP or AX round trip may occur inside it.
+                    let phase = match (staged.is_some(), g) {
+                        (true, _) => GuardPhase::AfterHover,
+                        (_, Gesture::Chord(_) | Gesture::VisualText(_)) => GuardPhase::Text,
+                        _ => GuardPhase::BeforeMotion,
+                    };
+                    guard.recheck(&self.x, &self.w, browser.is_some(), focused, owned, phase)?;
+                }
                 let pixels = x11::captured_region(&self.x, &self.w, proof.region)?;
                 if let Some(stage) = &mut staged {
                     let stage: &mut StagedRasterClick<'_> = stage;
@@ -3831,6 +3859,17 @@ impl Binding {
             }
             require(*geometry == issued.0, "stale_geometry")?;
             require(*control == issued.1, "stale_focus")?;
+            if let Some(run) = run_hover {
+                run.window.check()?;
+                require(
+                    self.credits.contains(frame)
+                        && self
+                            .grant
+                            .as_ref()
+                            .is_some_and(|(id, at)| id == frame && *at == issued),
+                    "stale_frame",
+                )?;
+            }
             if let Some(selection) = &selection {
                 selection.check(&self.x)?;
                 require(
@@ -3907,6 +3946,11 @@ impl Binding {
             if let Some(run) = run_hover {
                 run.window.check()?;
             }
+            if guard.is_some() {
+                // The private writer owns this credit. Leave room for proof
+                // probes even when another caller still owns a frame.
+                release(&mut self.credits, frame)?;
+            }
             self.grant.take();
             attempted = browser_insert.is_none();
             if browser_insert.is_some() {
@@ -3974,6 +4018,23 @@ impl Binding {
                         &self.w,
                         &at.document,
                     )?;
+                    if guard.is_some() {
+                        // Re-prove scale and the full applicable field policy
+                        // after trusted motion, outside the final X grab.
+                        let fields = browser.port.owned_fields(
+                            &at.document,
+                            &self.w,
+                            frame,
+                            self.sequence,
+                        )?;
+                        require(at.fields.as_ref() == Some(&fields), "stale_browser_target")?;
+                        browser.port.check_owned_document(
+                            &browser.profile,
+                            &self.x,
+                            &self.w,
+                            &at.document,
+                        )?;
+                    }
                 }
             }
             x11::grabbed(&self.x, || {
@@ -6889,7 +6950,7 @@ mod raster_ax {
             && !states.contains(State::Defunct)
     }
 
-    fn control_role(role: Role) -> Option<&'static str> {
+    pub(super) fn control_role(role: Role) -> Option<&'static str> {
         match role {
             Role::Button | Role::PushButtonMenu => Some("button"),
             Role::ToggleButton => Some("togglebutton"),
@@ -7000,6 +7061,109 @@ mod raster_ax {
             })
         }
 
+        async fn connection(&self) -> Result<(Connection, String, String)> {
+            require(x11::start(self.bus.0)? == self.bus.1, CHANGED)?;
+            self.image
+                .witness(self.registry.0, self.registry.1, CHANGED)?;
+            ipc::endpoint(&self.socket)?;
+            let stream = UnixStream::connect(&self.socket).await?;
+            let peer = stream.peer_cred()?;
+            require(
+                peer.uid() == rustix::process::getuid().as_raw()
+                    && peer.pid().and_then(|pid| u32::try_from(pid).ok()) == Some(self.bus.0),
+                CHANGED,
+            )?;
+            let bus = zbus::connection::Builder::unix_stream(stream)
+                .auth_mechanism(AuthMechanism::External)
+                .build()
+                .await
+                .map_err(Fault::runtime)?;
+            let id: String = call(&bus, DB, DB_PATH, DB, "GetId", &()).await?;
+            let registry: String = call(&bus, DB, DB_PATH, DB, "GetNameOwner", &REGISTRY).await?;
+            atspi::identity(&bus, &id, &registry, self.registry.0).await?;
+            Ok((bus, id, registry))
+        }
+
+        pub(super) fn run_reader(&self) -> Result<atspi::run_ax::Reader> {
+            atspi::run_ax::Reader::new(
+                self.socket.clone(),
+                self.bus,
+                self.registry,
+                self.image.clone(),
+            )
+        }
+
+        pub(super) fn run_edges(
+            &self,
+            w: &Witness,
+            walk: &atspi::run_ax::Walk,
+            end: std::time::Instant,
+        ) -> Result<Vec<super::run_grounding::AxEdge>> {
+            use atspi_common::RelationType::{ControlledBy, ControllerFor, LabelFor, LabelledBy};
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            require(!left.is_zero(), "deadline")?;
+            atspi::bounded_for(&self.runtime, left, async {
+                let (bus, id, registry) = self.connection().await?;
+                require(registry == walk.registry, "ax_registry_mismatch")?;
+                let app = walk.application.as_str();
+                atspi::identity(&bus, &id, app, w.pid).await?;
+                let mut edges = Vec::new();
+                // Both directions are defined. An application can expose only
+                // the reverse link, so every actionable object participates.
+                for c in &walk.controls {
+                    let reply = bus
+                        .call_method(
+                            Some(app),
+                            c.object.as_str(),
+                            Some(ACC),
+                            "GetRelationSet",
+                            &(),
+                        )
+                        .await
+                        .map_err(Fault::runtime)?;
+                    require(
+                        reply.header().sender().is_some_and(|s| s.as_str() == app),
+                        "ax_sender_mismatch",
+                    )?;
+                    let entries: Vec<(u32, Vec<ObjectRefOwned>)> =
+                        reply.body().deserialize().map_err(Fault::runtime)?;
+                    require(entries.len() <= 128, "ax_tree_incomplete")?;
+                    for (n, refs) in entries {
+                        let Some(kind) = [ControllerFor, ControlledBy, LabelFor, LabelledBy]
+                            .into_iter()
+                            .find(|k| *k as u32 == n)
+                        else {
+                            continue;
+                        };
+                        require(
+                            refs.len() <= 128 && edges.len() + refs.len() <= 4096,
+                            "ax_tree_incomplete",
+                        )?;
+                        for other in refs {
+                            require(
+                                !other.is_null() && other.name_as_str() == Some(app),
+                                "ax_app_changed",
+                            )?;
+                            edges.push(super::run_grounding::AxEdge {
+                                object: c.object.clone(),
+                                kind,
+                                application: app.into(),
+                                other: other.path_as_str().into(),
+                            });
+                        }
+                    }
+                }
+                atspi::identity(&bus, &id, app, w.pid).await?;
+                self.image
+                    .witness(self.registry.0, self.registry.1, CHANGED)?;
+                require(
+                    x11::start(w.pid)? == w.start_time && x11::start(self.bus.0)? == self.bus.1,
+                    CHANGED,
+                )?;
+                Ok(edges)
+            })
+        }
+
         pub(super) fn receiver(
             &self,
             w: &Witness,
@@ -7020,26 +7184,7 @@ mod raster_ax {
             let left = until.saturating_duration_since(std::time::Instant::now());
             require(!left.is_zero(), "deadline")?;
             atspi::bounded_for(&self.runtime, left, async {
-                require(x11::start(self.bus.0)? == self.bus.1, CHANGED)?;
-                self.image
-                    .witness(self.registry.0, self.registry.1, CHANGED)?;
-                ipc::endpoint(&self.socket)?;
-                let stream = UnixStream::connect(&self.socket).await?;
-                let peer = stream.peer_cred()?;
-                require(
-                    peer.uid() == rustix::process::getuid().as_raw()
-                        && peer.pid().and_then(|pid| u32::try_from(pid).ok()) == Some(self.bus.0),
-                    CHANGED,
-                )?;
-                let bus = zbus::connection::Builder::unix_stream(stream)
-                    .auth_mechanism(AuthMechanism::External)
-                    .build()
-                    .await
-                    .map_err(Fault::runtime)?;
-                let id: String = call(&bus, DB, DB_PATH, DB, "GetId", &()).await?;
-                let registry: String =
-                    call(&bus, DB, DB_PATH, DB, "GetNameOwner", &REGISTRY).await?;
-                atspi::identity(&bus, &id, &registry, self.registry.0).await?;
+                let (bus, id, registry) = self.connection().await?;
                 let apps: Vec<ObjectRefOwned> =
                     call(&bus, &registry, ROOT, ACC, "GetChildren", &()).await?;
                 require(apps.len() <= 128, CHANGED)?;
@@ -7200,6 +7345,7 @@ struct RasterDispatch<'a, 'x> {
     proof: &'a RasterProof,
     wake: &'a mut RasterWake<'x>,
     hover: Option<RunHover<'a>>,
+    guard: Option<&'a run_grounding::VisualGuard<'a>>,
 }
 
 /// A capture can drain a paint queued after GetImage, before the next
@@ -8288,6 +8434,22 @@ impl Visual {
         // Ordinary proposals have no eligible terminal witness.
         hover: Option<RunHover<'_>>,
     ) -> Result<()> {
+        self.execute_grounded(b, p, record, focus, hover, None)
+    }
+
+    fn execute_grounded(
+        &mut self,
+        b: &mut Binding,
+        p: &Proposal,
+        record: &mut Value,
+        focus: Option<FocusProgram>,
+        hover: Option<RunHover<'_>>,
+        guard: Option<&run_grounding::VisualGuard<'_>>,
+    ) -> Result<()> {
+        if let Some(run) = hover {
+            run.window.check()?;
+            require(b.credits.contains(&p.frame), "stale_frame")?;
+        }
         let a = &p.decision.action;
         let (before, pixels, _) = self
             .publication
@@ -8509,6 +8671,7 @@ impl Visual {
                     proof,
                     wake: &mut wake,
                     hover,
+                    guard,
                 }),
             )
         });
@@ -8859,6 +9022,9 @@ impl Visual {
                             record["effect"]["recapture_region_sha256"] = json!(sha256);
                             if let Some(caret) = sample.caret {
                                 record["effect"]["caret"] = caret.witness(&rgb, usize::from(w));
+                                if let Some(guard) = guard {
+                                    guard.caret.set(Some(caret));
+                                }
                             }
                             if !visual_program_click && proof.receiver.borrow().is_some() {
                                 record["effect"]["semantic_readback"] = json!("atspi");
@@ -9068,6 +9234,7 @@ mod tests {
         pub(super) static BEFORE_AUTHORITY_WAIT: Interposition = const { RefCell::new(None) };
         pub(super) static AFTER_JOB_LOCK: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_PROGRAM_PUBLICATION: Interposition = const { RefCell::new(None) };
+        pub(super) static BEFORE_RUN_FINAL: Interposition = const { RefCell::new(None) };
         pub(super) static AFTER_PROGRAM_FOCUS: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_DISPATCH_CUSTODY: Interposition = const { RefCell::new(None) };
         pub(super) static BEFORE_DELIVERY_PROOF: Interposition = const { RefCell::new(None) };

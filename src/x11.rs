@@ -1628,6 +1628,25 @@ pub(crate) enum HoverMotion {
     Cdp,
 }
 
+thread_local! {
+    static HOVER_RECHECK: std::cell::Cell<Option<[i64; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Reuse the authority's original X11 binding without moving the pointer again.
+pub(crate) fn recheck_owned_hover(
+    screen: [i64; 2],
+    motion: impl FnOnce() -> Result<HoverMotion>,
+) -> Result<()> {
+    struct Restore(Option<[i64; 2]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOVER_RECHECK.set(self.0);
+        }
+    }
+    let _restore = Restore(HOVER_RECHECK.replace(Some(screen)));
+    require(motion()? == HoverMotion::X11, "stale_geometry")
+}
+
 /// Move on the owned display with no button injection and prove the root landing.
 pub(crate) fn owned_hover_motion(
     x: &X,
@@ -1655,7 +1674,16 @@ pub(crate) fn owned_hover_motion(
             "stale_focus",
         )?;
         pointer_idle(x, w.xid)?;
-        let use_cdp = (pointer.root_x, pointer.root_y) == point
+        let at_point = (pointer.root_x, pointer.root_y) == point;
+        if let Some(screen) = HOVER_RECHECK.get() {
+            require(
+                at_point && [i64::from(point.0), i64::from(point.1)] == screen,
+                "stale_geometry",
+            )?;
+            authority_live()?;
+            return Ok(HoverMotion::X11);
+        }
+        let use_cdp = at_point
             || x.extension_information(xtest::X11_EXTENSION_NAME)?
                 .is_none();
         authority_live()?;

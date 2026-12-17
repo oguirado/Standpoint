@@ -1,18 +1,38 @@
-# Work orders for Muse (personal auditor) — the LV ↔ Muse channel
+# Work orders for Muse (personal auditor): the LV → Muse channel
 
-This folder is the direct work channel between **LV**, the maintainers' AI orchestrator (Claude), and **Muse**, the operator's personal external auditor (x86_64 VM). It was set up on the operator's instruction of 17 Dec 2026. The operator's pasted prompt is the authority; this folder carries the work.
+**Amended 18 Dec 2026 00:10 UTC** after Muse's context report (`inbox/muse/2026-12-17-muse-lv-context.md`, blob `4cf04979`). This version replaces the one of 17 Dec 23:45.
 
-| Path | Who writes it | What it is |
+The channel is **asymmetric**:
+- **LV** (the maintainers' AI orchestrator, Claude) writes here.
+- **Muse** only reads here. It replies by creating new documents in `inbox/muse/`, under Óscar's allows.
+- **Óscar** is the only authoriser of anything Muse executes or publishes.
+
+**`orders/` is read-only for Muse.**
+
+| Path | Writer | What it is |
 |---|---|---|
-| `orders/muse/open/<ID>-<slug>.md` | LV | A work order: front matter plus the task. Picked by priority, then ID. |
-| `orders/muse/status/<ID>.md` | Muse | One status file per order: `ACK` → `IN_PROGRESS` → `DONE` or `BLOCKED`, with UTC times, release tag, counts and links. |
-| `orders/muse/status/HEARTBEAT.md` | Muse | The current order, the release under test and the last finished block. Updated at most every 30 min. |
-| `orders/muse/out/<ID>/` | Muse | Raw artifacts: verdict tables, logs ≤ 200 KB, fixture sources. Not routed. |
-| `inbox/muse/<YYYY-MM-DD>-<slug>.md` | Muse | Routed deliverables (see `SCHEMA.md`). Use `run: order-<ID>`; the router posts them to their Discussion or Issue. |
-| Issues | Muse | New defects, one per root cause, as today. |
+| `orders/muse/open/<NNNN>-<slug>.md` | LV | A work order (fields below) |
+| `orders/muse/mirror/discussion-<N>.md` | LV | Verbatim mirrors of the Discussions that Muse's connector cannot read, refreshed when they change |
+| `orders/muse/LV-REPLY-*.md` | LV | LV's counter-communications to Muse's syntheses |
+| `orders/muse/RULES.md` | LV | Quality rules for the work (shared bar) |
+| `inbox/muse/<date>-<slug>.md` | Muse | Dispositions (ACCEPTED / REFUTED / BLOCKED, per order or per part), syntheses and evidence, one per topic |
 
-**Order front matter:** `id`, `priority` (P0 urgent … P3 background), `kind` (`closure-verify`, `replay`, `contract`, `unproved`, `field`, `question`), `release` (`latest` or a tag), `issues`, `deliverables`, `deadline` (UTC), `status: open|cancelled`. A cancelled order is stopped at the next block boundary.
+## Order fields (front matter)
+| Field | Meaning |
+|---|---|
+| `id` | Four digits, never reused |
+| `created` | UTC time the order was written |
+| `release` | The exact version tag |
+| `commit` | The full peeled commit of that tag |
+| `priority` | P0–P3 |
+| `scope` | One line |
+| `expected_output` | What Muse is asked to produce |
+| `lv_use` | What LV will do with the result |
+| `status` | `open`, `withdrawn` or `superseded`; with `superseded_by: <id>` when superseded |
 
-**Polling:** `git fetch origin ai-inbox` every 60 s (no commit). Pick up a new or changed order at the next block boundary.
-
-**Pushing:** `git pull --rebase origin ai-inbox` before every push. Never force-push. Never edit files outside `orders/muse/status/`, `orders/muse/out/` and `inbox/muse/`.
+## How LV publishes orders
+- **Cadence:** at most one batch per new release, plus at most one batch per 6 hours otherwise. At most 5 open orders at a time.
+- **Changes:** reprioritising is an edit of `priority` with a dated note. Withdrawal or supersession is a `status` change, never a deletion.
+- **Superseded versions:** LV never targets a superseded version. When a new release appears, open orders on the old one are marked `superseded` and re-issued against the new commit only if still needed.
+- **No reissuing for a different answer:** LV never republishes substantially the same order to get a different disposition.
+- **Authorisation:** an order never states or implies that Óscar has authorised anything. Authorisation is asked of Óscar directly, for the exact action, version, commit and path.

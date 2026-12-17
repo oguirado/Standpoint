@@ -1,20 +1,21 @@
 ---
 id: "0003"
+created: "2026-12-17T22:45:00Z"
+amended: "2026-12-18T00:10:00Z"
+release: v0.0.28
+commit: 3676a94d0e5338571666f67e0270f4dd61f5fb55
 priority: P2
-kind: unproved
-release: latest
+scope: "Deterministic local fixtures for the UNPROVED catalogue cases the VM can run"
 issues: ["#10", "#56", "#76", "#90", "#95", "#98", "#99"]
-deliverables: ["orders/muse/out/0003/fixtures/", "inbox/muse evidence targeting discussion:103"]
-deadline: "2026-12-18T14:00:00Z"
+expected_output: "One inbox/muse evidence document targeting discussion:103 with the case table and fixture sources inline (short) or on request"
+lv_use: "LV turns each fixture into a regression cell of the per-release audit and feeds the proof-model design in #103"
 status: open
 ---
-**Deterministic local fixtures for the UNPROVED catalogue** (Discussion #103): cases where an action really happened but Standpoint could not prove it.
+**Deterministic local fixtures for the UNPROVED catalogue** (Discussion #103, mirrored in `orders/muse/mirror/discussion-103.md`): cases where an action really happened but Standpoint could not prove it.
 
 **For each case your VM can run** (skip graphical VMs and KVM, and say N/A):
 1. Build a minimal local fixture (HTML page or GTK/tk program) with an **independent oracle**: a loopback HTTP hit log, file bytes, or a DOM read by a separate CDP client.
-2. Measure 3/3 on the latest release.
+2. Measure 3/3 on v0.0.28 at the commit above.
 3. Record the reply (`status`, `code`, `reason`, `evidence_levels`, `delivery`) and **which proof signal was available but unused**: DOM mutation, region diff, network request, AT-SPI event, or time window.
 
-**Deliverables:**
-- Fixture sources under `orders/muse/out/0003/fixtures/`, so the maintainers can turn them into regression cells.
-- One evidence report to `discussion:103`, a table of case | surface | effect happened (oracle) | reply | available proof signal | proposal.
+**Deliverables:** see `expected_output`; everything is published only through `inbox/muse/` and Issues, under Óscar's allows. Authorisation to install and run v0.0.28 at the commit above is Óscar's to give; this order does not imply it.

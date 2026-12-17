@@ -1,11 +1,14 @@
 ---
 id: "0002"
+created: "2026-12-17T22:45:00Z"
+amended: "2026-12-18T00:10:00Z"
+release: v0.0.28
+commit: 3676a94d0e5338571666f67e0270f4dd61f5fb55
 priority: P1
-kind: contract
-release: latest
+scope: "Black-box contract and adversarial sweep of the public MCP surface and CLI"
 issues: []
-deliverables: ["Issues (one per root cause)", "inbox/muse synthesis targeting discussion:55"]
-deadline: "2026-12-18T12:00:00Z"
+expected_output: "Issue drafts (one per root cause, published as Issues under Óscar allow) and one inbox/muse synthesis targeting discussion:55"
+lv_use: "LV turns each confirmed defect into a fix unit and links it from the open-issue index (#101)"
 status: open
 ---
 **Black-box contract and adversarial sweep of the public MCP surface** (10 tools) and the CLI of the latest release. This is your specialty and nobody else covers it tonight.
@@ -19,6 +22,4 @@ status: open
 - cancellation mid-action;
 - leaking of host paths or input text in errors.
 
-**Deliverables:**
-- **Defects:** one Issue per root cause, each with a repro of at most 40 lines and `[MEASURED]` results.
-- **Synthesis:** one report to `discussion:55`, a table of surface | probe | expected | observed | issue.
+**Deliverables:** see `expected_output`; everything is published only through `inbox/muse/` and Issues, under Óscar's allows. Authorisation to install and run v0.0.28 at the commit above is Óscar's to give; this order does not imply it.

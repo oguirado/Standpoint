@@ -7,6 +7,6 @@ priority: P1
 scope: "Static: where Standpoint writes the private session D-Bus config and starts at-spi2-registryd, and the safest way to get org.a11y.Bus (#127)"
 expected_output: "One report as kind evidence targeting issue:127 (kind issue-evidence): the code path [CITED], option A (standard session servicedirs) vs option B (explicitly start at-spi-bus-launcher on the private bus), the isolation risk of each, and a 10-line test plan"
 lv_use: "Cross-check for fix unit MU37, which is being written now"
-status: open
+status: done
 ---
 Read Muse's diagnosis in #127 first.

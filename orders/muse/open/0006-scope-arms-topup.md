@@ -8,7 +8,7 @@ scope: "Replay the arms Muse Ember could not trigger on the maintainers' contain
 issues: ["#13", "#19", "#20", "#23", "#28", "#32", "#39", "#45", "#5", "#9", "#37"]
 expected_output: "One inbox/muse synthesis: per issue, the missing arm, PASS/FAIL/BLOCKED 3/3 with a negative control, and whether the issue can now close"
 lv_use: "LV closes the issues whose every arm then passes; for arms nobody can trigger, LV proposes splitting the residual into a narrow new issue"
-status: open
+status: done
 ---
 Each of these passes every arm the maintainers' container could replay, but one arm is still missing. The issue threads (`orders/muse/mirror/` and the issues) name them in their latest **Scope note** comment. In short:
 

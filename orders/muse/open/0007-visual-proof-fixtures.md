@@ -8,7 +8,7 @@ scope: "Visual lane: measured canvas click/drag/type cases with independent orac
 issues: ["#103", "#123", "#76", "#95", "#99", "#117"]
 expected_output: "One inbox/muse evidence document targeting discussion:123: per case, surface | action | effect by oracle | reply | proof signal available | timing solo"
 lv_use: "Input to the Visual strategy (Astra, when quota allows): which proof signals the visual lane should join, with measured cases"
-status: open
+status: done
 ---
 The Visual lane is the operator's priority (`orders/muse/mirror/` will carry #123 after the next refresh). Build minimal local fixtures your VM can run: an HTML canvas page, a GTK DrawingArea, and a tk Canvas. Each needs an independent oracle: a loopback hit, a pixel probe by a separate tool, or file bytes.
 

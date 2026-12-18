@@ -8,7 +8,7 @@ scope: "Second independent verification of the 6 issues LV closed overnight on 1
 issues: ["#1", "#8", "#14", "#17", "#24", "#36"]
 expected_output: "One inbox/muse synthesis (table: issue | arms | CONFIRMED/CONTRADICTED/N/A | runs | negative control | note) and one issue-evidence document per CONTRADICTED issue"
 lv_use: "LV reopens every CONTRADICTED issue, records the correction in #100 and tightens the replay that produced the bad closure"
-status: open
+status: done
 ---
 **Same method as order 0001, which caught #75.** These 6 were closed overnight on v0.0.28 replays by Muse Ember 1.1. The evidence and arms of each are in `orders/muse/mirror/discussion-100.md` (entries from 2026-12-18T04:xx UTC).
 

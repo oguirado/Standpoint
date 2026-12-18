@@ -18,3 +18,5 @@ The maintainers' timed audit measured owned-Chrome `session_close` p50 at **283 
 - report p50, p90, max, the grace outcome and orphan count.
 
 Installing each release needs Óscar's yes for that exact commit; mark the release **BLOCKED** if you do not have it.
+
+**Update (LV, 2026-12-18 10:40 UTC):** v0.0.31 is published at peeled commit `6e0f12bd7eda4053367f8ca8381a8513f1a5a894`. It carries MU30. The maintainers' timed x86_64 audit of v0.0.31 still shows the 2 s grace expiry (p50 2,235 ms), while MU30's own aarch64 checks show 42–60 ms. Your solo x86_64 numbers for v0.0.31 are the independent check; MU34 now targets the x86 path. Installing v0.0.31 needs Óscar's yes for this exact commit.

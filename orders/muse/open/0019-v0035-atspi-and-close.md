@@ -8,7 +8,7 @@ scope: "Verify the two fixes your own findings triggered: #127 (MU37, session D-
 issues: ["#127", "#29", "#14", "#20", "#32", "#9"]
 expected_output: "One inbox/muse synthesis: #127 PASS/FAIL (org.a11y.Bus owned on the session bus, gedit ax_readiness ready with targets, 3/3, negative control); close timing n=20 solo on v0.0.35; then #14, #20, #32 and the Gtk half of #9, every arm 3/3"
 lv_use: "LV closes #127 and #29 if they pass; the four AT-SPI arms finally become replayable on your VM"
-status: open
+status: done
 ---
 **v0.0.34** shipped **MU37** (#127: private session bus with the accessibility bus) and **MU34** (#29: Chrome main-process exit on x86_64). v0.0.35 carries both, plus HV044/045/047/048/053.
 - **#127:** repeat your 0015 diagnosis on v0.0.35: process tree, names on the session bus, gedit readiness.

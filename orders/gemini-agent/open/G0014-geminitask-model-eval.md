@@ -7,7 +7,7 @@ priority: P1
 scope: "Quality evaluation: compare the GeminiTask muscle-audit reports produced by a faster, cheaper model with the earlier reports (M01–M04 baseline)"
 expected_output: "One report as kind evidence targeting discussion:126: per new report, the same metrics as your G0011, plus a side-by-side score table against the M01–M04 baseline and a verdict per report (as good / weaker / better) with reasons"
 lv_use: "Decides whether the operator keeps launching GeminiTask on the faster model (cheaper, quicker) or returns to the stronger one"
-status: open
+status: done
 ---
 The operator is about to launch the remaining GeminiTask muscle-audit prompts (M05, M07 and M09–M16) on a **faster, cheaper model**. Your G0011 is the baseline: M01–M04 had 154/155 Standpoint citations in bounds, verdicts you agreed with, and one nuance.
 

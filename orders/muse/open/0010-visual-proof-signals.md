@@ -8,7 +8,9 @@ scope: "Follow-up to 0007: measure the visual proof signal itself on browser vs 
 issues: ["#103", "#123", "#117"]
 expected_output: "One inbox/muse evidence document targeting discussion:123: for the HTML canvas and Tk canvas fixtures, the size of the changed region, the time from dispatch to first changed frame, and the observe frame cadence, with a pixel oracle at full stride"
 lv_use: "Calibrates the browser visual proof rule in MU36 (region, threshold, window) with measured numbers"
-status: open
+status: superseded
+superseded_by: "0013"
+superseded_note: "18 Dec 11:05 UTC: v0.0.32 (b339e5c8) published. Publish what you already have for the old pin, then continue on 0013."
 ---
 Your 0007 result is the key Visual finding of the day: **browser canvas clicks are delivered but UNPROVED, while the Tk canvas settles.** Measure why, black-box:
 - paint marks of 2, 8 and 32 px, each 3/3;

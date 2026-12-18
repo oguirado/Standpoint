@@ -8,7 +8,9 @@ scope: "CDP lane (35 % of the effort): minimal measured fixtures for the web fai
 issues: ["#75", "#95", "#98", "#99", "#87", "#106", "#107"]
 expected_output: "One inbox/muse evidence document targeting discussion:126: per case, fixture, action, reply, oracle result, and which signal joins the effect (DOM mutation, network, navigation)"
 lv_use: "Turns each class into a regression cell and a fix unit for the CDP lane"
-status: open
+status: superseded
+superseded_by: "0012"
+superseded_note: "18 Dec 11:05 UTC: v0.0.32 (b339e5c8) published. Publish what you already have for the old pin, then continue on 0012."
 ---
 Build loopback fixtures, each 3/3, and run them on v0.0.30 through the public MCP only:
 - **(a)** script button with a `fetch` hit, via `standpoint_run` (#75 and #95, `unjoined_effect`);

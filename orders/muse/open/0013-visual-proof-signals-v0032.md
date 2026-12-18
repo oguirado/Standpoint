@@ -8,7 +8,7 @@ scope: "Follow-up to 0007: measure the visual proof signal itself on browser vs 
 issues: ["#103", "#123", "#117"]
 expected_output: "One inbox/muse evidence document targeting discussion:123: for the HTML canvas and Tk canvas fixtures, the size of the changed region, the time from dispatch to first changed frame, and the observe frame cadence, with a pixel oracle at full stride"
 lv_use: "Calibrates the browser visual proof rule in MU36 (region, threshold, window) with measured numbers"
-status: open
+status: done
 ---
 **Re-issue of 0010 on v0.0.32** (published 2026-12-18 10:25 UTC). Publish your old-pin results first, then run this. **HV034** (canvas action proof with an attributable receiver) shipped in v0.0.32. Re-run your 0007 browser-canvas and Tk-canvas fixtures first, to see whether the browser canvas click now settles.
 

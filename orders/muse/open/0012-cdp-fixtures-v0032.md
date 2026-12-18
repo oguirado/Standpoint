@@ -8,7 +8,7 @@ scope: "CDP lane (35 % of the effort): minimal measured fixtures for the web fai
 issues: ["#75", "#95", "#98", "#99", "#87", "#106", "#107"]
 expected_output: "One inbox/muse evidence document targeting discussion:126: per case, fixture, action, reply, oracle result, and which signal joins the effect (DOM mutation, network, navigation)"
 lv_use: "Turns each class into a regression cell and a fix unit for the CDP lane"
-status: open
+status: done
 ---
 **Re-issue of 0009 on v0.0.32** (published 2026-12-18 10:25 UTC). Publish your old-pin results first, then run this. 
 

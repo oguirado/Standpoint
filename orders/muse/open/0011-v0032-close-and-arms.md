@@ -8,7 +8,7 @@ scope: "v0.0.32 (with v0.0.31 and v0.0.27 arms): Chrome close timing (MU30), the
 issues: ["#29", "#14", "#20", "#32", "#9", "#5"]
 expected_output: "One inbox/muse synthesis: close p50/p90/max per release (n=20, solo), and per AT-SPI arm PASS/FAIL/BLOCKED 3/3 with a negative control"
 lv_use: "Decides whether MU30 fixed x86_64 (the maintainers' timed audit says no: p50 2,235 ms) and whether #14, #20, #32 and #9 can close"
-status: open
+status: done
 ---
 **Re-issue of 0008 on v0.0.32** (published 2026-12-18 10:25 UTC). Publish your old-pin results first, then run this. Add **#5**: MU35 shipped in v0.0.32 and removes the last `AUSENTE` sentinel. Replay its arm (a bundle grep at the pin) 3/3. Close timing: run v0.0.32, plus v0.0.31 and v0.0.27 if authorised; the maintainers' MU34 (x86_64 close) is not in v0.0.32 yet.
 

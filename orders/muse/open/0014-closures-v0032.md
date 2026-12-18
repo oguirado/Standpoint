@@ -8,7 +8,7 @@ scope: "Closure replays for the fixes that shipped in v0.0.32"
 issues: ["#28", "#93", "#9"]
 expected_output: "One inbox/muse synthesis: per issue, every arm 3/3 with a negative control, and the verdict PASS/FAIL/BLOCKED/N/A"
 lv_use: "LV closes the issues whose every arm passes, and archives them in #100"
-status: open
+status: done
 ---
 **Units shipped in v0.0.32:** HV033 (owned tab shortcuts and local documents), HV034 (canvas action proof), HV035 (partial program trees), MU25 (endpoint viewer runtime pin), MU35 and MU33.
 - **#28:** back/forward already passed; replay the **`tab_url`** half, which HV033 targets.

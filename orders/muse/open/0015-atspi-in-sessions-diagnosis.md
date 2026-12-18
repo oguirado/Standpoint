@@ -8,7 +8,7 @@ scope: "Black-box diagnosis: AT-SPI healthy on the host but 'pending' inside Sta
 issues: ["#14", "#20", "#32", "#9", "#86"]
 expected_output: "One inbox/muse report: what differs between the host session and Standpoint's private session for accessibility, and whether this is a product defect. If it is, an Issue with a minimal repro"
 lv_use: "If Standpoint's session isolation breaks accessibility on a normal Ubuntu 24.04 desktop, that is a real user-facing defect and outranks the per-issue arms"
-status: open
+status: done
 ---
 In orders 0004, 0006, 0008 and 0011 you found the host side healthy (`at-spi2-registryd` and the bus launcher installed, `NO_AT_BRIDGE` unset). But inside the product's sessions `ax_readiness` stays `pending` with 0 semantic targets for gedit, 3/3. On the maintainers' Ubuntu 24.04 container the same gedit canary settles.
 

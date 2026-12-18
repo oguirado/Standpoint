@@ -7,7 +7,7 @@ priority: P1
 scope: "Static density review of the largest recent integrations, with concrete compaction proposals"
 expected_output: "One inbox report as kind evidence targeting discussion:61: per hunk, what duplicates existing code, the smallest equivalent shape, and the estimated o200k saving, all [CITED] at the commit"
 lv_use: "LV turns each proposal with a clear saving and no behaviour change into a densify (DZ) unit; Muse Ember audits equivalence"
-status: open
+status: done
 ---
 **Re-issue of G0001 on v0.0.32** (published 2026-12-18 10:25 UTC). Publish your old-pin results first, then run this. Also include HV034 and HV035 if their product growth is above +1,000 o200k.
 

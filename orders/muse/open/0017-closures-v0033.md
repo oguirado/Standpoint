@@ -8,7 +8,7 @@ scope: "Closure replays for the fixes that shipped in v0.0.33, and the browser-c
 issues: ["#71", "#76", "#117", "#120", "#96"]
 expected_output: "One inbox/muse synthesis: per issue, every arm 3/3 with a negative control; plus your 0007/0013 browser-canvas fixtures re-run (click_at at 2/8/32 px, drag, a 3-click run chain)"
 lv_use: "LV closes what passes. The canvas re-run tells whether MU36 fixed the browser visual proof or whether the cfg(test)-only probe (Gemini G0006) still blocks it"
-status: open
+status: done
 ---
 **Units in v0.0.33:**
 - MU32: canvas first-paint pending (#71);

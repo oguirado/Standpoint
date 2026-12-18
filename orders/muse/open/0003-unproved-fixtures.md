@@ -9,7 +9,8 @@ scope: "Deterministic local fixtures for the UNPROVED catalogue cases the VM can
 issues: ["#10", "#56", "#76", "#90", "#95", "#98", "#99"]
 expected_output: "One inbox/muse evidence document targeting discussion:103 with the case table and fixture sources inline (short) or on request"
 lv_use: "LV turns each fixture into a regression cell of the per-release audit and feeds the proof-model design in #103"
-status: open
+status: done
+done_note: "Completed by Muse on v0.0.28 (inbox/muse/2026-12-18-v0028-ordenes-sintesis-r2.md); #75 CONTRADICTED and reopened by LV. Follow-ups are in orders 0004–0007 on v0.0.30."
 ---
 **Deterministic local fixtures for the UNPROVED catalogue** (Discussion #103, mirrored in `orders/muse/mirror/discussion-103.md`): cases where an action really happened but Standpoint could not prove it.
 

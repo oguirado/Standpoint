@@ -56,6 +56,49 @@ Status values: `proposed` → `under review` → `accepted` / `rejected` (with r
 | I-17 | Liveness of each session and its agent in the status API and in the viewer: last action time and a heartbeat. | VP | ViewPoint tiles do not show whether the agent behind a capsule is alive [CITED: ViewPoint_MAIN]. | The user can see at a glance what is working. | None. | proposed |
 | I-18 | Frames stay in RAM and bounded, never written to disk by default. | VP | ViewPoint workers keep frames in a RAM filesystem; disk writes are avoided [CITED: ViewPoint_MAIN]. | Less disk wear and I/O latency. | Bounded memory needed. | proposed |
 | I-19 | Fast full recovery with resumable agent state, measured on every release. Target: faster than ViewPoint's p50 155 s. | VP | Rebuild p50 155 s (72–183 s, n = 19), with workers resuming their rounds [MEASURED]. | Crashes cost seconds, not tasks. | None. | proposed |
+| I-20 | Join delivered input to an attributable, independently stable successor. Choose the proof scope for the effect, such as a menu region, focus receiver, status area or structured value. | T | 33 distinct attempts [MEASURED]. Right-click painted below the crop, while a Browser Run replacement had an acknowledged dispatch and an `unjoined_effect` receipt (TF01-F2, TF01-F3). | Fewer false `UNPROVED` replies and redundant verification calls. | An unrelated repaint or an inert press must never satisfy the independent proof. | proposed |
+| I-21 | Publish the focused receiver and its proof support for the requested effect. When resolution is ambiguous, expose a verifiable focus move or a grounded visual alternative. | T | 22 attempts [MEASURED]. Evince never paged, and Gnumeric reported `editable_unavailable` or `ax_ambiguous_editable` (TF03-F2, TF04-F1, TF04-F4). | Agents can bind input correctly without guessing at editors or sending keys to the wrong field. | Receiver identity, focus and ownership must be current at dispatch. | proposed |
+| I-22 | Label each public ID with its accepted action, argument role and issuing view. Provide the cursor or a supported coordinate form in unknown-target remedies. | T | 21 attempts [MEASURED]. `unknown_target` recurred after fresh observations and some calculator marks worked when supplied as `mark_id` (TF08-F1, TF16-F1, TF17-F1). | Fewer failed target probes and unnecessary re-observes. | Hidden, expired or foreign IDs must remain unactable. | proposed |
+| I-23 | Route recovery by observed dispatch and custody. Give a read-only retry for a failed read or confirmed no-send when authority permits, expose the deadline for a genuinely pending original, and reserve human-return handling for a recorded handoff. | T | 20 attempts [MEASURED]. `wait_original` followed never-sent File Roller proposals and `human_return_unproved` blocked recovery in `AGENT` sessions (TF02-F6, TF06-F4). | Fewer futile waits and clearer recovery after a terminal reply. | Do not replay any input when delivery is unknown. Prove custody before issuing another grant. | proposed |
+| I-24 | Publish a compact, per-surface key/action matrix in capability discovery and offer an applicable validated form with key refusals. | T | 18 attempts [MEASURED]. History keys needed `key_visible` and the Calc fill-down chord hit a schema exclusion (TF12-F4, TF14-F4). | Agents choose the admitted action shape on the first attempt. | Keep the vocabulary closed and preserve private clipboard and browser-chrome guards. | proposed |
+| I-25 | Publish the failed open stage and scoped cause. Use bounded rechecks for proved transient readiness or resource delays, and actionable typed failures for terminal launches. | T | 15 attempts [MEASURED]. Window proof, launcher exit, CDP read and resource errors all stopped before observation (TF08-F2, TF14-F6, TF15-F3). | Less time spent repeating identical opens and easier fixture diagnosis. | Preserve ownership checks and verify failed-open cleanup before retry. | proposed |
+| I-26 | Return complete schema remedies for expanded proposals and cursor requests. Accept omitted null-only fields where compatible, give one valid example, and make dry-run validation report a single coherent next action. | T | 12 schema-loop and 4 dry-run attempts [MEASURED], counted separately. `/decision/action/ms`, `mixed_forms` and conflicting `dry_run` remedies consumed turns (TF02-F4, TF06-F6, TF16-F7). | Agents can distinguish shape errors from readiness failures and correct the request once. | Keep strict validation of action, target and binding fields. | proposed |
+| I-27 | Model owned transient input as a verified transition. Bind a proved modal successor to its dispatch and expose the allowed interaction or dismissal for an owned popup. | T | 11 attempts [MEASURED]. Delivered Program input hit `stale_focus` or `drawable_obscured`, while Browser datalist input was refused as `unproved_browser_popup` (TF02-F5, TF09-F4, TF14-F1). | Agents can continue in legitimate transient surfaces with an attributable receipt. | Reject foreign or ambiguous surfaces and avoid automatic redispatch after possible delivery. | proposed |
+| I-28 | Make context consumption explicit in zero-dispatch replies. Reuse a still-valid grant or return a verified replacement or specific re-observe remedy. | T | 8 attempts [MEASURED]. Immediate reuse after `not_sent` produced `STALE_FRAME` in program and browser replays (TF05-F3, TF12-F6, TF13-F5). | Fewer stale retries and unnecessary observe turns. | Revalidate epochs, frame and custody before preserving any grant. | proposed |
+| I-29 | Revalidate pending visual Run steps against the proved successor between dispatches. When that cannot be proved, return the settled prefix and an actable binding for the remaining steps when available. | T | 3 attempts [MEASURED]. Calculator batches stopped at `stale_region` after their first verified click and fell back to serial observe/Run pairs (TF16-F3, TF17-F4). | Batching saves turns even when parts of the UI change. | Retain disjoint proof scopes and keep later steps at zero dispatch on ambiguous grounding. | proposed |
+
+## Tester transcript friction (T, 21 Dec)
+
+Source: 198 transcripts of Glimmer AI testers driving Standpoint v0.0.36–v0.0.37 over MCP, mined by 17 Glimmer lanes. 202 of 203 cards were kept, because their quotes exist verbatim in the transcripts [MEASURED]. A Sol 6.2 curator synthesized them; counts are distinct attempts and lanes.
+
+| # | Friction pattern | Attempts / lanes [MEASURED] | Candidate |
+|---|---|---|---|
+| 1 | Input is delivered before effect proof settles | 33 / 7 | I-20 |
+| 2 | A view arrives with diminished or empty action offers | 26 / 11 | I-07 and I-16 |
+| 3 | Run admission refuses a request without a usable correction | 24 / 11 | I-06 covers a usable Run remedy |
+| 4 | An advertised key or type action has no usable focused receiver | 22 / 9 | I-21 |
+| 5 | An observation ID is mistaken for an actionable target | 21 / 7 | I-22 |
+| 6 | Recovery tools point to a wait or a human return that cannot resolve the failure | 20 / 8 | I-23 complements I-14, I-15 and I-19 |
+| 7 | Key spellings and shortcuts differ across action forms | 18 / 8 | I-24 |
+| 8 | Observe repeatedly discards the capture and issues no binding | 17 / 5 | I-07 and I-15 |
+| 9 | Session open fails before any tester action | 15 / 3 | I-25 |
+| 10 | Expanded request forms produce serial validation loops | 12 / 9 | I-26 |
+| 11 | Owned dialogs and popups interrupt input or settlement | 11 / 5 | I-27 |
+| 12 | A zero-dispatch refusal can spend the observation context | 8 / 5 | I-28 |
+| 13 | Visual proof consumes much of each action or step budget | 7 / 2 | I-05 and I-14 |
+| 14 | Dry-run replies do not distinguish validation from live readiness | 4 / 2 | I-26 |
+| 15 | A visual Run settles its first step and strands the rest | 3 / 2 | I-29 |
+
+| Ease pattern to keep | Attempts / lanes [MEASURED] |
+|---|---|
+| Successor context and evidence in the same reply | 43 / 11 |
+| Verified visual action on live geometry | 42 / 11 |
+| The first observation is ready to act on | 35 / 9 |
+| Receipts distinguish no input, delivery and effect proof | 28 / 11 |
+| Bound semantic actions provide proof of the actual effect | 24 / 7 |
+| Read-only diagnostics survive degraded observation | 20 / 6 |
+| Specific validation and complete discovery let the agent self-correct | 16 / 7 |
+| Batched and single-step Runs retain independently verified receipts | 7 / 5 |
 
 ## Do not copy from ViewPoint (VP)
 
@@ -74,3 +117,4 @@ Status values: `proposed` → `under review` → `accepted` / `rejected` (with r
 
 - 21 Dec: list created with 8 candidates (LV, Standpoint orchestrator).
 - 21 Dec: merged the ViewPoint field report. I-01, I-02, I-04, I-05, I-07 and I-08 updated; I-09 to I-19 and the "Do not copy" section added.
+- 21 Dec: merged the tester transcript friction (source T). Added I-20 to I-29 and the friction and ease tables.

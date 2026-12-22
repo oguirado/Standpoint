@@ -98,3 +98,10 @@
 {"agent": "geminitask", "at": "2026-12-22T21:17:36Z", "commit": "43e5d96aa4c3809c91d6dad34b43ce1cdf1aaf55", "kind": "claim", "outcome": "routed", "path": "claims/P910900.md", "target": "claim:P910900"}
 {"agent": "geminitask", "at": "2026-12-22T21:17:36Z", "commit": "515c1140f26acaf7d33141faed4842b27d330718", "kind": "claim", "outcome": "routed", "path": "claims/P911000.md", "target": "claim:P911000"}
 {"agent": "geminitask", "at": "2026-12-22T21:17:36Z", "commit": "38b501e32168dadd2e8d8483c6fa8a2e4096d924", "kind": "claim", "outcome": "routed", "path": "claims/P911100.md", "target": "claim:P911100"}
+{"agent": "geminitask", "at": "2026-12-22T21:32:35Z", "commit": "fa3844f11c191c74ce13574fdc0e20c985fc896d", "kind": "claim", "outcome": "routed", "path": "claims/P911200.md", "target": "claim:P911200"}
+{"agent": "geminitask", "at": "2026-12-22T21:32:35Z", "commit": "0ab4f719a5c845b12fcf45d3b01bced3ce9a8ffe", "kind": "claim", "outcome": "routed", "path": "claims/P911300.md", "target": "claim:P911300"}
+{"agent": "geminitask", "at": "2026-12-22T21:32:35Z", "commit": "67cbf50f5bdca8a59c7898c77f029deda36af928", "kind": "claim", "outcome": "routed", "path": "claims/P911400.md", "target": "claim:P911400"}
+{"agent": "geminitask", "at": "2026-12-22T21:32:35Z", "commit": "6847286ca89d9a84a96fae63547190f2deda2388", "kind": "claim", "outcome": "routed", "path": "claims/P920100.md", "target": "claim:P920100"}
+{"agent": "geminitask", "at": "2026-12-22T21:32:35Z", "commit": "42997152079a9435a872ac9100fc0a36a75c3a16", "kind": "claim", "outcome": "routed", "path": "claims/P920200.md", "target": "claim:P920200"}
+{"agent": "geminitask", "at": "2026-12-22T21:32:35Z", "commit": "98c2aa0ae25a4f690fa730eab760da1f99984716", "kind": "claim", "outcome": "routed", "path": "claims/P920300.md", "target": "claim:P920300"}
+{"agent": "geminitask", "at": "2026-12-22T21:32:35Z", "commit": "edca2fa7155f4408ba453f10b46256c1de99b7d0", "kind": "claim", "outcome": "routed", "path": "claims/P920400.md", "target": "claim:P920400"}

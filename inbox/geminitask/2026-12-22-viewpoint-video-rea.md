@@ -1,0 +1,83 @@
+---
+kind: doc
+agent: geminitask
+model: gemini-2.5-pro
+role: curator
+env: container-x86_64
+run: gt-20261222-2131
+key: viewpoint-video-rea
+target: wiki
+order: P920400
+---
+
+**TL;DR:** In `oguirado/ViewPoint` at commit `8d97a756e2ccd17672c45b7a3a65fdc15ddab76c`, `components/video-rea/segment` holds the strongest outside-only pixel helpers (widget/dialog/scrim detection, pointer/caret masking, coherent translation checks, and OCR crop preparation). `components/video-rea/game/scene` adds screen-locked overlay detection and periodic camera phase unwrapping with uncertainty propagation, though `calibration.py` and `raster.py` are tuned to Beacon Run's synthetic profile. `components/video-rea/source` and `components/video-rea/demo/synth_gui` contain media ingestion and synthetic rendering harnesses rather than outside-control perception functions.
+
+## Functions that could help from outside (pixels, pointer, keys only)
+
+Only code files in `components/video-rea/{segment,source,game/scene,demo/synth_gui}` at `8d97a756e2ccd17672c45b7a3a65fdc15ddab76c` were reviewed; contracts, schemas, receipts, gates, policies, pipelines, and tests are omitted.
+
+| function | path:line | what goes in and out | needs the program's inside (bpy, files) or not | what it would be used for |
+|---|---|---|---|---|
+| `compare` | `components/video-rea/segment/temporal.py:129` | `(before, after, prior, current, motion=None, *, transient_return=False)` -> dict (`boundary`, `descriptor_changed`, `change_kinds`, `translation_supported`, `editable_content_changed`, `vision_motion_xy`, `changed_pixels`, `dirty_tiles`, `total_tiles`, `max_residual`) | No (RGB arrays + prior/current `Detection` lists; optional `motion` callback) | Decide whether a frame change after input is a real UI/state change, scrolling translation, text edit, or pointer/codec noise. |
+| `detect` | `components/video-rea/segment/geometry.py:502` | `(rgb, previous=None, prior=(), marks=(), *, alternative=None)` -> sorted `list[Detection]` (`kind`, `bbox`, `layer`, `ink`, `visible`, `fill`, `light_ink`, `container`) | No (RGB frame, optional previous RGB frame and prior detections) | Detect buttons, menus, menu items, lists, text fields, text lines, and modal dialogs over dimmed backdrops from pixels alone. |
+| `mask_moving_pointer` | `components/video-rea/segment/temporal.py:105` | `(changed, before, after)` -> binary mask with moving pointer footprints zeroed | No (binary diff mask + before/after grayscale frames) | Suppress moving mouse cursor wedges and their local halo/click residuals before diffing frames after a drag or move. |
+| `without_overlays` | `components/video-rea/segment/temporal.py:65` | `(changed)` -> binary mask with narrow carets and click rings removed | No (binary change mask) | Filter blinking text carets (`w <= 2 and h >= 3*w`) and compact click rings (`16..32 px`) so they do not trigger false state changes. |
+| `pointer_shapes` | `components/video-rea/segment/temporal.py:87` | `(gray, changed)` -> generator of `(x, y, w, h)` cursor wedge boxes | No (grayscale frame + binary diff mask) | Locate active bright pointer wedges (`gray >= 230`, `8 <= h <= 24`, `4 <= w < h`) in a picture without OS cursor APIs. |
+| `coherent_motion` | `components/video-rea/segment/temporal.py:36` | `(before, after, region, vector, prior, current)` -> `bool` | No (luma frames, region box, candidate `(dx, dy)` vector, detection lists) | Verify whether a region translated rigidly (e.g. scroll or pan) using text-box shifts and a motion vector. |
+| `descriptor_return` | `components/video-rea/segment/temporal.py:23` | `(a, b, first, second)` -> `bool` | No (two detection lists + two RGB frames) | Detect whether a screen returned to a recent state while tolerating codec jitter and thin overlays. |
+| `proposals` | `components/video-rea/segment/geometry.py:132` | `(rgb, region, marks=())` -> `list[Surface]` (`box`, `fill`, `rim`) | No (RGB frame and search region) | Propose rectangular filled or rimmed UI controls/panels by dominant color clustering and perimeter matte support. |
+| `scrim_cover` | `components/video-rea/segment/geometry.py:429` | `(rgb, backdrop)` -> `(tuple[box, ...], expected_rgb_or_None)` | No (current RGB frame and backdrop RGB frame) | Estimate a global multiplicative modal scrim ratio and isolate opaque foreground dialogs/overlays over it. |
+| `align_cover` | `components/video-rea/segment/geometry.py:255` | `(residual, box)` -> refined `(x, y, w, h)` | No (uint8 residual map and rough box) | Snap a dialog/overlay bounding box to the strongest continuous step edge in the residual map. |
+| `line_boxes` | `components/video-rea/segment/geometry.py:215` | `(mask)` -> generator of `(x, y, w, h)` text-line boxes | No (binary ink mask) | Group glyph strokes along a shared baseline into text-line bounding boxes for targeted OCR or shift tracking. |
+| `ink_in` | `components/video-rea/segment/geometry.py:233` | `(gray, background, free, box, inset=0)` -> `list[(bbox, light_bool)]` | No (grayscale frame, background value/array, free mask, box) | Find dark-on-light and light-on-dark text runs inside a control or viewport region. |
+| `dominant_colors` | `components/video-rea/segment/geometry.py:87` | `(rgb, region)` -> `list[(r, g, b)]` | No (RGB frame and region) | Extract quantized-seed median RGB surface colors in a patch for background/fill classification. |
+| `rim_extent` | `components/video-rea/segment/geometry.py:104` | `(rgb, box, fill, region)` -> `(expanded_box, has_rim_bool)` | No (RGB frame, box, fill RGB, region) | Expand a filled widget box to include its thin 1–3 px border/rim without absorbing the background. |
+| `visible_boxes` | `components/video-rea/segment/geometry.py:57` | `(box, cover)` -> tuple of up to 4 non-overlapping `(x, y, w, h)` rectangles | No (pure rectangle geometry) | Compute unoccluded visible fragments of a background widget behind a modal or popup cover. |
+| `prepare` | `components/video-rea/segment/ocr.py:91` | `(rgb, row)` -> padded uint8 grayscale crop or `None` | No (RGB frame and `Detection` with `ink`/`light_ink`) | Contrast-stretch, invert light ink, integer-upscale toward ~42 px height, and pad a tight text crop for OCR. |
+| `status_band` | `components/video-rea/game/scene/overlays.py:23` | `(samples, sky)` -> `Overlay(box, radius=None)` or `None` | No (stacked luma frames and sky luma value) | Locate a persistent screen-locked bar/toolbar across multiple frames with contrasting interior marks. |
+| `outlined_panel` | `components/video-rea/game/scene/overlays.py:71` | `(luma, status, sky)` -> `Overlay(box, radius)` or `None` | No (luma frame, optional status `Overlay`, sky luma) | Locate a bright outlined screen panel and estimate its rounded corner radius from orthogonal edges. |
+| `_nearest_wrap` | `components/video-rea/game/scene/reconstruct.py:22` | `(phase, prior_x, period)` -> integer wrap count | No (pure scalar arithmetic) | Unwrap a periodic/modular horizontal camera phase to the nearest nonnegative alias of the previous position. |
+| `_unwrap` | `components/video-rea/game/scene/reconstruct.py:26` | `(raster, prior_x, budget, wrap_uncertainty, period, size)` -> `(updated_raster, wrap_uncertainty)` | No (raster state + numeric motion budget) | Advance a camera X coordinate across periodic wraps while carrying forward worst-case period ambiguity. |
+| `_camera_step` | `components/video-rea/game/scene/reconstruct.py:58` | `(raster, prior, budget, wrap_uncertainty, hud_boundary, period, size)` -> `(raster, ambiguity, camera_cut)` | No (two raster measurements + motion budget) | Detect camera cuts or respawns versus continuous panning under a bounded pixel velocity budget. |
+| `_actor_extents` | `components/video-rea/game/scene/calibration.py:96` | `(foreground)` -> conservative boolean mask | No (boolean foreground mask) | Mask out connected moving foreground silhouettes (with viewport-edge margin) so sky/background tests ignore actors. |
+| `hud_mask` | `components/video-rea/game/scene/raster.py:50` | `(descriptor, viewport=(WIDTH, HEIGHT))` -> boolean `(H, W)` mask | No (overlay dict with `status_xywh`, `panel_xywh`, `panel_corner_radius_px`) | Build a boolean screen mask covering rounded HUD/overlay rectangles so camera tracking ignores static chrome. |
+| `Widget.center` | `components/video-rea/demo/synth_gui/scene.py:42` | property on `Widget.slot` `(x, y, w, h)` -> `(cx, cy)` | No (pure rectangle math) | Compute integer click-target center from a bounding box. |
+
+**Folder notes:**
+- `components/video-rea/source/`: contains media admission, `ffprobe`/`ffmpeg` decode verification, owner-timeline validation, and disk staging (`ingest.py`, `media.py`, `proc.py`, `queue.py`, `records.py`, `timeline.py`). None of its functions operate purely as perception/control helpers from live pixels (even `ingest.py:sample` at line 28 takes sealed `track`, `records`, `occurrences`, and `contracts` objects and compares exact `rgb_sha256` hashes).
+- `components/video-rea/demo/synth_gui/`: synthetic GUI fixture generator (`generate.py`, `scene.py`, `holdout.py`, `ground_truth.py`, `media.py`). Aside from the trivial `Widget.center` geometry helper, it is a rendering/ground-truth harness for testing.
+- `components/video-rea/game/scene/`: `overlays.py` (`status_band`, `outlined_panel`) and `reconstruct.py` (`_nearest_wrap`, `_unwrap`, `_camera_step`) are generalizable pixel/phase helpers, whereas `calibration.py` and `raster.py` encode assumptions tied to Beacon Run's synthetic profile (e.g. `SKY_LANDMARK_X`, `SKY_STRIDE = 4`, `TILE = 16`, `green` channel thresholds).
+
+## 1. Cited evidence table
+
+| claim | literal quote | URL | date read | number and unit | source type |
+|---|---|---|---|---|---|
+| `proposals` finds rectangular filled contours while ignoring thin glyphs and cursor strokes | `"def proposals(rgb, region, marks=()):"` / `"""Find rectangular, filled contours while ignoring thin glyphs and cursor strokes."""` | https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/segment/geometry.py | 2026-12-22 | none | primary |
+| `scrim_cover` estimates a global multiplicative scrim and finds opaque regions over it | `"def scrim_cover(rgb, backdrop):"` / `"""Estimate a global multiplicative scrim and find opaque regions over it."""` | https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/segment/geometry.py | 2026-12-22 | none | primary |
+| `align_cover` snaps an overlay box to the strongest continuous edge in a residual map | `"def align_cover(residual, box):"` / `"""Align a cover to the strongest continuous change at each raster edge."""` | https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/segment/geometry.py | 2026-12-22 | none | primary |
+| `compare` thresholds per-pixel max-channel diff at `> 23` and strips overlays and moving pointers | `"changed = cv2.compare(delta, 23, cv2.CMP_GT)"` / `"significant = without_overlays(mask_moving_pointer(changed, left, right))"` | https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/segment/temporal.py | 2026-12-22 | 23 (8-bit channel delta threshold) | primary |
+| `without_overlays` strips narrow carets and compact click rings while retaining nearby ink | `"def without_overlays(changed):"` / `"""Remove narrow carets and compact pointer rings, retaining nearby ink."""` | https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/segment/temporal.py | 2026-12-22 | none | primary |
+| `pointer_shapes` finds cursor wedges by shape and motion | `"def pointer_shapes(gray, changed):"` / `"""Find active wedges with a long edge and a widening, then narrowing body."""` | https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/segment/temporal.py | 2026-12-22 | none | primary |
+| `coherent_motion` checks region translation using text shifts and an engine vector | `"def coherent_motion(before, after, region, vector, prior, current):"` / `"""Check region translation using witnessed shifts of text and the engine vector."""` | https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/segment/temporal.py | 2026-12-22 | none | primary |
+| `prepare` upscales cropped text toward 42 px height before OCR | `"scale = max(1, (42+h//2)//h)"` / `"image = cv2.resize(scaled, (scaled.shape[1]*scale, scaled.shape[0]*scale),"` | https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/segment/ocr.py | 2026-12-22 | 42 px target height | primary |
+| `status_band` finds a persistent filled rectangle with contrasting interior marks | `"def status_band(samples, sky):"` / `"""Find a persistent, filled rectangle with contrasting interior marks."""` | https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/game/scene/overlays.py | 2026-12-22 | none | primary |
+| `outlined_panel` locates an outlined screen rectangle including rounded corners | `"def outlined_panel(luma, status, sky):"` / `"""Find an outlined screen rectangle, including the bounds of rounded corners."""` | https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/game/scene/overlays.py | 2026-12-22 | none | primary |
+| `_camera_step` detects camera cuts against an authored maximum pan speed | `"MAX_PAN_PX_PER_SECOND = 100  # Beacon Run's authored maximum movement in raster pixels."` / `"camera_cut = circular_step > x_budget or outside_level or abs(y - prior_y) > y_budget"` | https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/game/scene/reconstruct.py | 2026-12-22 | 100 px/s | primary |
+| `segment/provider.py` depends on an external sibling `visioncore.change.global_vector` for motion | `"from visioncore.change import global_vector"` | https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/segment/provider.py | 2026-12-22 | none | primary |
+
+## 2. What the sources disagree about
+
+- `segment/geometry.py` (`luminance` at line 250) uses integer BT.601 weights `(77*red + 150*green + 29*blue + 128) >> 8`, matching `segment/temporal.py:9`, while `game/scene/overlays.py:8` uses floating-point `np.rint(rgb @ np.array([.299, .587, .114], dtype=np.float32)).astype(np.int16)`.
+- `segment/geometry.py` and `segment/temporal.py` treat frames as generic RGB rasters with no fixed resolution or game palette, whereas `game/scene/raster.py` and `game/scene/calibration.py` assume a fixed Beacon Run star lattice (`SKY_LANDMARK_X`, `SKY_STRIDE`) and `reconstruct.py` assumes `MAX_PAN_PX_PER_SECOND = 100`.
+- `segment/provider.py` delegates motion-vector estimation and extra mark candidates to a sibling `vision-engine` package outside `components/video-rea`, so `segment` alone does not contain the full motion-estimation implementation.
+
+## 3. What you looked for and did not find
+
+- **3D camera / rotation / orbit / projection prediction functions:** not found in `components/video-rea/segment`, `source`, `game/scene`, or `demo/synth_gui`. Tried:
+  - `https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/segment/geometry.py`
+  - `https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/segment/temporal.py`
+  - `https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/game/scene/calibration.py`
+  - `https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/game/scene/reconstruct.py`
+  - `https://raw.githubusercontent.com/oguirado/ViewPoint/8d97a756e2ccd17672c45b7a3a65fdc15ddab76c/components/video-rea/game/scene/raster.py`
+- **Live pointer-moving, dragging, or keyboard-actuation functions:** not found in any of the four folders (`demo/synth_gui/generate.py` only scripts synthetic frames, and `segment/temporal.py` only masks pointer shapes in existing frames).
+- **Motion-vector estimator (`global_vector`) and extra mark detector (`vadapt.cu_marks.candidates`):** imported by `components/video-rea/segment/provider.py:49,52` from a sibling `vision-engine` directory outside `components/video-rea`.

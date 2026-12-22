@@ -344,3 +344,4 @@
 {"agent": "geminitask", "at": "2026-12-22T17:43Z", "kind": "doc", "outcome": "routed", "path": "inbox/geminitask/2026-12-22-why-agents-fail.md", "sha": "3b57a432f1c6c4097e29928f281fca3f62ae4eb7", "target": "wiki", "to": "maintainer-brief"}
 {"agent": "geminitask", "at": "2026-12-22T17:43Z", "kind": "doc", "outcome": "routed", "path": "inbox/geminitask/2026-12-22-work-in-progress-on-pages.md", "sha": "46585ab12506912c534c503f305b2d9aa7068858", "target": "wiki", "to": "maintainer-brief"}
 {"agent": "geminitask", "at": "2026-12-22T17:43Z", "kind": "doc", "outcome": "routed", "path": "inbox/geminitask/2026-12-22-x11-paint-signals.md", "sha": "c6cd15a0dd2d19108373c5f4e0989ff170147c9f", "target": "wiki", "to": "maintainer-brief"}
+{"agent": "geminitask", "at": "2026-12-22T18:01Z", "kind": "doc", "outcome": "routed", "path": "inbox/geminitask/2026-12-22-rules-authority-1.md", "sha": "94ac86c1823637c6413fc9c1f355bd1181139456", "target": "wiki", "to": "maintainer-brief"}

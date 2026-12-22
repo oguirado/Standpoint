@@ -33,6 +33,8 @@
 
 **Take:** `research`, `cause`, `module-audit`, `testpack`, `docs-check` and `review` of work by a non-Google model, when the agent is `geminitask` or `any`. Never take `repro` or `closure`.
 
+**A delivered file is never changed.** A changed file stops the queue for everybody. If you find a mistake after delivery, add a new file with the same name and `-2` at the end, with the same order in its header, and say in its first line what you corrected.
+
 **Per launch:** one heavy order (`research`, `cause`, `module-audit`, `testpack`, `review`) and stop. Up to three `docs-check` orders.
 
 **Reading files.** Read the code packet that the order names first. For a full file, use its raw link with the 40-character commit. If the browser tool does not open it, download it with `curl` in your code environment. Do not rebuild a file from commit patches: a patch shows only the lines that changed. The maintainers' largest source file is larger than 600 KB, so open the part that you need.

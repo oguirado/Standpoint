@@ -1,0 +1,46 @@
+---
+kind: doc
+agent: geminitask
+model: Gemini
+role: curator
+env: container-x86_64
+run: gt-20261222-p550700-01
+key: aim-trainers
+target: wiki
+order: P550700
+---
+
+# How do aim trainers measure a hand?
+
+TL;DR: Primary FPS targeting studies (Spjut et al., 2019, 2021) measure aiming primarily via task completion time (mean or median), decomposing behavior into open-loop flicking (`1-hit`) and closed-loop tracking (`track`), and report a 182 ms median gain for skilled players when click-to-photon latency drops from 20 ms to 12 ms. Commercial trainers (Aimlabs, Voltaic benchmarks) and secondary guides track accuracy, reaction time (ms, with first shot excluded), miss-direction overshoot, smoothness, shot timing, and composite throughput (`TPS × accuracy^2`), grouping players from Iron (100 energy) to Celestial (1200 energy). No opened primary source gave raw numeric beginner-vs-expert thresholds for path efficiency, overshoot angle, or reaction time in ms.
+
+## Evidence table
+
+| claim | literal quote | URL | date read | number and unit | primary or secondary source |
+| --- | --- | --- | --- | --- | --- |
+| Task completion time across `1-hit` (single click) and `track` (sustained overlap) tasks | "1-hit tasks require a single click on target to eliminate it, and track tasks require the aim be maintained on the target for one second." / "The task is to move the mouse in order to change the view perspective, aligning the central aiming crosshair with the target, then click to damage the target." | http://casual-effects.com/research/Spjut2019Latency/Spjut2019Latency.pdf | 2026-12-22 | 1 s (track damage); 5 s (1-hit limit); 6 s (track limit) | primary |
+| Tracking vs. flicking control strategies and sensorimotor delay | "Tracking is a closed loop control process where the visual system monitors changes caused by motor responses, then plans the next motor response. In contrast, flicking is a predictive, open-loop strategy that executes planned movement and clicking actions as fast as possible." | http://casual-effects.com/research/Spjut2019Latency/Spjut2019Latency.pdf | 2026-12-22 | 150-200 ms sensorimotor delay (40 ms visual, 100 ms motor) | primary |
+| Fitts' Law applicability and angular target size/eccentricity | "Fitts' Law [Fitts 1954] states that the time it takes a human to select a target is related to the ratio of target size and distance. Looser showed that first-person targeting, like the tasks analyzed in this work, fairly closely follow Fitts' Law [Looser et al. 2005]." | http://casual-effects.com/research/Spjut2019Latency/Spjut2019Latency.pdf | 2026-12-22 | 1.50 deg (1-hit size); 2.55 deg (track size); 5-15 deg horizontal eccentricity | primary |
+| System latency effect on mean task completion time | "The results revealed a significant effect of latency on subject's mean completion time for both experiments (F(2.00, 14.00) = 49.67, p<0.001, η2 p=0.88 for 1-hit and F(2.00, 14.00) = 59.28, p<0.001, η2 p=0.92 for track)." | http://casual-effects.com/research/Spjut2019Latency/Spjut2019Latency.pdf | 2026-12-22 | 22-25 ms (low), 52-58 ms (mid), 82-91 ms (high) click-to-photon latency | primary |
+| Median completion time for heavy-tailed distributions (12 ms vs. 20 ms latency) | "The median measured completion time for this task across all 3200 trials is lower for 12 ms of latency (1.348 s) than for 20 ms of latency (1.530 s)." / "We choose to analyze our results primarily using median task completion time, as the median is often more representative of a typical performance of a subject and robust to individual extreme values than mean." | https://d1qx31qr3h6wln.cloudfront.net/publications/EHPHCI__12_vs_20_ms.pdf | 2026-12-22 | 1.348 s (12 ms) vs. 1.530 s (20 ms); 182 ms diff; Cohen's d = 0.319; n = 8 users / 3200 trials | primary |
+| Aimlabs core and Raw Aim Analysis metrics | "It breaks aiming into core skills like flicking, tracking, and target switching, trains each one through short tasks, and tracks performance data such as accuracy and reaction time." / "Raw Aim Analysis includes advanced metrics like Overflicks & Underflicks, Smoothness, Shot Timing, and more." | https://www.corsair.com/us/en/explorer/gamer/mice/what-is-aimlabs-pro/ | 2026-12-22 | none | secondary |
+| Voltaic benchmark rank tiers and Energy System scoring | "Novice players can achieve the following ranks: Iron, Bronze, Silver and Gold. Intermediate players can achieve: Platinum, Diamond, Jade and Master. Advanced players can achieve: Grandmaster, Nova, Astra and Celestial." / "The amount of energy needed for each rank follows a linear progression, starting at 100 for Iron and increasing in increments of 100 all the way up to Celestial." | https://voltaic.medium.com/open-beta-benchmarks-season-2-aim-lab-season-4-kovaaks-ca1147b9e134 | 2026-12-22 | 100 (Iron) to 1200 (Celestial) energy, +100 per rank | primary |
+| Accuracy (hits vs. misses) and reaction time (best/avg in ms) in trainer tasks | "Here, we track accuracy as the number of hits vs. misses, testing both the user's tracking and ability to click at the correct time." / "Instead of measuring accuracy here, we measure reaction time to flick and hit the target in milliseconds. Both the best and average RT are saved." | https://digitalcommons.calpoly.edu/cgi/viewcontent.cgi?article=1232&context=cscsp | 2026-12-22 | ms (reaction time) | secondary |
+| Reaction time distribution as consistency (excluding first shot) | "A histogram of the time from a target appearing to your hitting it. Further left is faster; narrower is more consistent." / "The first shot includes the time from starting to moving at all, so it is excluded." | https://signcascade-ud.jp/en/blog/aim-trainer-guide/ | 2026-12-22 | none | secondary |
+| Overshoot inferred from miss-direction clustering | "Where your clicks landed relative to target centre, overlaid. Clustering to the lower right is common: it means you are pressing before the cursor has settled, which is overshoot." | https://signcascade-ud.jp/en/blog/aim-trainer-guide/ | 2026-12-22 | none | secondary |
+| Speed-accuracy composite rank and ISO 9241-9 mouse throughput | "That is why the rank here is TPS × accuracy2: squaring accuracy means spraying does not raise your rank." / "Across studies that did not follow it, reported mouse throughput ranged from 2.55 to 12.5 bps; across nine that did, it fell within 3.7–4.9 bits/s." | https://signcascade-ud.jp/en/blog/aim-trainer-guide/ | 2026-12-22 | 2.55-12.5 bps (non-ISO); 3.7-4.9 bits/s (ISO 9241-9) | secondary |
+| Test-retest reliability (consistency) inside an aim trainer | "Measurements inside a trainer are reliable. Ten esports players repeating the same tasks 3–5 days apart gave intraclass correlations of 0.947–0.995" | https://signcascade-ud.jp/en/blog/aim-trainer-guide/ | 2026-12-22 | ICC 0.947-0.995 (n = 10 esports players, 3-5 days apart) | secondary |
+
+## What the sources disagree about
+
+- **Fitts' law fit:** Spjut et al. (2019, 2021) cite Looser et al. (2005) saying first-person targeting fairly closely follows Fitts' law, whereas SignCascade UD (2026) notes an aim-trainer study reporting that performance across two target sizes was not well described by Fitts' law.
+- **Diminishing returns below 50 ms latency:** Prior work cited by Spjut et al. (2021) reported diminishing returns below roughly 50 ms (noting a V-SYNC confound); Spjut et al. (2021) found a 182 ms median gain dropping from 20 ms to 12 ms overall (though statistically significant in 3 of 8 individual users).
+- **Mean vs. median completion time:** Spjut et al. (2019) analyzed mean task completion time, while Spjut et al. (2021) switched primarily to median completion time due to heavy-tailed distributions.
+- **Composite skill ranking:** Earlier Voltaic seasons bottlenecked a player's overall rank on their weakest subcategory, whereas Season 2/4 (2022) switched to a linear Energy System (100-1200) to avoid underrepresenting overall mouse control.
+
+## What was not found
+
+- **Full text of variable frame timing study:** `https://arxiv.org/html/2306.01691v1` could not be opened by the fetch tool (`URL_FETCH_STATUS_NOT_IN_SEARCH_INDEX`).
+- **Formal definition and numeric thresholds for path efficiency:** No opened source gave a formula or beginner-vs-expert values for path efficiency. Targeted searches returned zero results for `"aim training" OR "first-person shooter" aiming metrics overshoot "path efficiency" "time to target" CHI OR arXiv OR IEEE` and `"Aim Lab" "overshoot" OR "path efficiency" OR "error" "reaction time" definition site:aimlabs.com OR site:aimlab.gg OR site:help.aimlabs.com`.
+- **Exact mathematical formulas for commercial trainer metrics:** `https://www.corsair.com/us/en/explorer/gamer/mice/what-is-aimlabs-pro/` names `Overflicks & Underflicks`, `Smoothness`, and `Shot Timing` but does not define their equations or units.
+- **Per-scenario raw numeric thresholds (beginner vs. expert):** `https://voltaic.medium.com/open-beta-benchmarks-season-2-aim-lab-season-4-kovaaks-ca1147b9e134` defines rank energy thresholds (100-1200) and scenario changes, but does not list raw score cutoffs, reaction times (ms), or tracking error (%) for Iron vs. Celestial players.

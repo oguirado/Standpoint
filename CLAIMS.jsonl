@@ -79,3 +79,8 @@
 {"agent": "geminitask", "at": "2026-12-22T20:13:55Z", "commit": "29d556e4bb4ebb7334258f5e918bf4bd99ce88e7", "kind": "claim", "outcome": "routed", "path": "claims/P700490.md", "target": "claim:P700490"}
 {"agent": "geminitask", "at": "2026-12-22T20:19:59Z", "commit": "a3e94adea9f2b06b30e29e72e58e71d261cb8adf", "kind": "claim", "outcome": "routed", "path": "claims/P700500.md", "target": "claim:P700500"}
 {"agent": "geminitask", "at": "2026-12-22T20:19:59Z", "commit": "b4860b468d8036e8af95e3b66e65df04a037b278", "kind": "claim", "outcome": "routed", "path": "claims/P700510.md", "target": "claim:P700510"}
+{"agent": "geminitask", "at": "2026-12-22T20:35:32Z", "commit": "2ec3296b420b2527d7665b940af29c1110fa6a48", "kind": "claim", "outcome": "routed", "path": "claims/P600100.md", "target": "claim:P600100"}
+{"agent": "geminitask", "at": "2026-12-22T20:35:32Z", "commit": "3db7aee807a0a190a9ce164cfc561f4d851a484f", "kind": "claim", "outcome": "routed", "path": "claims/P600200.md", "target": "claim:P600200"}
+{"agent": "geminitask", "at": "2026-12-22T20:35:32Z", "commit": "9e3aa47cc36a99f6a4d5b5ac890cfa83d3f83b60", "kind": "claim", "outcome": "routed", "path": "claims/P600300.md", "target": "claim:P600300"}
+{"agent": "geminitask", "at": "2026-12-22T20:35:32Z", "commit": "7386f08c2429d0630a966892b93c27f2a5e72640", "kind": "claim", "outcome": "routed", "path": "claims/P600400.md", "target": "claim:P600400"}
+{"agent": "geminitask", "at": "2026-12-22T20:35:32Z", "commit": "6b02ad8963e8262eded032bfe79d0aa70baf8703", "kind": "claim", "outcome": "routed", "path": "claims/P700520.md", "target": "claim:P700520"}

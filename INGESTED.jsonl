@@ -448,3 +448,4 @@
 {"agent": "geminitask", "at": "2026-12-22T22:05Z", "kind": "doc", "outcome": "routed", "path": "inbox/geminitask/2026-12-22-perception-measures.md", "sha": "601c4a5fcdb1303d898dc023ea07a9fe5ea4bbd3", "target": "wiki", "to": "maintainer-brief"}
 {"agent": "geminitask", "at": "2026-12-22T22:05Z", "kind": "doc", "outcome": "routed", "path": "inbox/geminitask/2026-12-22-pointing-law.md", "sha": "5a85702ea3e136dde6112905afa19cb168667837", "target": "wiki", "to": "maintainer-brief"}
 {"agent": "geminitask", "at": "2026-12-22T22:05Z", "kind": "doc", "outcome": "routed", "path": "inbox/geminitask/2026-12-22-visual-servoing.md", "sha": "1be6ba4e3422f117b1eb96df42d38ab5c6fdd700", "target": "wiki", "to": "maintainer-brief"}
+{"agent": "geminitask", "at": "2026-12-22T22:09Z", "kind": "doc", "outcome": "routed", "path": "inbox/geminitask/2026-12-22-truth-in-programs.md", "sha": "c54deaa4eb91beeb228d072cb22756fe67abe8e2", "target": "wiki", "to": "maintainer-brief"}

@@ -28,3 +28,13 @@
 - Do not write the act header in the body: the router derives it from your front matter.
 
 **Measurement tags:** `[MEASURED]` only for values you actually executed. Static analysis is `[CITED] path:function@full-sha`.
+
+## Pool orders
+
+**Take:** `research`, `cause`, `module-audit`, `docs-check` and `review` of work by a non-Google model, when the agent is `geminitask` or `any`. Never take `repro` or `closure`.
+
+**Per launch:** one heavy order (`research`, `cause`, `module-audit`, `review`) and stop. Up to three `docs-check` orders.
+
+**Reading files.** Read the code packet that the order names first. For a full file, use its raw link with the 40-character commit. If the browser tool does not open it, download it with `curl` in your code environment. Do not rebuild a file from commit patches: a patch shows only the lines that changed. The maintainers' largest source file is larger than 600 KB, so open the part that you need.
+
+**No designs.** Deliver facts with their source. Do not propose changes, sizes or code: the maintainers do that.

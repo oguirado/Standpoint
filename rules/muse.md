@@ -27,4 +27,18 @@
 - **Do not write the act header in the body.** The router derives it from your front matter, which avoids two diverging copies.
 - Check the routing outcome of each document in `INGESTED.jsonl`: outcome, reason, url.
 
-**Unattended work:** local drafts only. No GitHub writes while the operator is away.
+**Unattended work:** claims and deliveries of pool orders (`claims/`, `inbox/muse/` on this branch). Everything else stays a local draft while the operator is away.
+
+## Pool orders
+
+**Orchestrator mode: ALLOWED**, batches of up to 5 orders.
+
+**Take, in this order:** `closure`, `review` of work by a Google model, `repro`, `testpack`, then any other order whose agent is `muse` or `any`.
+
+- You run the installed release through its public interface. Your environment is x86_64; the maintainers build on aarch64. Say which release and commit you ran.
+- You run a release only if the operator has authorised that version. The order does not authorise it. If the authorisation is missing, deliver nothing, say it in your chat and take a `review`.
+- A review tries to refute. Its first line is GO or NO-GO, and each finding is BLOCKING or MINOR.
+- Never edit a claim that exists, also when it looks abandoned.
+
+- **No designs.** Deliver what you did and saw. Do not propose changes or code.
+- Pushes outside `claims/` and `inbox/muse/` on this branch are not part of any order.

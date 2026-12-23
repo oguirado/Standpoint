@@ -632,7 +632,7 @@ class Dispatcher:
                             and (opaque is None or prior.token == opaque.context.token)
                             and all(request["context"].get(key) == value for key, value in prior.binding.items()))):
                     self._forget_context(session_id)
-            if op != OBSERVE or result.get("schema") not in OBSERVATION_SCHEMAS:
+            if op != OBSERVE or result.get("schema") not in OBSERVATION_SCHEMAS or result.get("holder") == "human":
                 return reply
             binding = dict(result["context"], observation_id=result["observation_id"])
             prior = self._contexts.get(self._session_tokens.get(session_id))
@@ -724,7 +724,7 @@ class Dispatcher:
                     retired = self._same_context(self._dynamic_context_snapshot(context, reserved=reserved), current)
                     if retired:
                         actor.observation = None
-                        actor.state = "HOLD"
+                        actor.state = "HUMAN" if status.get("holder") == "human" else "HOLD"
                 if retired:
                     observed.release()
                 return "NO_LEASE"
@@ -2052,7 +2052,8 @@ class ResidentControl(_ControlRegistry):
         self.run = saved["run"]
         self.identity = LaneIdentity("agent", self.run)
         self._register(directory, provisioned=True, external_decisions=self.program)
-        self.db = sqlite3.connect(self.dispatcher.requests.path)
+        # MCP workers share the lane under the dispatch lock in serialized().
+        self.db = sqlite3.connect(self.dispatcher.requests.path, check_same_thread=False)
         self.db.execute("CREATE TABLE IF NOT EXISTS lane (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
         self.verify_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="standpoint-verify")
         self.verify_flight = None

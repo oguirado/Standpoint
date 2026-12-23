@@ -4151,7 +4151,17 @@ impl Source for PageProbe<'_> {
         if room <= (3 * self.progress.cost).max(Duration::from_millis(100)) {
             return Ok(Probe::At(w.deadline()));
         }
-        let found = self.read(w)?;
+        let found = match self.read(w) {
+            // A very large page needs more than one probe to answer. The next one
+            // throws the late answer away, and only the end of the wait is unmet.
+            Err(e)
+                if matches!(e.code.as_str(), "cdp_read_failed" | "child_deadline")
+                    && page_port(self.b).is_ok_and(|port| port.read_cut()) =>
+            {
+                return Ok(Probe::Silent);
+            }
+            found => found?,
+        };
         // The page already waited for its next event.
         Ok(found.map_or_else(|| Probe::At(Instant::now()), Probe::Ready))
     }

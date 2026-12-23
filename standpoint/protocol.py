@@ -39,6 +39,7 @@ class InvalidRequest(ValueError):
     def __init__(self, code: int, path="", reason="invalid", expected="valid arguments", next_action="correct_field",
                  *, accepts=None, **detail):
         super().__init__(code)
+        self.expected = expected
         self.code = code
         self.accepts, self.also = accepts or _PLAIN.get(expected, expected), ()
         self.data = dict(path=path or "/", reason=reason, expected=expected, next_action=next_action)
@@ -91,6 +92,7 @@ _PROGRAM_ACCESSIBILITY = _CONTRACTS.resolve({"$ref": "launch-v1.schema.json#/$de
 REQUEST = _ENVELOPE["properties"]["schema"]["const"]
 REPLY = _DEFS["Reply"]["properties"]["schema"]["const"]
 WAIT_VERIFY = "standpoint.wait_verify"
+HUMAN_WAIT_ADVICE = "A person has control. Look, or wait for the return with standpoint_observe and timeout_ms."
 RUN = "standpoint.run"
 RUN_TOOL = "standpoint_run"
 _CAPABILITIES = "standpoint.capabilities"
@@ -371,6 +373,8 @@ def refusal_message(error, params, tools=None):
         return re.sub(r"\.(\d+)", r"[\1]", path.strip("/").replace("/", ".")) or "the call"
 
     path, reason, accepts = data["path"], data["reason"], error.accepts
+    if data["expected"] != error.expected:
+        accepts = data["expected"]
     if path == "/context" and accepts.startswith("string"):
         accepts = _PLAIN["live observation context"]
     value, present = (arguments, True) if path == "/" else find(path)

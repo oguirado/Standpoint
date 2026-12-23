@@ -53,15 +53,6 @@ pub type Bounds = (i32, i32, i32, i32);
 pub(crate) enum ReadbackKind {
     Controls,
     Question,
-    SaveAs,
-}
-
-#[derive(Default, Serialize)]
-struct Chooser {
-    entry: Option<(String, String)>,
-    entry_box: Option<Bounds>,
-    folder: Option<PathBuf>,
-    documents_box: Option<Bounds>,
 }
 
 #[derive(Serialize)]
@@ -73,8 +64,6 @@ pub(crate) struct Readback {
     controls: Vec<(String, String, Bounds, u64)>,
     controls_complete: bool,
     question: bool,
-    #[serde(flatten)]
-    chooser: Chooser,
 }
 
 const NAME_HAS_NO_OWNER: &str = "org.freedesktop.DBus.Error.NameHasNoOwner";
@@ -833,7 +822,7 @@ impl Session<'_> {
             && has(states, &[State::Sensitive])
             && match readback {
                 None => listed(role),
-                Some(ReadbackKind::Controls) => stateful(role) || role == Role::Button as u32,
+                Some(ReadbackKind::Controls) => stateful(role),
                 _ => false,
             } {
             let name = self.name(app, path).await?;
@@ -1179,7 +1168,8 @@ impl Session<'_> {
             stack.extend(&row.children);
         }
         focus.sort_unstable();
-        let calculator = !tree.values().any(|(_, row)| row.cut)
+        let calculator = readback.is_none()
+            && !tree.values().any(|(_, row)| row.cut)
             && (b'0'..=b'9').all(|digit| {
                 controls.iter().any(|control| {
                     control.role == Role::Button as u32 && control.name.as_bytes() == [digit]
@@ -1229,101 +1219,6 @@ impl Session<'_> {
         require(registry == walk.registry, REGISTRY_MISMATCH)?;
         require(app == walk.application, APP_CHANGED)?;
         Ok(())
-    }
-
-    async fn children_with_role(self, app: &str, path: &str, role: Role) -> Result<Vec<String>> {
-        let children = self.children(app, path).await?;
-        let roles = pipelined(children.iter().map(|child| async move {
-            self.call::<u32, _>(app, child, ACC, "GetRole", &()).await
-        }))
-        .await?;
-        Ok(children
-            .into_iter()
-            .zip(roles)
-            .filter_map(|(child, actual)| (actual == role as u32).then_some(child))
-            .collect())
-    }
-
-    async fn chooser_folder(self, app: &str, path: &str) -> Result<Option<PathBuf>> {
-        let mut buttons = Vec::new();
-        for panel in self.children_with_role(app, path, Role::Panel).await? {
-            buttons.extend(
-                self.children_with_role(app, &panel, Role::ToggleButton)
-                    .await?,
-            );
-        }
-        let states = pipelined(buttons.iter().map(|button| self.states(app, button))).await?;
-        let checked: Vec<_> = states
-            .iter()
-            .enumerate()
-            .filter_map(|(index, state)| has(*state, &[State::Checked]).then_some(index))
-            .collect();
-        let [checked] = checked.as_slice() else {
-            return Ok(None);
-        };
-        let crumbs = pipelined(
-            buttons[*checked..]
-                .iter()
-                .map(|button| self.name(app, button)),
-        )
-        .await?;
-        Ok(match crumbs.split_last() {
-            Some((root, parts))
-                if root == "File System Root"
-                    && parts.iter().all(|part| {
-                        !matches!(part.as_str(), "" | "." | "..") && !part.contains('/')
-                    }) =>
-            {
-                Some(
-                    std::iter::once("/")
-                        .chain(parts.iter().rev().map(String::as_str))
-                        .collect(),
-                )
-            }
-            _ => None,
-        })
-    }
-
-    async fn chooser(self, walk: &Walk, tree: &Tree) -> Result<Chooser> {
-        let app = &walk.application;
-        let (mut entries, mut folders, mut documents) = (Vec::new(), Vec::new(), Vec::new());
-        for (path, (_, row)) in tree.iter().filter(|(_, (_, row))| row.shown) {
-            match Role::try_from(row.role) {
-                Ok(Role::Text) if has(row.states, &[State::Editable, State::Sensitive]) => {
-                    let range = (0i32, TEXT_LIMIT as i32 + 1);
-                    let value: String = self.call(app, path, TEXT, "GetText", &range).await?;
-                    if value.chars().count() <= TEXT_LIMIT {
-                        let bounds = self.extents(app, path, CoordType::Window).await?;
-                        entries.push(((path.clone(), value), bounds));
-                    }
-                }
-                Ok(Role::Filler) if self.name(app, path).await? == "PathBar Layer" => {
-                    folders.extend(self.chooser_folder(app, path).await?);
-                }
-                Ok(Role::TableCell) if self.name(app, path).await? == "documents" => {
-                    documents.push(self.extents(app, path, CoordType::Window).await?);
-                }
-                _ => {}
-            }
-        }
-        let (entry, entry_box) = match entries.pop() {
-            Some((entry, bounds)) if entries.is_empty() => (Some(entry), Some(bounds)),
-            _ => (None, None),
-        };
-        Ok(Chooser {
-            entry,
-            entry_box,
-            folder: if folders.len() == 1 {
-                folders.pop()
-            } else {
-                None
-            },
-            documents_box: if documents.len() == 1 {
-                documents.pop()
-            } else {
-                None
-            },
-        })
     }
 }
 
@@ -1458,11 +1353,6 @@ impl Reader {
                 .next()
                 .filter(|_| focused.next().is_none() && !cut)
                 .cloned();
-            let chooser = if kind == ReadbackKind::SaveAs {
-                session.chooser(&walk, &tree).await?
-            } else {
-                Chooser::default()
-            };
             let question = matches!(kind, ReadbackKind::Controls | ReadbackKind::Question)
                 && session
                     .call::<u32, _>(&walk.application, &walk.window, ACC, "GetRole", &())
@@ -1508,7 +1398,6 @@ impl Reader {
                 controls,
                 controls_complete,
                 question,
-                chooser,
             })
         })
     }

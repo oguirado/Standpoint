@@ -43,9 +43,9 @@ use x11rb::{
 };
 
 const SYSTEM_BIN: &str = "/usr/bin";
-const SYSTEM_GAMES: &str = "/usr/games";
 const DEPENDENCY_SCHEMA: &str = "standpoint.effective-dependencies/v1";
-const BROWSER_WINDOW_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long a program or a browser may take to show its window.
+const WINDOW_TIMEOUT: Duration = Duration::from_secs(25);
 
 struct BrowserWindowEvents {
     x: X,
@@ -221,7 +221,18 @@ pub struct FileIdentity {
     bytes: u64,
     ctime: (i64, i64),
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    launcher: Option<Box<LauncherIdentity>>,
+    program: Option<Box<ProgramFile>>,
+}
+
+/// How the file of a program was named, what it contains and what runs it. It decides nothing:
+/// it shows afterwards what was started.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProgramFile {
+    entry: PathBuf,
+    /// Absent for a file above 8 MiB and for one that only runs and cannot be read.
+    sha256: Option<String>,
+    interpreter: Option<FileIdentity>,
 }
 
 fn system_io(error: io::Error, reason: &str) -> Fault {
@@ -257,7 +268,7 @@ impl FileIdentity {
             ino: m.ino(),
             bytes: m.len(),
             ctime: (m.ctime(), m.ctime_nsec()),
-            launcher: None,
+            program: None,
         }
     }
 
@@ -401,416 +412,175 @@ pub(crate) fn editor() -> Result<Executable> {
     Executable::system("gedit", "editor_unavailable")
 }
 
-fn trusted_program_directory(path: &Path, system_owner: u32) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && FileIdentity::trusted(&m, system_owner))
-}
-
-fn program_roots() -> Vec<&'static Path> {
-    let mut roots = vec![Path::new(SYSTEM_BIN), Path::new("/bin")];
-    let games = Path::new(SYSTEM_GAMES);
-    if fs::metadata("/usr").is_ok_and(|usr| trusted_program_directory(games, usr.uid())) {
-        roots.push(games);
-    }
-    roots
-}
-
-const LAUNCH_POLICY: &str = "unsupported_launch_policy";
+const NOT_FOUND: &str = "program_not_found";
+const NOT_EXECUTABLE: &str = "program_not_executable";
 const REPLACED: &str = "executable_replaced";
 
-#[derive(Clone, Copy)]
-struct InstalledPath(&'static str, &'static str);
+/// The folders of a normal login. A service or a desktop client can lack some in its `PATH`.
+const LOGIN_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\
+    /usr/games:/usr/local/games:/snap/bin";
 
-impl InstalledPath {
-    fn path(self) -> PathBuf {
-        Path::new(self.0).join(self.1)
-    }
-
-    fn executable(self) -> Result<Executable> {
-        Executable::pinned(self.0, self.1, LAUNCH_POLICY)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum InterpreterKind {
-    Python3,
-    PosixSh,
-    Perl,
-}
-
-impl InterpreterKind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Python3 => "python3",
-            Self::PosixSh => "posix_sh",
-            Self::Perl => "perl",
-        }
-    }
-
-    fn accepts(self, name: &str) -> bool {
-        match self {
-            Self::Python3 => {
-                name == "python3"
-                    || name.strip_prefix("python3.").is_some_and(|version| {
-                        !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
-                    })
-            }
-            Self::PosixSh => matches!(name, "sh" | "dash" | "bash"),
-            Self::Perl => name == "perl",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum LauncherMode {
-    PrivateBus(&'static str),
-    Direct {
-        prepare: fn(&Path) -> Result<()>,
-        args: &'static [&'static str],
-    },
-}
-
-struct AuditedLauncher {
-    names: &'static [&'static str],
-    script: InstalledPath,
-    script_sha256: &'static str,
-    shebang: &'static str,
-    interpreter_kind: InterpreterKind,
-    companion: InstalledPath,
-    owner: InstalledPath,
-    mode: LauncherMode,
-    window_class: Option<&'static str>,
-    /// The exact WM_CLASS of a startup dialog and the unmapped primary behind it.
-    startup_class: Option<&'static str>,
-}
-
-const AUDITED_LAUNCHERS: &[AuditedLauncher] = &[
-    AuditedLauncher {
-        names: &["gnome-terminal"],
-        script: InstalledPath(SYSTEM_BIN, "gnome-terminal"),
-        script_sha256: "3a216a90f1285c1f59bb00f88728856b18d196ead203881d94e9739f588428ec",
-        shebang: "#!/usr/bin/python3",
-        interpreter_kind: InterpreterKind::Python3,
-        companion: InstalledPath(SYSTEM_BIN, "gnome-terminal.real"),
-        owner: InstalledPath("/usr/libexec", "gnome-terminal-server"),
-        mode: LauncherMode::PrivateBus("org.gnome.Terminal"),
-        window_class: None,
-        startup_class: None,
-    },
-    AuditedLauncher {
-        names: &["libreoffice", "soffice"],
-        script: InstalledPath("/usr/lib", "libreoffice/program/soffice"),
-        script_sha256: "eef555c71025262c67274dc6e98d00168c2a2ce0fcd16473c38609ff3ce2ace9",
-        shebang: "#!/bin/sh",
-        interpreter_kind: InterpreterKind::PosixSh,
-        companion: InstalledPath("/usr/lib", "libreoffice/program/oosplash"),
-        owner: InstalledPath("/usr/lib", "libreoffice/program/soffice.bin"),
-        mode: LauncherMode::Direct {
-            prepare: libreoffice_profile,
-            args: &["--nologo"],
-        },
-        window_class: Some("libreoffice"),
-        startup_class: Some("soffice\0Soffice\0"),
-    },
-];
-
-impl AuditedLauncher {
-    fn select(exe: &str, roots: &[&Path]) -> Option<&'static Self> {
-        let path = Path::new(exe);
-        AUDITED_LAUNCHERS.iter().find(|launcher| {
-            launcher.names.iter().any(|name| {
-                path == Path::new(name) || roots.iter().any(|root| path == root.join(name))
-            })
-        })
-    }
-
-    fn interpreter(&self) -> &Path {
-        Path::new(&self.shebang[2..])
-    }
-}
-
-fn launch_policy_detail(detail: &str) -> Fault {
-    refusal_detail(LAUNCH_POLICY, detail)
-}
-
-fn require_launch_policy(proved: bool, detail: &str) -> Result<()> {
-    proved
-        .then_some(())
-        .ok_or_else(|| launch_policy_detail(detail))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LauncherFile {
-    image: FileIdentity,
-    mtime: (i64, i64),
-    sha256: Option<String>,
-}
-
-impl LauncherFile {
-    fn read(image: FileIdentity, file: &fs::File) -> Result<Self> {
-        let m = file.metadata()?;
-        let sha256 = if image.bytes <= 8 * 1024 * 1024 {
-            let mut bytes = vec![0; image.bytes as usize];
-            file.read_exact_at(&mut bytes, 0)
-                .map_err(|e| system_io(e, REPLACED))?;
-            Some(digest(&bytes))
-        } else {
-            None
-        };
-        let pin = Self {
-            image,
-            mtime: (m.mtime(), m.mtime_nsec()),
-            sha256,
-        };
-        pin.check(file)?;
-        Ok(pin)
-    }
-
-    fn executable(exe: &Executable) -> Result<Self> {
-        Self::read(exe.image.clone(), &exe.file)
-    }
-
-    fn check(&self, file: &fs::File) -> Result<()> {
-        self.image.unchanged(REPLACED)?;
-        let m = file.metadata()?;
-        require(
-            self.image.matches(&m) && self.mtime == (m.mtime(), m.mtime_nsec()),
-            REPLACED,
+/// Where a person finds a program by its name, in the order in which their shell looks.
+fn program_folders() -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut folders = vec![];
+    for folder in std::env::split_paths(&path)
+        .chain(std::env::split_paths(LOGIN_PATH))
+        .chain(
+            home.iter()
+                .flat_map(|home| [".local/bin", "bin"].map(|name| home.join(name))),
         )
+    {
+        if folder.is_absolute() && !folders.contains(&folder) {
+            folders.push(folder);
+        }
     }
+    folders
 }
 
-fn launcher_interpreter(path: &Path, kind: InterpreterKind) -> Result<Executable> {
-    let interpreter = Executable::open(path, Path::new(SYSTEM_BIN), LAUNCH_POLICY)?;
-    let name = interpreter.image.path.file_name().and_then(|n| n.to_str());
-    require_launch_policy(
-        name.is_some_and(|n| kind.accepts(n)),
-        "unexpected_launcher_interpreter",
-    )?;
-    Ok(interpreter)
+fn startable(path: &Path) -> bool {
+    path.is_file() && access(path, fd::Access::EXEC_OK).is_ok()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LauncherIdentity {
-    script: LauncherFile,
-    interpreter: LauncherFile,
-    companion: LauncherFile,
-    owner: LauncherFile,
-    interpreter_kind: String,
-    bus_name: Option<String>,
-}
-
-struct LauncherFiles {
-    spec: Option<&'static AuditedLauncher>,
-    script: fs::File,
-    interpreter_path: PathBuf,
-    interpreter: Executable,
-    companion: Option<Executable>,
-    target_entry: Option<PathBuf>,
-}
-
+/// A file that a person can start, held open from the check to the start.
 struct ProgramExecutable {
-    owner: Executable,
-    launcher: Option<LauncherFiles>,
+    image: FileIdentity,
+    file: fs::File,
+    /// The kernel starts this very file. A script or a foreign image is opened again by its
+    /// interpreter, so that it starts by its path.
+    native: bool,
+    /// Without an interpreter line and without binary data, a shell runs it.
+    text: bool,
 }
 
 impl ProgramExecutable {
+    fn open(entry: &Path) -> Result<Self> {
+        let path = entry.canonicalize().map_err(|e| system_io(e, NOT_FOUND))?;
+        let file = fs::File::from(
+            fd::open(
+                &path,
+                fd::OFlags::PATH | fd::OFlags::CLOEXEC,
+                fd::Mode::empty(),
+            )
+            .map_err(|e| system_io(e.into(), NOT_FOUND))?,
+        );
+        let m = file.metadata()?;
+        require(m.is_file(), NOT_EXECUTABLE)?;
+        let mut image = FileIdentity::new(path, &m);
+        image.executable(NOT_EXECUTABLE)?;
+        // Execution needs no right to read.
+        let mut content = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(fd::OFlags::NONBLOCK.bits() as i32)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .ok();
+        let mut header = [0; 256];
+        let count = match &content {
+            Some(content) => content.read_at(&mut header, 0)?,
+            None => 0,
+        };
+        let header = &header[..count];
+        let interpreter = header.strip_prefix(b"#!").and_then(|line| {
+            let line = line.split(|&b| b == b'\n').next()?;
+            let path = line
+                .split(|&b| b == b' ' || b == b'\t')
+                .find(|word| !word.is_empty())?;
+            let real = Path::new(std::ffi::OsStr::from_bytes(path))
+                .canonicalize()
+                .ok()?;
+            let m = fs::metadata(&real).ok()?;
+            Some(FileIdentity::new(real, &m))
+        });
+        let sha256 = match &content {
+            Some(content) if m.len() <= 8 * 1024 * 1024 => {
+                let mut bytes = vec![0; m.len() as usize];
+                content
+                    .read_exact_at(&mut bytes, 0)
+                    .map_err(|e| system_io(e, REPLACED))?;
+                Some(digest(&bytes))
+            }
+            _ => None,
+        };
+        let native = content
+            .as_mut()
+            .is_none_or(|content| crate::native::check_elf(content, true).is_ok());
+        image.program = Some(Box::new(ProgramFile {
+            entry: entry.to_owned(),
+            sha256,
+            interpreter,
+        }));
+        Ok(Self {
+            native,
+            text: content.is_some()
+                && !native
+                && !header.starts_with(b"#!")
+                && !header.iter().any(|b| matches!(b, 0 | 0x7f)),
+            image,
+            file,
+        })
+    }
+
+    fn entry(&self) -> &Path {
+        &self.image.program.as_ref().unwrap().entry
+    }
+
     fn command(&self) -> Command {
-        let mut command = self.launch_image().command();
-        if let Some(entry) = self
-            .launcher
-            .as_ref()
-            .and_then(|files| files.target_entry.as_ref())
-        {
-            command.arg0(entry);
+        if !self.native {
+            return Command::new(self.entry());
         }
+        // Keep this file open through spawn: the kernel execs this exact image.
+        let mut command = Command::new(format!("/proc/self/fd/{}", self.file.as_raw_fd()));
+        command.arg0(self.entry());
         command
     }
 
-    fn launch_image(&self) -> &Executable {
-        match &self.launcher {
-            Some(files)
-                if files
-                    .spec
-                    .is_some_and(|spec| matches!(spec.mode, LauncherMode::Direct { .. })) =>
-            {
-                files.companion.as_ref().unwrap()
-            }
-            _ => &self.owner,
-        }
+    /// Where the program finds others by name: as at a login, and beside its own file.
+    fn search_path(&self) -> Result<OsString> {
+        let mut folders: Vec<_> = std::env::split_paths(LOGIN_PATH).collect();
+        folders.extend(self.entry().parent().map(Path::to_owned));
+        std::env::join_paths(folders).map_err(|_| Fault::refuse("invalid_arguments"))
     }
 
-    fn audited(spec: &'static AuditedLauncher, path: &Path) -> Result<Self> {
-        let (script_image, script) =
-            FileIdentity::open(path, Path::new(spec.script.0), LAUNCH_POLICY)?;
-        script_image.executable(LAUNCH_POLICY)?;
-        let script_pin = LauncherFile::read(script_image, &script)?;
-        let mut header = vec![0; spec.shebang.len() + 1];
-        require_launch_policy(
-            script.read_exact_at(&mut header, 0).is_ok()
-                && header.strip_suffix(b"\n") == Some(spec.shebang.as_bytes()),
-            "unexpected_launcher_interpreter",
-        )?;
-        require_launch_policy(
-            script_pin.sha256.as_deref() == Some(spec.script_sha256),
-            "unaudited_launcher_revision",
-        )?;
-
-        let interpreter_path = spec.interpreter();
-        let interpreter = launcher_interpreter(interpreter_path, spec.interpreter_kind)?;
-        let companion = spec.companion.executable()?;
-        let mut owner = spec.owner.executable()?;
-        owner.image.launcher = Some(Box::new(LauncherIdentity {
-            script: script_pin,
-            interpreter: LauncherFile::executable(&interpreter)?,
-            companion: LauncherFile::executable(&companion)?,
-            owner: LauncherFile::executable(&owner)?,
-            interpreter_kind: spec.interpreter_kind.name().into(),
-            bus_name: match spec.mode {
-                LauncherMode::PrivateBus(name) => Some(name.into()),
-                LauncherMode::Direct { .. } => None,
-            },
-        }));
-        Ok(Self {
-            owner,
-            launcher: Some(LauncherFiles {
-                spec: Some(spec),
-                script,
-                interpreter_path: interpreter_path.to_owned(),
-                interpreter,
-                companion: Some(companion),
-                target_entry: None,
-            }),
-        })
-    }
-
-    fn game_wrapper(image: FileIdentity, script: fs::File, roots: &[&Path]) -> Result<Self> {
-        let unaudited = || launch_policy_detail("unaudited_wrapper");
-        // The whole script must be a fixed exec forwarding its arguments.
-        // The pinned ELF runs directly, so no script code runs.
-        const MAX_SCRIPT_BYTES: u64 = 4096;
-        require_launch_policy(image.bytes <= MAX_SCRIPT_BYTES, "unaudited_wrapper")?;
-        let mut bytes = vec![0; image.bytes as usize];
-        script
-            .read_exact_at(&mut bytes, 0)
-            .map_err(|e| system_io(e, REPLACED))?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| unaudited())?;
-        let (interpreter, body) = text
-            .strip_prefix("#!")
-            .and_then(|text| text.split_once('\n'))
-            .ok_or_else(unaudited)?;
-        let body = body.strip_suffix('\n').unwrap_or(body);
-        let (kind, target) = match interpreter {
-            "/bin/sh" | "/usr/bin/sh" | "/bin/bash" | "/usr/bin/bash" => {
-                let word = body
-                    .strip_prefix("exec ")
-                    .and_then(|b| b.strip_suffix(" \"$@\""));
-                let path = word.map(|w| {
-                    w.strip_prefix('"')
-                        .and_then(|p| p.strip_suffix('"'))
-                        .or_else(|| w.strip_prefix('\'').and_then(|p| p.strip_suffix('\'')))
-                        .unwrap_or(w)
-                });
-                (InterpreterKind::PosixSh, path)
-            }
-            "/usr/bin/perl" => (
-                InterpreterKind::Perl,
-                body.strip_prefix("exec '")
-                    .and_then(|b| b.strip_suffix("', @ARGV;")),
-            ),
-            _ => return Err(unaudited()),
+    /// The kernel's own reason for not starting the file.
+    fn refused(&self, error: Fault) -> Fault {
+        let cause = serde_json::from_str::<OsCause>(&error.detail).ok();
+        let Some(errno) = cause.and_then(|cause| cause.errno) else {
+            return error;
         };
-        let target = target
-            .filter(|t| t.starts_with('/') && t.split('/').skip(1).all(program_name))
-            .ok_or_else(unaudited)?;
-        let target_entry = Path::new(target);
-        require_launch_policy(
-            roots.iter().any(|root| target_entry.starts_with(root)),
-            "unaudited_target_outside_program_roots",
-        )?;
-        let unaudited_target = || launch_policy_detail("unaudited_wrapper_target");
-        let (path, root) = program_path(target, roots, None).map_err(|e| {
-            if e.rc == 2 && e.code != LAUNCH_POLICY {
-                unaudited_target()
+        let reason = io::Error::from_raw_os_error(errno);
+        let missing = errno == Errno::NOENT.raw_os_error();
+        refusal_detail(
+            if missing && !self.entry().exists() {
+                REPLACED
             } else {
-                e
-            }
-        })?;
-        let mut owner =
-            Executable::open(&path, &root, LAUNCH_POLICY).map_err(on_refusal(unaudited_target))?;
-        let interpreter_path = Path::new(interpreter);
-        let interpreter = launcher_interpreter(interpreter_path, kind)?;
-        image.executable(LAUNCH_POLICY)?;
-        let mut target_pin = LauncherFile::executable(&owner)?;
-        if target_pin.sha256.is_none() {
-            let row = crate::native::file_row(&mut owner.file.try_clone()?)?;
-            target_pin.check(&owner.file)?;
-            target_pin.sha256 = Some(row.sha256);
-        }
-        owner.image.launcher = Some(Box::new(LauncherIdentity {
-            script: LauncherFile::read(image, &script)?,
-            interpreter: LauncherFile::executable(&interpreter)?,
-            companion: target_pin.clone(),
-            owner: target_pin,
-            interpreter_kind: kind.name().into(),
-            bus_name: None,
-        }));
-        Ok(Self {
-            owner,
-            launcher: Some(LauncherFiles {
-                spec: None,
-                script,
-                interpreter_path: interpreter_path.to_owned(),
-                interpreter,
-                companion: None,
-                target_entry: Some(target_entry.to_owned()),
-            }),
-        })
+                NOT_EXECUTABLE
+            },
+            if missing {
+                "its interpreter is missing".into()
+            } else {
+                reason.to_string()
+            },
+        )
     }
 
-    fn check(&self, exe: &str) -> Result<()> {
-        let spec = self.launcher.as_ref().and_then(|files| files.spec);
-        let (path, _) = program_path(exe, &program_roots(), spec.map(|spec| spec.script))
-            .map_err(|_| Fault::refuse(REPLACED))?;
-        if let Some((files, proof)) = self
-            .launcher
-            .as_ref()
-            .zip(self.owner.image.launcher.as_ref())
-        {
-            require(path == proof.script.image.path, REPLACED)?;
-            let interpreter = files
-                .interpreter_path
-                .canonicalize()
-                .map_err(|e| system_io(e, REPLACED))?;
-            require(interpreter == proof.interpreter.image.path, REPLACED)?;
-            proof.script.check(&files.script)?;
-            proof.interpreter.check(&files.interpreter.file)?;
-            if let Some(companion) = &files.companion {
-                proof.companion.check(&companion.file)?;
-            }
-            if let Some(target) = &files.target_entry {
-                let target = target.canonicalize().map_err(|e| system_io(e, REPLACED))?;
-                require(target == self.owner.image.path, REPLACED)?;
-            }
-            proof.owner.check(&self.owner.file)?;
-        } else {
-            require(path == self.owner.image.path, REPLACED)?;
-            self.owner.image.unchanged(REPLACED)?;
-            require(
-                self.owner.image.matches(&self.owner.file.metadata()?),
-                REPLACED,
-            )?;
-        }
-        Ok(())
+    /// Whether the name still leads to the file that was checked, with the same interpreter.
+    fn check(&self) -> Result<()> {
+        let real = self
+            .entry()
+            .canonicalize()
+            .map_err(|e| system_io(e, REPLACED))?;
+        require(
+            real == self.image.path && self.image.matches(&self.file.metadata()?),
+            REPLACED,
+        )?;
+        let interpreter = self.image.program.as_ref().unwrap().interpreter.as_ref();
+        interpreter.map_or(Ok(()), |file| file.unchanged(REPLACED))
     }
 }
 
 fn program_name(name: &str) -> bool {
-    !matches!(name, "" | "." | "..")
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
+    !matches!(name, "" | "." | "..") && !name.contains(|c: char| c == '/' || c.is_control())
 }
 
 fn argv_bytes_valid(argv: &[String]) -> bool {
@@ -823,118 +593,63 @@ fn program_argv(argv: &[String]) -> Result<&str> {
     let exe = argv
         .first()
         .ok_or_else(|| Fault::refuse("invalid_arguments"))?;
-    let path = Path::new(exe);
     require(
-        argv_bytes_valid(argv)
-            && (program_name(exe)
-                || (path.is_absolute()
-                    && !path
-                        .components()
-                        .any(|c| c == std::path::Component::ParentDir))),
+        argv_bytes_valid(argv) && (program_name(exe) || Path::new(exe).is_absolute()),
         "invalid_arguments",
     )?;
     Ok(exe)
 }
 
-fn canonical_program_path(path: &Path) -> Result<Option<PathBuf>> {
-    existing(path.canonicalize()).map_err(|e| system_io(e, LAUNCH_POLICY))
-}
-
-fn program_roots_on_disk(roots: &[&Path]) -> Result<BTreeSet<PathBuf>> {
-    let mut canonical = BTreeSet::new();
-    for root in roots {
-        canonical.extend(canonical_program_path(root)?);
-    }
-    require(!canonical.is_empty(), LAUNCH_POLICY)?;
-    Ok(canonical)
-}
-
-fn program_path(
-    exe: &str,
-    roots: &[&Path],
-    script: Option<InstalledPath>,
-) -> Result<(PathBuf, PathBuf)> {
-    let canonical = program_roots_on_disk(roots)?;
+/// The file that a path names, or the first one in `folders` that a name starts.
+fn program_entry(exe: &str, folders: &[PathBuf]) -> Result<PathBuf> {
     let path = Path::new(exe);
-    let entries: Vec<_> = if path.is_absolute() {
-        require(
-            roots.iter().any(|root| path.starts_with(root)),
-            LAUNCH_POLICY,
-        )?;
-        vec![path.to_owned()]
+    if path.is_absolute() {
+        return Ok(path.to_owned());
+    }
+    let entries: Vec<_> = folders.iter().map(|folder| folder.join(path)).collect();
+    if let Some(entry) = entries.iter().find(|entry| startable(entry)) {
+        return Ok(entry.clone());
+    }
+    let present = entries.iter().any(|entry| entry.is_file());
+    Err(Fault::refuse(if present {
+        NOT_EXECUTABLE
     } else {
-        canonical.iter().map(|root| root.join(path)).collect()
-    };
-    let mut matches = BTreeMap::new();
-    for entry in entries {
-        let Some(real) = canonical_program_path(&entry)? else {
-            continue;
-        };
-        // Audited launchers may pin targets outside the roots; games entries may not.
-        let root = if let Some(script) = script
-            && !entry.starts_with(SYSTEM_GAMES)
-        {
-            require_launch_policy(real == script.path(), "unexpected_launcher_path")?;
-            PathBuf::from(script.0)
-        } else {
-            canonical
-                .iter()
-                .find(|r| real.starts_with(r))
-                .cloned()
-                .ok_or_else(|| launch_policy_detail("unaudited_target_outside_program_roots"))?
-        };
-        matches.insert(real, root);
-    }
-    require(matches.len() <= 1, "ambiguous_executable")?;
-    matches
-        .pop_first()
-        .ok_or_else(|| Fault::refuse("program_not_found"))
+        NOT_FOUND
+    }))
 }
 
-fn program_executable(argv: &[String]) -> Result<ProgramExecutable> {
-    let exe = program_argv(argv)?;
-    let roots = program_roots();
-    let spec = AuditedLauncher::select(exe, &roots);
-    let (path, root) = program_path(exe, &roots, spec.map(|spec| spec.script))?;
-    if let Some(spec) = spec.filter(|spec| path == spec.script.path()) {
-        return ProgramExecutable::audited(spec, &path);
-    }
-    let (image, file) = FileIdentity::open(&path, &root, LAUNCH_POLICY)?;
-    let mut header = [0; 2];
-    if file.read_at(&mut header, 0)? == header.len() && &header == b"#!" {
-        if root == Path::new(SYSTEM_GAMES) {
-            return ProgramExecutable::game_wrapper(image, file, &roots);
-        }
-        return Err(launch_policy_detail("unaudited_wrapper"));
-    }
-    Ok(ProgramExecutable {
-        owner: Executable::from_file(image, file, LAUNCH_POLICY)?,
-        launcher: None,
-    })
-}
-
-/// Inspect the installed executable selected by argv without starting a process.
+/// Inspect the file that `argv` starts without starting a process.
 pub fn resolve_program(argv: &[String]) -> Result<FileIdentity> {
-    Ok(program_executable(argv)?.owner.image)
+    let entry = program_entry(program_argv(argv)?, &program_folders())?;
+    Ok(ProgramExecutable::open(&entry)?.image)
 }
 
+/// Open the file that the caller resolved. The caller can have another `PATH`, so that the
+/// recorded entry decides, and the name only has to agree with it.
 fn pin_program(argv: &[String], expected: &FileIdentity) -> Result<ProgramExecutable> {
-    program_argv(argv)?;
-    let binary = program_executable(argv).map_err(on_refusal(|| Fault::refuse(REPLACED)))?;
-    require(binary.owner.image == *expected, REPLACED)?;
+    let exe = Path::new(program_argv(argv)?);
+    let entry = expected
+        .program
+        .as_ref()
+        .map(|program| program.entry.as_path())
+        .filter(|entry| {
+            exe == *entry || entry.is_absolute() && entry.file_name() == Some(exe.as_os_str())
+        })
+        .ok_or_else(|| Fault::refuse(REPLACED))?;
+    let binary = ProgramExecutable::open(entry).map_err(on_refusal(|| Fault::refuse(REPLACED)))?;
+    require(binary.image == *expected, REPLACED)?;
     Ok(binary)
 }
 
-/// Enumerate executable basenames in the authorized installation roots.
+/// The names of everything that a person can start by its name.
 pub fn installed_program_names() -> Result<Vec<String>> {
     let mut names = BTreeSet::new();
-    for root in program_roots_on_disk(&program_roots())? {
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
+    for folder in program_folders() {
+        // A folder of the search path can be missing or closed to this account.
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             if let Ok(name) = entry.file_name().into_string()
                 && program_name(&name)
-                && entry.path().is_file()
-                && access(entry.path(), fd::Access::EXEC_OK).is_ok()
+                && startable(&entry.path())
             {
                 names.insert(name);
             }
@@ -978,6 +693,18 @@ fn pin_path(path: &Path) -> Result<fs::File> {
         fd::Mode::empty(),
     )
     .map(fs::File::from)?)
+}
+
+fn probe_display_socket(path: &Path) -> rustix::io::Result<UnixStream> {
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let fd = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    net::connect(&fd, &SocketAddrUnix::new(path)?)?;
+    Ok(UnixStream::from(fd))
 }
 
 // Readiness only wakes; the caller still proves exit, reap or absence.
@@ -1554,7 +1281,7 @@ fn process_children(proc: &Path) -> Result<Vec<Pid>> {
 pub(crate) fn profile_clients(x: &X, pid: u32, birth: u64) -> Result<Vec<Witness>> {
     let role = x.intern_atom(true, b"WM_WINDOW_ROLE")?.reply()?.atom;
     let mut result = vec![];
-    clients(x, |id| match x11::witness(x, id, pid, birth) {
+    clients(x, false, |id, _| match x11::witness(x, id, pid, birth) {
         Ok(w) => {
             // Confirm a browser toplevel; under a reparenting WM, WM_STATE marks the client.
             let browser = role != 0
@@ -1583,21 +1310,13 @@ fn racing(e: &Fault) -> bool {
 }
 
 fn focus_program_window(x: &X, xid: u32, fresh: bool) -> Result<()> {
-    // Only the first open focuses, and only from a neutral display.
+    // On the first open, make the chosen window receive both the keyboard and
+    // clicks in the part of its picture that overlaps another owned window.
     let focus = x.get_input_focus()?.reply()?.focus;
     if fresh && (focus <= 1 || focus == x11::root(x)) {
-        x.set_input_focus(InputFocus::PARENT, xid, 0u32)?.check()?;
+        x11::give_keyboard(x, xid)?;
     }
     Ok(())
-}
-
-/// Recheck a selected window inside the caller's server grab. `window_unproved` means that
-/// the candidate was lost, so the bounded poll may select again.
-fn ready_program_window(x: &X, main: &Witness, fresh: bool) -> Result<(Witness, String)> {
-    x11::primary(x, main.xid)
-        .and_then(|primary| require(primary, "window_unproved"))
-        .and_then(|()| ready_window(x, main, fresh))
-        .map_err(lost_candidate)
 }
 
 fn ready_window(x: &X, main: &Witness, fresh: bool) -> Result<(Witness, String)> {
@@ -1609,58 +1328,31 @@ fn ready_window(x: &X, main: &Witness, fresh: bool) -> Result<(Witness, String)>
     Ok((ready, title))
 }
 
+/// Whether a window calls itself the splash of a program that still starts.
+fn splash(x: &X, id: Window) -> Result<bool> {
+    let [kind, splash] = [&b"_NET_WM_WINDOW_TYPE"[..], b"_NET_WM_WINDOW_TYPE_SPLASH"]
+        .map(|name| x.intern_atom(true, name));
+    let (kind, splash) = (kind?.reply()?.atom, splash?.reply()?.atom);
+    let kinds = x
+        .get_property(false, id, kind, AtomEnum::ATOM, 0, 16)?
+        .reply()?;
+    Ok(splash != 0
+        && kinds
+            .value32()
+            .is_some_and(|mut kinds| kinds.any(|kind| kind == splash)))
+}
+
 fn lost_candidate(error: Fault) -> Fault {
-    if racing(&error)
-        || matches!(
-            error.code.as_str(),
-            "invalid_transient" | "foreign_transient" | "stale_process"
-        )
-    {
+    if racing(&error) || matches!(error.code.as_str(), "stale_process") {
         Fault::refuse("window_unproved")
     } else {
         error
     }
 }
 
-/// Focus must rest on this program's windows, and exactly on a dialog that stands in for
-/// its primary.
-fn proved_program_focus(x: &X, root: u32, dialog: Option<u32>, group: Pid) -> Result<()> {
-    let owned = |pid| member(pid, group);
-    let proved = match dialog {
-        Some(dialog) => x11::owned_focus(x, root, owned)
-            .map(|path| path.first().is_some_and(|entry| entry.0 == dialog)),
-        None => {
-            let focus = x.get_input_focus()?.reply()?.focus;
-            Ok(focus > 1 && focus != x11::root(x) && x11::client_pid(x, focus)?.is_some_and(owned))
-        }
-    };
-    match proved {
-        Ok(true) => Ok(()),
-        Err(e)
-            if !matches!(
-                e.code.as_str(),
-                "focus_mismatch" | "foreign_focus" | "foreign_transient"
-            ) =>
-        {
-            Err(e)
-        }
-        _ => Err(Fault::refuse(FOCUS_UNPROVED.1)),
-    }
-}
-
-/// The primary behind the dialog that a Program shows first. It may stay unmapped until
-/// the dialog closes, and a dialog without a parent is its own primary.
-#[derive(Clone)]
-pub(crate) struct Startup {
-    pub(crate) root: Witness,
-    /// The class component an audited primary takes once its document is ready.
-    pub(crate) class: Option<&'static str>,
-}
-
 /// One selected window inside its readiness attempt.
 pub(crate) struct Opening {
     pub(crate) drawable: Witness,
-    pub(crate) startup: Option<Startup>,
     pub(crate) title: String,
 }
 
@@ -1680,43 +1372,8 @@ pub(crate) type Enroll<'a> =
 /// The stage and rule that refused the last Program candidate.
 type CandidateRule = (&'static str, &'static str);
 const CANDIDATE_LOST: CandidateRule = ("readiness", "candidate_lost");
-const FOCUS_UNPROVED: CandidateRule = ("readiness", "focus_unproved");
-const AMBIGUOUS_CANDIDATES: CandidateRule = ("selection", "ambiguous_window");
-
-/// Why a discovery scan selected nothing, from the least to the most specific rule.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Rejection {
-    NoCandidate,
-    OutsideGroup,
-    NotViewable,
-    ForeignTransient,
-    InvalidTransient,
-}
-
-impl Rejection {
-    fn rule(self) -> CandidateRule {
-        (
-            "discovery",
-            match self {
-                Self::NoCandidate => "no_candidate",
-                Self::OutsideGroup => "outside_group_or_no_owner",
-                Self::NotViewable => "window_not_viewable",
-                Self::ForeignTransient => "foreign_transient",
-                Self::InvalidTransient => "invalid_transient",
-            },
-        )
-    }
-
-    fn of(error: &Fault) -> Option<Self> {
-        Some(match error.code.as_str() {
-            "window_not_viewable" => Self::NotViewable,
-            "foreign_transient" => Self::ForeignTransient,
-            "invalid_transient" => Self::InvalidTransient,
-            _ if racing(error) || error.code == "stale_process" => Self::NoCandidate,
-            _ => return None,
-        })
-    }
-}
+const NO_WINDOW: CandidateRule = ("discovery", "no_candidate");
+const FOREIGN_WINDOW: CandidateRule = ("discovery", "outside_group_or_no_owner");
 
 #[derive(Default)]
 struct OpenTrace {
@@ -1748,7 +1405,7 @@ impl OpenTrace {
 }
 
 /// Walk candidate clients; a client `claim` recognises has its subtree skipped.
-fn clients(x: &X, mut claim: impl FnMut(u32) -> Result<bool>) -> Result<()> {
+fn clients(x: &X, program: bool, mut claim: impl FnMut(u32, bool) -> Result<bool>) -> Result<()> {
     let root = x11::root(x);
     let state = x.intern_atom(true, b"WM_STATE")?.reply()?.atom;
     let mut todo: Vec<_> = x
@@ -1795,7 +1452,10 @@ fn clients(x: &X, mut claim: impl FnMut(u32) -> Result<bool>) -> Result<()> {
         } else {
             false
         };
-        if !a.override_redirect && (direct || managed || listed.contains(&id)) && claim(id)? {
+        if (!a.override_redirect || program && direct)
+            && (direct || managed || listed.contains(&id))
+            && claim(id, a.override_redirect)?
+        {
             continue;
         }
         if !managed
@@ -2052,6 +1712,8 @@ struct Group {
     since: Option<u64>,
     reaped: bool,
     launch_stderr: Option<LaunchStderr>,
+    /// The program below a first process, which leads the group in its place.
+    main: Option<Pid>,
 }
 
 const STDERR_TAIL_BYTES: usize = 512;
@@ -2104,7 +1766,7 @@ struct LaunchStderr {
 }
 
 impl LaunchStderr {
-    fn start() -> io::Result<(Self, Stdio)> {
+    fn start() -> io::Result<(Self, OwnedFd)> {
         let (reader, writer) = UnixStream::pair()?;
         let reader = Arc::new(reader);
         let buffer = Arc::new(Mutex::new(StderrBuffer {
@@ -2142,13 +1804,12 @@ impl LaunchStderr {
             };
             let _ = finished.send(eof);
         })?;
-        let writer = Stdio::from(OwnedFd::from(writer));
         let capture = Self {
             reader,
             buffer,
             done,
         };
-        Ok((capture, writer))
+        Ok((capture, writer.into()))
     }
 
     fn tail(&self, exited: bool) -> String {
@@ -2612,6 +2273,21 @@ impl Group {
     }
 
     fn live_members(&self) -> io::Result<Vec<TermSurvivor>> {
+        if let Some(main) = self.main {
+            let class = |pid| match pid {
+                pid if pid == main => "leader",
+                pid if in_profile_group(pid, self.pgid) => "member",
+                _ => "escapee",
+            };
+            return Ok(descendants(self.pgid)
+                .into_iter()
+                .map(|pid| TermSurvivor {
+                    pid: pid.as_raw_pid(),
+                    class: class(pid),
+                    name: process_name(pid),
+                })
+                .collect());
+        }
         let mut members = Vec::new();
         for entry in fs::read_dir("/proc")? {
             let entry = entry?;
@@ -2686,6 +2362,19 @@ impl Group {
             self.status()?;
             let handle = pidfd_open(self.pgid, PidfdFlags::empty()).ok();
             let signal = |sig, leader_only| {
+                if self.main.is_some() && !self.exited()? {
+                    // The first process stays. It takes over what each member leaves behind
+                    // and ends after the last one, which proves that nothing is left.
+                    if sig == Signal::KILL {
+                        // A program can have stopped it, and then it takes over nothing.
+                        let _ = rustix::process::kill_process(self.pgid, Signal::CONT);
+                    }
+                    return Ok(if signal_tree(self.pgid, sig) {
+                        "sent"
+                    } else {
+                        "absent"
+                    });
+                }
                 let result = if leader_only {
                     rustix::process::kill_process(self.pgid, sig)
                 } else {
@@ -2757,14 +2446,18 @@ impl Group {
                 });
             }
             reap_started = Instant::now();
-            // Descendants can outlive a leader that exited during TERM grace.
-            signal(Signal::KILL, false)?;
-            if !self.wait_exit(
-                handle.as_ref(),
-                open_cleanup_deadline(Instant::now() + Duration::from_secs(2)),
-                Duration::from_millis(5),
-            )? {
-                return Err(Fault::cleanup("child termination unproved"));
+            // Descendants can outlive a leader that exited during TERM grace. A tree can grow
+            // between its reading and the signal, so that it is read again until it is empty.
+            let until = open_cleanup_deadline(Instant::now() + Duration::from_secs(2));
+            loop {
+                signal(Signal::KILL, false)?;
+                let next = until.min(Instant::now() + Duration::from_millis(50));
+                if self.wait_exit(handle.as_ref(), next, Duration::from_millis(5))? {
+                    break;
+                }
+                if Instant::now() >= until {
+                    return Err(Fault::cleanup("child termination unproved"));
+                }
             }
             self.child.wait().map_err(Fault::cleanup_io)?;
             self.reaped = true;
@@ -2857,7 +2550,8 @@ fn with_launch_stderr(mut error: Fault, stage: &str, group: Option<&Group>) -> F
     let exit_status = group.and_then(|group| group.exit_code().ok().flatten());
     let mut tail = group
         .and_then(|group| group.launch_stderr.as_ref())
-        .map(|stderr| stderr.tail(exit_status.is_some()));
+        .map(|stderr| stderr.tail(exit_status.is_some()))
+        .or_else(|| (error.code == NOT_EXECUTABLE).then(|| error.detail.clone()));
     if stage == "browser_launch"
         && error.code == "launcher_exited"
         && group.is_some()
@@ -3518,16 +3212,11 @@ struct Program {
     /// Host adoptees before launch; any later one escaped.
     baseline: BTreeSet<(i32, u64)>,
     escaped: Vec<(i32, u64)>,
-    audited_launcher: bool,
     /// The launched app group, which receives the close notification and TERM grace.
     app: Option<Pid>,
     /// The display release receipt, kept until every other custody is proved gone.
     released: Option<Value>,
 }
-
-/// A dialog must stand alone this long before it is bound, so that a primary mapped just
-/// behind it is still preferred.
-const STARTUP_DIALOG_DWELL: Duration = Duration::from_millis(500);
 
 impl Program {
     fn new(display: Option<Display>, baseline: BTreeSet<(i32, u64)>) -> Self {
@@ -3536,46 +3225,217 @@ impl Program {
             exchange: None,
             baseline,
             escaped: vec![],
-            audited_launcher: false,
             app: None,
             released: None,
         }
     }
 }
 
-/// Whether a window-owning PID is in a recorded app group.
+/// Whether a window-owning PID belongs to an app: it is in the recorded group, or below the
+/// process that leads it. A program's first process leads all that a launcher ever starts. This
+/// process started every session, so that its own tree tells none of them apart.
 pub(crate) fn member(pid: u32, group: Pid) -> bool {
+    let leader = group.as_raw_pid() as u32;
     owned_profile_process(pid, group).is_ok()
+        || leader != std::process::id()
+            && x11::start(leader).is_ok_and(|birth| x11::descends_from(pid, (leader, birth)))
 }
 
-/// The unique primary window, else the unique focused primary; None while none is mapped.
-fn select_main(found: Vec<Witness>, focus: Option<u32>) -> Result<Option<Witness>> {
-    let tied = found.len() > 1;
-    let mut pick = found.into_iter().filter(|w| !tied || Some(w.xid) == focus);
-    match (pick.next(), pick.next()) {
-        (Some(w), None) => Ok(Some(w)),
-        _ if tied => Err(Fault::refuse("ambiguous_window")),
-        _ => Ok(None),
+/// Every live process below `root`. A process that has ended and waits for its parent is none.
+fn descendants(root: Pid) -> Vec<Pid> {
+    let mut found: Vec<Pid> = vec![];
+    let mut todo = vec![root];
+    while let Some(pid) = todo.pop() {
+        let children = process_children(&process_path(pid.as_raw_pid() as u32)).unwrap_or_default();
+        todo.extend(children.iter().filter(|child| !found.contains(child)));
+        found.extend(children);
     }
+    found.retain(|pid| {
+        stat_field::<char>(pid, 0).is_some_and(|state| {
+            !matches!(state, 'Z' | 'X') || stat_field::<u32>(pid, 17).is_some_and(|n| n > 1)
+        })
+    });
+    found
 }
 
-fn launch_ancestry(pid: u32, birth: u64, root: (u32, u64), group: Pid) -> Option<Vec<(u32, u64)>> {
-    let mut ancestry = vec![(pid, birth)];
-    loop {
-        let &(pid, birth) = ancestry.last()?;
-        if birth < root.1 || !member(pid, group) || x11::start(pid).ok()? != birth {
-            return None;
+/// Signal every process below `root`. The handle pins each one before its place is read again.
+fn signal_tree(root: Pid, signal: Signal) -> bool {
+    let mut sent = false;
+    for pid in descendants(root) {
+        if let Ok(handle) = pidfd_open(pid, PidfdFlags::empty())
+            && member(pid.as_raw_pid() as u32, root)
+        {
+            sent |= pidfd_send_signal(&handle, signal).is_ok();
         }
-        if (pid, birth) == root {
-            return Some(ancestry);
-        }
-        let parent = stat_field(pid, 1)?;
-        let start = x11::start(parent).ok()?;
-        if start > birth || ancestry.contains(&(parent, start)) {
-            return None;
-        }
-        ancestry.push((parent, start));
     }
+    sent
+}
+
+/// Start a program below a first process of its own. That process adopts what a launcher
+/// detaches or forgets, starts the services that the private bus asks for, and ends when nothing
+/// is left, with the exit of the program. So the tree below it is the session.
+fn below_first_process(
+    cmd: &mut Command,
+    entry: &Path,
+    text: bool,
+    services: Option<(Vec<String>, fs::File)>,
+) -> Result<()> {
+    use nix::libc;
+
+    /// The words of a command as the kernel reads them. Only its methods lead to the pointers,
+    /// so that a closure takes the words along.
+    struct Words {
+        _words: Vec<std::ffi::CString>,
+        pointers: Vec<usize>,
+    }
+    impl Words {
+        fn new(words: Vec<Vec<u8>>) -> Result<Self> {
+            let words: Vec<_> = words
+                .into_iter()
+                .map(std::ffi::CString::new)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| Fault::refuse("invalid_arguments"))?;
+            let pointers = words.iter().map(|word| word.as_ptr() as usize);
+            Ok(Self {
+                pointers: pointers.chain([0]).collect(),
+                _words: words,
+            })
+        }
+        fn first(&self) -> *const libc::c_char {
+            self.pointers[0] as *const _
+        }
+        fn all(&self) -> *const *const libc::c_char {
+            self.pointers.as_ptr().cast()
+        }
+    }
+    let bytes = |word: &std::ffi::OsStr| word.as_bytes().to_vec();
+    let program = Words::new(vec![bytes(cmd.get_program())])?;
+    let argv = std::iter::once(bytes(entry.as_os_str())).chain(cmd.get_args().map(bytes));
+    let argv = Words::new(argv.collect())?;
+    let environment = cmd
+        .get_envs()
+        .filter_map(|(key, value)| Some([key.as_bytes(), value?.as_bytes()].join(&b'=')));
+    let environment = Words::new(environment.collect())?;
+    let (services, requests) = services.unzip();
+    let services = services
+        .unwrap_or_default()
+        .into_iter()
+        .map(|exec| {
+            Words::new(
+                ["/bin/sh", "-c", &format!("exec {exec}")]
+                    .map(Vec::from)
+                    .into(),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let last = io::Error::last_os_error;
+    // SAFETY: between fork and exec only async-signal-safe calls run, on memory that was built
+    // before the fork and that this closure owns.
+    unsafe {
+        let run = move |program: &Words, argv: &Words, signals: &libc::sigset_t| {
+            // Nothing outlives the first process, and nothing gains rights that this account
+            // lacks: a set-user-ID file runs without them.
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            libc::sigprocmask(libc::SIG_SETMASK, signals, std::ptr::null_mut());
+            libc::execve(program.first(), argv.all(), environment.all());
+        };
+        let first = move || {
+            let mut all = std::mem::zeroed::<libc::sigset_t>();
+            let mut signals = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigfillset(&mut all);
+            if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) < 0
+                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+                || libc::sigprocmask(libc::SIG_BLOCK, &all, &mut signals) < 0
+            {
+                return Err(last());
+            }
+            let main = libc::fork();
+            if main < 0 {
+                return Err(last());
+            }
+            if main == 0 {
+                run(&program, &argv, &signals);
+                let error = last();
+                // The caller's own exec hands a file without an interpreter line to a shell.
+                return if text && error.raw_os_error() == Some(libc::ENOEXEC) {
+                    Ok(())
+                } else {
+                    Err(error)
+                };
+            }
+            // The exec pipe of the caller, its sockets and its displays stay out of here.
+            libc::prctl(libc::PR_SET_NAME, c"standpoint-init".as_ptr());
+            libc::dup2(requests.as_ref().map_or(-1, |file| file.as_raw_fd()), 0);
+            libc::syscall(
+                libc::SYS_close_range,
+                u32::from(requests.is_some()),
+                u32::MAX,
+                0,
+            );
+            let events = libc::signalfd(-1, &all, libc::SFD_NONBLOCK);
+            let mut watched =
+                [requests.as_ref().map_or(-1, |_| 0), events].map(|fd| libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            let (mut exit, mut live, mut service) = (0, true, 0);
+            loop {
+                let mut status = 0;
+                match libc::waitpid(-1, &mut status, libc::WNOHANG) {
+                    0 => (),
+                    -1 => break,
+                    pid => {
+                        if pid == main {
+                            (exit, live) = (status, false);
+                        }
+                        continue;
+                    }
+                }
+                libc::poll(watched.as_mut_ptr(), 2, -1);
+                let mut event = std::mem::zeroed::<libc::signalfd_siginfo>();
+                let size = std::mem::size_of_val(&event);
+                while libc::read(events, (&raw mut event).cast(), size) == size as isize {
+                    // A signal for the program can only name the process that leads its group.
+                    if live && event.ssi_signo != libc::SIGCHLD as u32 {
+                        libc::kill(main, event.ssi_signo as i32);
+                    }
+                }
+                let mut byte = 0_u8;
+                while watched[0].fd == 0 && libc::read(0, (&raw mut byte).cast(), 1) == 1 {
+                    if byte.is_ascii_digit() {
+                        service = service * 10 % 1000 + usize::from(byte - b'0');
+                    } else if let Some(argv) =
+                        services.get(std::mem::take(&mut service).wrapping_sub(1))
+                        && libc::fork() == 0
+                    {
+                        // A service has nothing of ours, and nobody reads what it writes.
+                        libc::syscall(libc::SYS_close_range, 0, u32::MAX, 0);
+                        for _ in 0..3 {
+                            libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+                        }
+                        run(argv, argv, &signals);
+                        libc::_exit(127);
+                    }
+                }
+            }
+            if libc::WIFSIGNALED(exit) {
+                // End as the program did, without a core file of the caller's memory.
+                let none = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                libc::setrlimit(libc::RLIMIT_CORE, &none);
+                libc::signal(libc::WTERMSIG(exit), libc::SIG_DFL);
+                libc::sigprocmask(libc::SIG_UNBLOCK, &all, std::ptr::null_mut());
+                libc::kill(libc::getpid(), libc::WTERMSIG(exit));
+            }
+            libc::_exit(libc::WEXITSTATUS(exit))
+        };
+        cmd.pre_exec(first);
+    }
+    Ok(())
 }
 
 async fn private_bus_stream(
@@ -3592,65 +3452,6 @@ async fn private_bus_stream(
         reason,
     )?;
     Ok(stream)
-}
-
-fn private_bus_owner(
-    socket: &Path,
-    bus: (u32, u64),
-    name: &str,
-    owner: (u32, u64),
-    deadline: Instant,
-) -> Result<String> {
-    const UNPROVED: &str = "launcher_bus_owner_unproved";
-    let until = deadline.min(Instant::now() + startup_span(4.0));
-    in_time(until, UNPROVED)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime
-        .block_on(async {
-            tokio::time::timeout_at(until.into(), async {
-                let stream = private_bus_stream(socket, bus, UNPROVED).await?;
-                let connection = zbus::connection::Builder::unix_stream(stream)
-                    .auth_mechanism(zbus::AuthMechanism::External)
-                    .build()
-                    .await
-                    .map_err(Fault::runtime)?;
-                let proxy = zbus::fdo::DBusProxy::new(&connection)
-                    .await
-                    .map_err(Fault::runtime)?;
-                let name = zbus::names::BusName::try_from(name).map_err(Fault::runtime)?;
-                loop {
-                    match proxy.get_name_owner(name.clone()).await {
-                        Ok(unique) => {
-                            let pid = proxy
-                                .get_connection_unix_process_id(
-                                    unique.as_str().try_into().map_err(Fault::runtime)?,
-                                )
-                                .await
-                                .map_err(Fault::runtime)?;
-                            require(
-                                pid == owner.0
-                                    && x11::start(pid)? == owner.1
-                                    && proxy.get_name_owner(name).await.ok()
-                                        == Some(unique.clone())
-                                    && x11::start(bus.0)? == bus.1,
-                                UNPROVED,
-                            )?;
-                            in_time(until, UNPROVED)?;
-                            return Ok(unique.to_string());
-                        }
-                        Err(zbus::fdo::Error::NameHasNoOwner(_)) => {
-                            tokio::time::sleep(Duration::from_millis(25)).await;
-                        }
-                        Err(error) => return Err(Fault::runtime(error)),
-                    }
-                }
-            })
-            .await
-            .map_err(|_| Fault::refuse(UNPROVED))?
-        })
-        .map_err(|_| Fault::refuse(UNPROVED))
 }
 
 struct AccessibilityBus(String);
@@ -3708,26 +3509,6 @@ fn publish_accessibility_bus(
         .map_err(|_| Fault::refuse(UNAVAILABLE))?
     })?;
     Ok((connection, runtime))
-}
-
-fn libreoffice_profile(home: &Path) -> Result<()> {
-    // The first-run tip covers Writer with no X11 transient link to its window.
-    let profile = home.join(".config/libreoffice/4/user");
-    fs::create_dir_all(&profile)?;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(profile.join("registrymodifications.xcu"))?
-        .write_all(
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-<oor:items xmlns:oor="http://openoffice.org/2001/registry">
-  <item oor:path="/org.openoffice.Office.Common/Misc">
-    <prop oor:name="ShowTipOfTheDay" oor:op="fuse"><value>false</value></prop>
-  </item>
-</oor:items>"#,
-        )?;
-    Ok(())
 }
 
 /// A cleared environment: private HOME and XDG trees, the display, no system bus.
@@ -4630,6 +4411,12 @@ impl Owned {
         Ok(socket)
     }
 
+    fn program_runtime_env(&self, cmd: &mut Command) {
+        if let Some((path, _)) = &self.socket_dir {
+            cmd.env("XDG_RUNTIME_DIR", path);
+        }
+    }
+
     // Chrome's singleton markers live in the user-data root: the fixture root, else the clone.
     fn singleton_root(&self) -> &fs::File {
         self.fixture_root
@@ -4665,12 +4452,36 @@ impl Owned {
 
     fn launch_application(&mut self, cmd: &mut Command) -> Result<(u32, u64)> {
         let (capture, errors) = LaunchStderr::start()
-            .map(|(capture, errors)| (Some(capture), errors))
+            .map(|(capture, errors)| (Some(capture), errors.into()))
             .unwrap_or_else(|_| (None, Stdio::null()));
         let launched = self.spawn(cmd, errors, capture);
         // Drop the command's writer so an exited child yields EOF.
         cmd.stderr(Stdio::null());
         launched
+    }
+
+    /// Launch a program below its first process. What it writes last explains an early end.
+    fn launch_program(
+        &mut self,
+        cmd: &mut Command,
+        binary: Option<&ProgramExecutable>,
+        services: Option<(Vec<String>, fs::File)>,
+    ) -> Result<(u32, u64)> {
+        let program = PathBuf::from(cmd.get_program());
+        let (entry, text) = binary.map_or((program.as_path(), false), |binary| {
+            (binary.entry(), binary.text)
+        });
+        below_first_process(cmd, entry, text, services)?;
+        let (capture, output) = LaunchStderr::start().map_err(startup_io)?;
+        cmd.stdout(output.try_clone().map_err(startup_io)?);
+        let launched = self.spawn(cmd, output.into(), Some(capture));
+        // Drop the command's writers so an exited child yields EOF.
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let (pid, start) = launched?;
+        let main = process_children(&process_path(pid))?.first().copied();
+        let group = self.children.last_mut().unwrap();
+        group.main = Some(main.unwrap_or(group.pgid));
+        Ok((pid, start))
     }
 
     fn spawn(
@@ -4698,6 +4509,7 @@ impl Owned {
             since: None,
             reaped: false,
             launch_stderr,
+            main: None,
         });
         launched.insert(pgid.as_raw_pid());
         drop(launched);
@@ -4764,7 +4576,6 @@ impl Owned {
         let launched = self.launch(&mut server);
         self.bound_display = !self.children.is_empty();
         let (server_pid, server_start) = launched?;
-        self.children[0].wait_display(n, until)?;
         // displayfd only announces readiness; the authenticated peer PID proves custody.
         let connect = || {
             // Hold the inode so an unlinked socket cannot pass as inode reuse.
@@ -4780,12 +4591,38 @@ impl Owned {
             )?;
             Ok((x, pinned))
         };
-        let (x, socket_info) = connect().map_err(|error| {
-            self.children[0]
-                .check_display_running(n)
-                .err()
-                .unwrap_or(error)
-        })?;
+        let startup = self.children[0]
+            .wait_display(n, until)
+            .and_then(|_| connect());
+        let (x, socket_info) = match startup {
+            Ok(ready) => ready,
+            Err(error) => {
+                let server = &self.children[0];
+                // The slot was empty before launch. A signalled Xvfb can leave its
+                // socket before the ready line, without creating an X lock file.
+                if let Ok(pinned) = pin_path(&socket)
+                    && let Ok(meta) = pinned.metadata()
+                    && meta.file_type().is_socket()
+                    && meta.uid() == getuid().as_raw()
+                    && match probe_display_socket(&socket) {
+                        Ok(stream) => getsockopt(&stream, PeerCredentials)
+                            .is_ok_and(|peer| peer.pid() as u32 == server_pid),
+                        Err(Errno::CONNREFUSED) => {
+                            server.status().is_ok_and(|status| {
+                                status.is_some_and(|s| s.terminating_signal().is_some())
+                            }) && matches!(present(&lock), Ok(false))
+                                && fs::metadata(&auth).and_then(|m| m.modified()).is_ok_and(
+                                    |staged| meta.modified().is_ok_and(|created| created >= staged),
+                                )
+                        }
+                        Err(_) => false,
+                    }
+                {
+                    self.resources.push((socket, pinned));
+                }
+                return Err(server.check_display_running(n).err().unwrap_or(error));
+            }
+        };
         self.resources.push((socket, socket_info));
         if present(&lock)? {
             let f = fs::OpenOptions::new()
@@ -4982,7 +4819,11 @@ impl Owned {
         enroll: Enroll<'_>,
         trace: &mut OpenTrace,
     ) -> Result<(X, Witness, Display, Pid, Value)> {
-        let deadline = startup_deadline(Kind::Ordinary);
+        let deadline = startup_deadline(if expected.is_some() {
+            Kind::OwnedOpen
+        } else {
+            Kind::Ordinary
+        });
         let binary = match (launch, expected) {
             (Launch::Argv { argv }, Some(image)) => Some(pin_program(argv, image)?),
             (_, None) => {
@@ -5010,8 +4851,6 @@ impl Owned {
         c.admit(&self.dir, asked)?;
         self.program = Some(Program::new(Some(d.clone()), baseline));
         authority_live()?;
-        self.program.as_mut().unwrap().audited_launcher =
-            binary.as_ref().is_some_and(|b| b.launcher.is_some());
         let x = if fresh {
             let screen = c.screen.clone();
             let (x, _, pid, start, cookie) = c.server.private_display(&screen, deadline)?;
@@ -5042,8 +4881,25 @@ impl Owned {
             info["seeds"] = json!(names);
         }
         let seeded_cwd = seeds.map(|_| exchange.as_path());
-        let mut terminal = None;
-        let (mut cmd, editor) = match launch {
+        // Leave room in the runtime path for a program's socket name and UUID.
+        let socket_room = "x".repeat(52);
+        let short_directory = |root: &Path| {
+            create_private_socket_directory(
+                root,
+                "sp-",
+                Path::new(&socket_room),
+                PrivateParent::Temporary,
+            )
+        };
+        let runtime = match short_directory(&self.temp_root) {
+            Err(error) if error.code == "socket_path_too_long" => {
+                short_directory(&validate_temporary_root(Path::new("/tmp"))?)
+            }
+            result => result,
+        };
+        self.socket_dir =
+            Some(runtime.inspect_err(|error| self.retain_external_tmp_failure(error))?);
+        let (mut cmd, editor, services) = match launch {
             Launch::Gedit { open } => {
                 require(
                     open.as_ref().is_none_or(|o| names.contains(o)),
@@ -5076,9 +4932,10 @@ impl Owned {
                         .write_all(settings.as_bytes())?;
                 }
                 cmd.args(open.iter().map(|o| exchange.join(o)));
-                (cmd, Some(binary))
+                (cmd, Some(binary), None)
             }
             Launch::Argv { argv } => {
+                let services = binary.is_some().then(|| self.bus_services()).transpose()?;
                 let (bus, dependency) = self.bus(&display, &auth, binary.is_some(), deadline)?;
                 let bus_process = self.children.last().unwrap();
                 let identity = (bus_process.child.id(), bus_process.since.unwrap());
@@ -5089,35 +4946,14 @@ impl Owned {
                     info["bus"]["home"] = json!(self.dir);
                 }
                 let mut cmd = match &binary {
-                    Some(binary) => {
-                        binary.check(&argv[0])?;
-                        binary.command()
-                    }
+                    Some(binary) => binary.command(),
                     None => Command::new(&argv[0]),
                 };
                 private_env(&mut cmd, &self.dir, &display, &auth)
                     .current_dir(seeded_cwd.unwrap_or(&self.dir))
-                    .env("DBUS_SESSION_BUS_ADDRESS", &bus);
-                let mode = binary
-                    .as_ref()
-                    .and_then(|b| b.launcher.as_ref())
-                    .and_then(|files| files.spec)
-                    .map(|spec| spec.mode);
-                match mode {
-                    Some(LauncherMode::PrivateBus(name)) => {
-                        // The server stays our direct child; the client joins the owned group.
-                        cmd.arg(format!("--app-id={name}"));
-                        terminal = Some((name, identity, bus.clone()));
-                    }
-                    Some(LauncherMode::Direct { prepare, args }) => {
-                        prepare(&self.dir)?;
-                        cmd.args(args).args(&argv[1..]);
-                    }
-                    None => {
-                        cmd.args(&argv[1..]);
-                    }
-                }
-                if binary.is_some() {
+                    .env("DBUS_SESSION_BUS_ADDRESS", &bus)
+                    .args(&argv[1..]);
+                if let Some(binary) = &binary {
                     match self.program_registry(&display, &auth, &bus, identity, deadline) {
                         Ok((access, dependency)) => {
                             info["accessibility"] = dependency;
@@ -5130,13 +4966,21 @@ impl Owned {
                         }
                     }
                     program_env(&mut cmd, &bus, self.program_access.is_some());
+                    cmd.env("PATH", binary.search_path()?);
                 }
-                (cmd, None)
+                (cmd, None, services)
             }
         };
+        self.program_runtime_env(&mut cmd);
         in_time(deadline, "deadline")?;
         trace.application = Some(self.children.len());
-        let (pid, start) = self.launch_application(&mut cmd)?;
+        let (pid, start) = self
+            .launch_program(&mut cmd, binary.as_ref(), services)
+            .map_err(|e| {
+                binary
+                    .as_ref()
+                    .map_or(e.clone(), |binary| binary.refused(e))
+            })?;
         let group = self.children.last().unwrap().pgid;
         info["app"] = self.last_group();
         let mut c = deadline_display_lock(&d)?;
@@ -5148,311 +4992,99 @@ impl Owned {
         if let Some(started) = AUDISS39_PROGRAM_SPAWNED.take() {
             started(pid, server.0);
         }
-        let mut terminal_client = None;
-        if let Some((name, bus_pid, address)) = &terminal {
-            let (Some(binary), Launch::Argv { argv }) = (&binary, launch) else {
-                unreachable!("audited terminal command");
-            };
-            binary.owner.image.witness(pid, start, REPLACED)?;
-            let bus = self.bus_socket();
-            private_bus_owner(&bus, *bus_pid, name, (pid, start), deadline)?;
-            binary.check(&argv[0])?;
-            let mut client = binary
-                .launcher
-                .as_ref()
-                .unwrap()
-                .companion
-                .as_ref()
-                .unwrap()
-                .command();
-            private_env(&mut client, &self.dir, &display, &auth)
-                .current_dir(seeded_cwd.unwrap_or(&self.dir))
-                .env("DBUS_SESSION_BUS_ADDRESS", address)
-                .arg(format!("--app-id={name}"))
-                .args(&argv[1..])
-                .process_group(group.as_raw_pid())
-                .stderr(Stdio::null());
-            program_env(&mut client, address, self.program_access.is_some());
-            in_time(deadline, "deadline")?;
-            terminal_client = Some(client.spawn()?);
-        }
-        let until = deadline.min(Instant::now() + startup_span(10.0));
+        let until = deadline.min(Instant::now() + WINDOW_TIMEOUT);
         #[cfg(test)]
         let until = GTE_PROGRAM_WINDOW
             .take()
             .map_or(until, |span| until.min(Instant::now() + span));
         let application = self.children.last().unwrap();
-        let mut launcher_exited = || -> Result<bool> {
-            if let Some(client) = &mut terminal_client
-                && let Some(status) = client.try_wait()?
-            {
-                terminal_client = None;
-                if !status.success() {
-                    return Ok(true);
-                }
-            }
-            application.exited()
-        };
-        trace.candidate = Some(Rejection::NoCandidate.rule());
-        if Instant::now() >= until {
-            require(!launcher_exited()?, "launcher_exited")?;
-            return Err(Fault::refuse("window_unproved"));
-        }
-        let spec = binary
-            .as_ref()
-            .and_then(|binary| binary.launcher.as_ref())
-            .and_then(|launcher| launcher.spec);
-        // Prove one link of a startup dialog's chain. A None is no window of this program.
-        let link = |id: u32| -> Result<Option<Witness>> {
-            let Some(binary) = &binary else {
-                return Ok(None);
+        // A splash can wait for the window that it announces, but not for ever.
+        let started = Instant::now();
+        let announced = |w: &Witness| {
+            let starts = |seconds: f64| started.elapsed() < startup_span(seconds);
+            // A launcher draws its own without the class of a client window, and then starts
+            // the program. The started file itself needs no class.
+            let launcher = || {
+                let own = binary
+                    .as_ref()
+                    .is_some_and(|b| b.image.path == w.executable);
+                !own && starts(1.0)
+                    || Pid::from_raw(w.pid as i32).is_some_and(|pid| !descendants(pid).is_empty())
             };
-            let Some(owner) = x11::client_pid(&x, id)?
-                .filter(|&owner| member(owner, group) && x11::descends_from(owner, (pid, start)))
-            else {
-                return Ok(None);
-            };
-            let (birth, executable) = x11::process_identity(owner)?;
-            if executable != binary.owner.image.path
-                || binary.launcher.is_some()
-                    && launch_ancestry(owner, birth, (pid, start), group).is_none()
-            {
-                return Ok(None);
-            }
-            binary
-                .owner
-                .image
-                .witness(owner, birth, "unsupported_handoff")?;
-            let window = x11::structural(&x, id, (owner, birth, executable))?;
-            let class = spec.and_then(|spec| spec.startup_class);
-            Ok(class
-                .is_none_or(|class| window.class == class)
-                .then_some(window))
+            starts(8.0) && (splash(&x, w.xid).unwrap_or(false) || w.class.is_empty() && launcher())
         };
-        // The bounded poll covers readiness: a candidate lost after selection is replaced
-        // or reported, never bound.
-        let mut waiting: Option<(u32, Instant)> = None;
+        trace.candidate = Some(NO_WINDOW);
         let (main, ready) = loop {
-            if binary.is_some() {
-                require(!launcher_exited()?, "launcher_exited")?;
+            if binary.is_some() || Instant::now() >= until {
+                require(!application.exited()?, "launcher_exited")?;
             }
-            let mut found = vec![];
-            let mut dialogs = vec![];
-            let mut rejected = Rejection::NoCandidate;
-            clients(&x, |id| {
-                // XRes names the owner, which must be in the app group around its witness.
-                let owner = (|| {
-                    let Some(window_pid) = x11::client_pid(&x, id)?.filter(|&p| member(p, group))
-                    else {
-                        if x11::viewable(&x, id)? {
-                            rejected = rejected.max(Rejection::OutsideGroup);
+            if Instant::now() >= until {
+                return Err(Fault::refuse("window_unproved"));
+            }
+            let mut visible = Vec::new();
+            clients(&x, binary.is_some(), |id, popup| {
+                let mut read = || -> Result<Option<Witness>> {
+                    let Some(owner) = x11::client_pid(&x, id)?.filter(|&p| member(p, group)) else {
+                        if trace.candidate == Some(NO_WINDOW) && x11::viewable(&x, id)? {
+                            trace.candidate = Some(FOREIGN_WINDOW);
                         }
                         return Ok(None);
                     };
-                    let w = x11::witness_with(&x, id, window_pid, x11::start(window_pid)?, false)?;
-                    if !member(window_pid, group)
-                        || binary.is_some() && !x11::descends_from(window_pid, (pid, start))
-                    {
-                        return Ok(Some(None));
-                    }
-                    if !x11::primary(&x, id)? {
-                        if binary.is_some() && x11::dialog(&x, id)? {
-                            dialogs.push(id);
-                        }
-                        return Ok(Some(None));
-                    }
-                    if let Some(binary) = &binary {
-                        if binary.launcher.is_some()
-                            && (w.executable != binary.owner.image.path
-                                || spec
-                                    .and_then(|spec| spec.window_class)
-                                    .is_some_and(|class| w.class.split('\0').next() != Some(class))
-                                || launch_ancestry(w.pid, w.start_time, (pid, start), group)
-                                    .is_none())
-                        {
-                            return Ok(Some(None));
-                        }
-                        require(
-                            w.executable == binary.owner.image.path,
-                            "unsupported_handoff",
-                        )?;
-                        binary.owner.image.witness(
-                            window_pid,
-                            w.start_time,
-                            "unsupported_handoff",
-                        )?;
-                    }
-                    Ok(Some(Some(w)))
-                })();
-                match owner {
-                    Ok(owned) => Ok(owned.map(|w| found.extend(w)).is_some()),
-                    Err(e) if racing(&e) || e.code == "stale_process" => {
-                        rejected = rejected.max(Rejection::of(&e).unwrap_or(rejected));
-                        Ok(false)
-                    }
-                    Err(e) if binary.is_some() && e.code == "invalid_transient" => {
-                        rejected = Rejection::InvalidTransient;
+                    x11::witness_with(&x, id, owner, x11::start(owner)?, false).map(Some)
+                };
+                match read() {
+                    Ok(Some(w)) => {
+                        visible.push((w, popup));
                         Ok(true)
                     }
+                    Ok(None) => Ok(false),
+                    Err(e) if racing(&e) || e.code == "stale_process" => Ok(false),
                     Err(e) => Err(e),
                 }
             })?;
-            // Only without a viewable primary does a startup dialog stand in for it.
-            let mut startups = vec![];
-            if found.is_empty() {
-                for id in dialogs {
-                    let path = x11::startup_chain(&x, id, |at| match link(at) {
-                        Err(e) if at != id && racing(&e) => Ok(None),
-                        proved => proved,
-                    });
-                    match path {
-                        Ok(path) => startups.push(path),
-                        Err(e) => {
-                            let rule = Rejection::of(&e).ok_or(e)?;
-                            rejected = rejected.max(rule);
-                        }
-                    }
-                }
-                // The front of each chain is the window that blocks the rest.
-                found = startups
-                    .iter()
-                    .map(|path| &path[0])
-                    .filter(|front| {
-                        !startups
-                            .iter()
-                            .any(|path| path[1..].iter().any(|behind| behind.xid == front.xid))
-                    })
-                    .cloned()
-                    .collect();
-            }
-            let focus = if binary.is_none() || found.len() > 1 {
-                let focus = x.get_input_focus()?.reply()?.focus;
-                (focus > 1
-                    && focus != x11::root(&x)
-                    && (binary.is_none()
-                        || x11::client_pid(&x, focus)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|owner| member(owner, group))))
-                .then(|| x11::top(&x, focus).ok())
-                .flatten()
-            } else {
-                None
-            };
-            let empty = found.is_empty();
-            if empty {
-                waiting = None;
-            }
-            // Without an owned focus, equal primaries of a pinned launch follow XID order and
-            // stay selectable. Startup dialogs have no such order, so a tie between them refuses.
-            let preferred = if binary.is_some() && startups.is_empty() {
-                found
-                    .iter()
-                    .min_by_key(|w| (Some(w.xid) != focus, w.xid))
-                    .map(|w| w.xid)
-            } else {
-                focus
-            };
-            let selected = select_main(found, preferred);
-            // A lost candidate stays the diagnosis, and a scan without windows adds none.
-            if selected.is_err() {
-                trace.candidate = Some(AMBIGUOUS_CANDIDATES);
-            } else if empty
-                && trace.candidate != Some(CANDIDATE_LOST)
-                && (rejected != Rejection::NoCandidate
-                    || trace.candidate == Some(AMBIGUOUS_CANDIDATES))
+            // This witness names the launch receipt. The private screen is the surface.
+            let keyboard = x11::keyboard(&x)?;
+            if let Some(window) = visible
+                .into_iter()
+                .filter(|(w, _)| binary.is_none() || !announced(w))
+                // A popup can have a lower XID than the main window. Prefer the
+                // main surface when neither has the keyboard.
+                .min_by_key(|(w, popup)| (Some(w.xid) != keyboard, *popup, w.xid))
+                .map(|(w, _)| w)
             {
-                trace.candidate = Some(rejected.rule());
+                #[cfg(test)]
+                PROGRAM_SELECTED.with_borrow_mut(|observer| {
+                    if let Some(observer) = observer {
+                        observer(&x, window.xid);
+                    }
+                });
+                if binary.is_none() {
+                    break (window, None);
+                }
+                let mut ready = || {
+                    let (drawable, title) = ready_window(&x, &window, fresh)?;
+                    Ok(Opening { drawable, title })
+                };
+                let seat = OpeningSeat {
+                    x: &x,
+                    display: &d,
+                    group,
+                    process: (pid, start),
+                };
+                let opening = enroll(&seat, &mut ready).map_err(lost_candidate);
+                require(!application.exited()?, "launcher_exited")?;
+                match opening {
+                    Ok(opening) => {
+                        trace.candidate = None;
+                        break (opening.drawable, Some(opening.title));
+                    }
+                    Err(e) if e.code == "window_unproved" => trace.candidate = Some(CANDIDATE_LOST),
+                    Err(e) => return Err(e),
+                }
             }
-            let selected = selected.map(|selected| {
-                let window = selected?;
-                let startup = startups
-                    .iter()
-                    .find(|path| path[0].xid == window.xid)
-                    .map(|path| Startup {
-                        root: path[path.len() - 1].clone(),
-                        class: spec.and_then(|spec| spec.window_class),
-                    });
-                if startup.is_none() {
-                    waiting = None;
-                } else if waiting.is_none_or(|(id, _)| id != window.xid) {
-                    waiting = Some((window.xid, Instant::now()));
-                }
-                waiting
-                    .is_none_or(|(_, since)| since.elapsed() >= STARTUP_DIALOG_DWELL)
-                    .then_some((window, startup))
-            });
-            match selected {
-                Ok(Some((window, startup))) if Instant::now() < until => {
-                    #[cfg(test)]
-                    PROGRAM_SELECTED.with_borrow_mut(|observer| {
-                        if let Some(observer) = observer {
-                            observer(&x, window.xid);
-                        }
-                    });
-                    let Some(binary) = &binary else {
-                        break (window, None);
-                    };
-                    let mut ready = || {
-                        let mut startup = startup.clone();
-                        let (drawable, title) = if let Some(startup) = &mut startup {
-                            let root = x11::startup_chain(&x, window.xid, link)?
-                                .pop()
-                                .filter(|root| root.xid == startup.root.xid)
-                                .ok_or_else(|| Fault::refuse("window_unproved"))?;
-                            startup.root = root;
-                            ready_window(&x, &window, fresh)?
-                        } else {
-                            ready_program_window(&x, &window, fresh)?
-                        };
-                        if fresh {
-                            let dialog = startup.as_ref().map(|_| drawable.xid);
-                            let root = startup.as_ref().map_or(drawable.xid, |s| s.root.xid);
-                            proved_program_focus(&x, root, dialog, group)?;
-                        }
-                        Ok(Opening {
-                            drawable,
-                            startup,
-                            title,
-                        })
-                    };
-                    let seat = OpeningSeat {
-                        x: &x,
-                        display: &d,
-                        group,
-                        process: (pid, start),
-                    };
-                    let opening = enroll(&seat, &mut ready).map_err(lost_candidate);
-                    require(!launcher_exited()?, "launcher_exited")?;
-                    binary
-                        .launch_image()
-                        .image
-                        .witness(pid, start, "unsupported_handoff")?;
-                    match opening {
-                        Ok(opening) => {
-                            trace.candidate = None;
-                            break (opening.drawable, Some(opening.title));
-                        }
-                        Err(e) if e.code == "window_unproved" => {
-                            trace.candidate = Some(CANDIDATE_LOST);
-                            waiting = None;
-                        }
-                        Err(e) if e.code == FOCUS_UNPROVED.1 => {
-                            trace.candidate = Some(FOCUS_UNPROVED);
-                            return Err(Fault::refuse("window_unproved"));
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    if !retry_poll(until) {
-                        return Err(Fault::refuse("window_unproved"));
-                    }
-                }
-                last if !retry_poll(until) => {
-                    last?;
-                    require(!launcher_exited()?, "launcher_exited")?;
-                    return Err(Fault::refuse("window_unproved"));
-                }
-                _ => (),
+            if !retry_poll(until) {
+                require(!application.exited()?, "launcher_exited")?;
+                return Err(Fault::refuse("window_unproved"));
             }
         };
         // The preset fills the screen from the origin before it is ready.
@@ -5482,42 +5114,27 @@ impl Owned {
         } else {
             main
         };
-        let (main, title) = if let (Some(binary), Some(title)) = (&binary, ready) {
-            require(member(main.pid, group), "window_unproved")?;
-            if let Launch::Argv { argv } = launch {
-                binary.check(&argv[0])?;
-            }
-            if binary.launcher.is_some() {
-                let chain = launch_ancestry(main.pid, main.start_time, (pid, start), group)
-                    .ok_or_else(|| Fault::refuse("window_unproved"))?;
-                let processes: Vec<_> = chain
-                    .into_iter()
-                    .map(|(pid, start)| json!({"pid":pid,"start_time":start}))
-                    .collect();
-                let mut proof = json!({"route":"audited_entrypoint","processes":processes});
-                if let Some((name, bus_pid, _)) = terminal {
-                    let owner = private_bus_owner(
-                        &self.bus_socket(),
-                        bus_pid,
-                        name,
-                        (main.pid, main.start_time),
-                        deadline,
-                    )?;
-                    proof["bus_owner"] = json!({"name":name,"unique_name":owner,"pid":main.pid,"start_time":main.start_time});
+        let (main, title) =
+            if let (Some(binary), Some(title)) = (&binary, ready) {
+                // What was started, the processes from there to the window, and what owns it.
+                let mut processes = vec![];
+                let mut next = main.pid;
+                while next != pid {
+                    require(member(next, group), "window_unproved")?;
+                    processes.push(json!({"pid":next,"start_time":x11::start(next)?}));
+                    next = stat_field(next, 1).ok_or_else(|| Fault::refuse("window_unproved"))?;
                 }
-                info["program_launcher"] = proof;
-            }
-            info["program_image"] =
-                binary
-                    .owner
-                    .image
-                    .witnessed(main.pid, main.start_time, "unsupported_handoff")?;
-            (main, title)
-        } else {
-            focus_program_window(&x, main.xid, fresh)?;
-            let title = x11::title(&x, main.xid)?;
-            (main, title)
-        };
+                info["program_launcher"] = json!({"image":binary.image,"processes":processes,
+                "file_unchanged":binary.check().is_ok()});
+                let owner = fs::metadata(process_path(main.pid).join("exe")).map_err(startup_io)?;
+                info["program_image"] = FileIdentity::new(main.executable.clone(), &owner)
+                    .witnessed(main.pid, main.start_time, "window_unproved")?;
+                (main, title)
+            } else {
+                focus_program_window(&x, main.xid, fresh)?;
+                let title = x11::title(&x, main.xid)?;
+                (main, title)
+            };
         info["title"] = json!(title);
         info["effective_dependencies"] = dependencies;
         in_time(deadline, "deadline")?;
@@ -5544,6 +5161,7 @@ impl Owned {
             .env("AT_SPI_BUS_ADDRESS", address)
             .stderr(Stdio::null())
             .process_group(i32::try_from(bus.0).map_err(|_| Fault::refuse(UNAVAILABLE))?);
+        self.program_runtime_env(&mut cmd);
         // The bus group's close reaps the registry; it never shares the app's X11 custody.
         in_time(deadline, UNAVAILABLE)?;
         let mut child = cmd.spawn().map_err(|_| Fault::refuse(UNAVAILABLE))?;
@@ -5579,6 +5197,64 @@ impl Owned {
         startup
     }
 
+    /// Let the private bus start the applications that a launcher asks it for, as the bus of a
+    /// desktop does. Only a service with an application entry of its own name counts: portals,
+    /// keyrings and other helpers of the desktop stay away. The bus passes the request on, so
+    /// that the service starts below the program's first process.
+    fn bus_services(&self) -> Result<(Vec<String>, fs::File)> {
+        let folder = self.dir.join("services");
+        fs::create_dir(&folder)?;
+        let requests = self.dir.join("service-requests");
+        fd::mknodat(
+            fd::CWD,
+            &requests,
+            fd::FileType::Fifo,
+            fd::Mode::RUSR | fd::Mode::WUSR,
+            0,
+        )?;
+        let requests = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(fd::OFlags::NONBLOCK.bits() as i32)
+            .open(requests)?;
+        let mut services = BTreeMap::new();
+        for data in ["/usr/local/share", "/usr/share"].map(Path::new) {
+            for entry in fs::read_dir(data.join("dbus-1/services"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let Some(name) = entry
+                    .path()
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                if data.join(format!("applications/{name}.desktop")).is_file()
+                    && let Ok(text) = fs::read_to_string(entry.path())
+                    && text
+                        .lines()
+                        .any(|line| line.trim() == format!("Name={name}"))
+                    && let Some(exec) = text.lines().find_map(|line| line.strip_prefix("Exec="))
+                {
+                    services.entry(name).or_insert(exec.to_owned());
+                }
+            }
+        }
+        for (index, name) in services.keys().enumerate() {
+            fs::write(
+                folder.join(format!("{name}.service")),
+                format!(
+                    "[D-BUS Service]\nName={name}\nExec=/bin/sh -c 'echo {} >\"$HOME/service-requests\"'\n",
+                    index + 1
+                ),
+            )?;
+        }
+        Ok((services.into_values().collect(), requests))
+    }
+
     /// Start the private session bus in the foreground; return its verified address.
     fn bus(
         &mut self,
@@ -5594,18 +5270,20 @@ impl Owned {
         let binary = Executable::system("dbus-daemon", "bus_unavailable")?;
         let mut cmd = binary.command();
         if qualified {
-            // No activation: installed service files could spawn helpers outside the app group.
             let config = self.dir.join("session-bus.conf");
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&config)?;
+            let services = self.dir.join("services").to_string_lossy().into_owned();
+            let services = services.replace('&', "&amp;").replace('<', "&lt;");
             write!(
                 file,
                 r#"<busconfig>
 <type>session</type>
 <listen>{address}</listen>
+<servicedir>{services}</servicedir>
 <auth>EXTERNAL</auth>
 <policy context="default">
     <allow send_destination="*"/>
@@ -5622,6 +5300,7 @@ impl Owned {
             .current_dir(&self.dir)
             .stdout(Stdio::piped())
             .args(["--nofork", "--nopidfile", "--print-address=1"]);
+        self.program_runtime_env(&mut cmd);
         in_time(until, "bus_unproved")?;
         let (pid, start) = self.launch(&mut cmd)?;
         let group = self.children.last_mut().unwrap();
@@ -5722,8 +5401,7 @@ impl Owned {
                     if now >= term_until && killed.insert((pid, birth)) {
                         let _ = pidfd_send_signal(&handle, Signal::KILL);
                     }
-                } else if !p.audited_launcher {
-                    // A terminal's PTY child may exit on hangup after its server.
+                } else {
                     continue;
                 }
                 handles.push(handle);
@@ -5978,7 +5656,7 @@ impl Owned {
         if cdp {
             *observer = Some(ProfilePort::pipe(&mut cmd)?);
         }
-        let until = deadline.min(Instant::now() + BROWSER_WINDOW_TIMEOUT);
+        let until = deadline.min(Instant::now() + WINDOW_TIMEOUT);
         let w = self.launch_profile(p, &x, cmd, until, window_events)?;
         dependencies["chrome"] = p.witnessed_dependency(&w)?;
         in_time(deadline, "browser_window_timeout")?;
@@ -6606,10 +6284,7 @@ impl Owned {
         else {
             return;
         };
-        let owner = i32::try_from(w.pid).ok().and_then(Pid::from_raw);
-        if !owner.is_some_and(|pid| in_profile_group(pid, group.pgid))
-            || group.exited().unwrap_or(true)
-        {
+        if !member(w.pid, group.pgid) || group.exited().unwrap_or(true) {
             return;
         }
         let handle = pidfd_open(group.pgid, PidfdFlags::empty()).ok();
@@ -6686,8 +6361,8 @@ impl Owned {
         }
         match (notification, self.rollback()) {
             (Err(first), Err(residual)) => Err(Fault::cleanup(format!("{first}; {residual}"))),
-            (Err(e), _) | (_, Err(e)) => Err(e),
-            (_, Ok(receipt)) => Ok(receipt),
+            // A proved rollback settles the close even when the display could not be notified.
+            (_, result) => result,
         }
     }
     pub fn rollback(&mut self) -> Result<Value> {
@@ -6824,6 +6499,7 @@ impl Owned {
         let staging_proved = !self.profile_cloned
             || self.staging_removed
             || cleanup_proved(self.check_root(), &mut first);
+        let display_socket = x11::xsocket(self.display);
         self.resources.retain(|(path, entry)| {
             let (dir, name) = match path.strip_prefix(&self.dir) {
                 Ok(name) if self.profile_cloned => {
@@ -6835,6 +6511,13 @@ impl Owned {
                 _ => (fd::CWD, path.as_path()),
             };
             let result = (|| {
+                if path == &display_socket {
+                    match probe_display_socket(path) {
+                        Err(Errno::NOENT) => return Ok(()),
+                        Err(Errno::CONNREFUSED) => (),
+                        _ => return Err(Fault::cleanup("display socket still reachable")),
+                    }
+                }
                 let pinned = fd::fstat(entry).map_err(Fault::cleanup)?;
                 match fd::statat(dir, name, fd::AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(m) if (m.st_dev, m.st_ino) == (pinned.st_dev, pinned.st_ino) => {
@@ -6854,7 +6537,7 @@ impl Owned {
         });
         if self.bound_display {
             let lock = display_lock_path(self.display);
-            match present(&x11::xsocket(self.display))
+            match present(&display_socket)
                 .and_then(|socket| present(&lock).map(|lock| socket || lock))
             {
                 Ok(false) => self.bound_display = false,
@@ -7628,7 +7311,6 @@ pub(crate) mod tests {
                 let root = x11::root(&actor);
                 for at in [10, 160] {
                     let id = x11::tests::window(&actor, root, at, WindowClass::INPUT_OUTPUT);
-                    assert!(x11::primary(&actor, id).unwrap());
                     assert_eq!(
                         x11::client_pid(&actor, id).unwrap(),
                         Some(std::process::id())
@@ -7778,21 +7460,7 @@ sleep(30)
         );
         assert_eq!(selected.len(), 1);
 
-        // Foreign focus and a dead launcher end the open at the first attempt.
-        let (refused, selected) = mu18_interrupted(display, service, ample, |x, _, _| {
-            let foreign = x11::tests::window(x, x11::root(x), 200, WindowClass::INPUT_OUTPUT);
-            x.set_input_focus(InputFocus::PARENT, foreign, 0u32)
-                .unwrap()
-                .check()
-                .unwrap();
-        });
-        let refused = refused.expect_err("a foreign focus bound");
-        assert_eq!(refused.code, "window_unproved");
-        assert_eq!(
-            mu18_candidate(&refused),
-            ("readiness".into(), "focus_unproved".into())
-        );
-        assert_eq!(selected.len(), 1);
+        // A dead launcher ends the open at the first attempt.
         let (refused, selected) = mu18_interrupted(display, service, ample, |x, id, _| {
             let owner = x11::client_pid(x, id).unwrap().unwrap();
             let owner = Pid::from_raw(owner as i32).unwrap();
@@ -7805,51 +7473,6 @@ sleep(30)
         assert_eq!(selected.len(), 1);
     }
 
-    /// A selected startup dialog that stops being one binds later as an ordinary primary.
-    fn mu18_retyped_dialog(display: u16, service: &mut crate::authority::Service) {
-        use crate::authority::Operation;
-        use x11rb::wrapper::ConnectionExt as _;
-
-        for kind in [Some(&b"_NET_WM_WINDOW_TYPE_NORMAL"[..]), None] {
-            let window = ("dialog", Duration::from_secs(4));
-            let (opened, selected) = mu18_interrupted(display, service, window, move |x, id, _| {
-                if !x11::dialog(x, id).unwrap() {
-                    return;
-                }
-                let atom = |name| x.intern_atom(false, name).unwrap().reply().unwrap().atom;
-                let property = atom(b"_NET_WM_WINDOW_TYPE");
-                match kind {
-                    Some(kind) => x.change_property32(
-                        PropMode::REPLACE,
-                        id,
-                        property,
-                        AtomEnum::ATOM,
-                        &[atom(kind)],
-                    ),
-                    None => x.delete_property(id, property),
-                }
-                .unwrap()
-                .check()
-                .unwrap();
-                assert!(x11::primary(x, id).unwrap());
-            });
-            let opened = opened.unwrap();
-            assert_eq!(selected.len(), 2, "{opened}");
-            assert_eq!(selected[0], selected[1]);
-            assert_eq!(opened["binding"]["xid"], selected[0]);
-            assert_eq!(opened["title"], "primary");
-            let session = opened["session"].as_str().unwrap().to_owned();
-            x11::deadline(Instant::now() + FIXTURE_READY);
-            let status = Operation::ViewStatus {
-                session: session.clone(),
-            };
-            let windows = service.request(status).unwrap().0["program_windows"].take();
-            assert_eq!(windows["root"]["xid"], selected[0], "{windows}");
-            assert!(windows["startup_dialog"].is_null(), "{windows}");
-            service.request(Operation::Close { session }).unwrap();
-        }
-    }
-
     #[test]
     fn mu18_pinned_open_selects_overlapping_owned_windows() {
         use crate::authority::{Operation, Service};
@@ -7857,17 +7480,7 @@ sleep(30)
         // Both windows map atomically, so the first open scan sees the overlap.
         mu18_service(|display, service| {
             GTE_PROGRAM_WINDOW.set(Some(Duration::from_millis(900)));
-            let refused = service
-                .request(mu18_windows(display, "dialogs", "primary,sibling"))
-                .err()
-                .expect("an unfocused dialog tie bound");
-            assert_eq!(refused.code, "ambiguous_window");
-            assert_eq!(
-                mu18_candidate(&refused),
-                ("selection".into(), "ambiguous_window".into())
-            );
             mu18_lost_candidates(display, service);
-            mu18_retyped_dialog(display, service);
 
             // The sibling has the lower XID. It wins on a neutral display and stays first of two.
             x11::deadline(Instant::now() + FIXTURE_READY);
@@ -8426,68 +8039,49 @@ sleep(30)
     }
 
     #[test]
-    fn game1_fixed_game_wrappers_pin_the_elf_and_refuse_other_targets() {
+    fn any1_a_file_starts_as_it_is_and_only_its_identity_is_recorded() {
         let dir = work();
-        let path = dir.join("launcher");
-        let audit = |bytes: &str| {
+        let path = dir.join("mi programa");
+        let write = |bytes: &str| {
             fs::write(&path, bytes).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-            let file = fs::File::open(&path).unwrap();
-            let image = FileIdentity::new(path.clone(), &file.metadata().unwrap());
-            ProgramExecutable::game_wrapper(image, file, &program_roots())
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
         };
+        // Any interpreter, any folder, any owner's rights, with the name and the arguments given.
         for (script, interpreter) in [
-            ("#!/bin/sh\nexec /usr/bin/true \"$@\"\n", "posix_sh"),
-            ("#!/usr/bin/perl\nexec '/usr/bin/true', @ARGV;\n", "perl"),
-        ] {
-            let admitted = audit(script).unwrap();
-            let pin = admitted.owner.image.launcher.as_ref().unwrap();
-            let expected = fs::read("/usr/bin/true").unwrap();
-            assert_eq!(
-                pin.script.sha256.as_deref(),
-                Some(digest(script.as_bytes()).as_str())
-            );
-            assert_eq!(
-                pin.owner.sha256.as_deref(),
-                Some(digest(&expected).as_str())
-            );
-            assert_eq!(pin.interpreter_kind, interpreter);
-            assert_eq!(
-                admitted.launch_image().image.path,
-                Path::new("/usr/bin/true")
-            );
-            assert!(admitted.command().status().unwrap().success());
-        }
-        let alias = audit("#!/bin/sh\nexec /bin/bash \"$@\"\n").unwrap();
-        let output = alias
-            .command()
-            .args(["-c", "printf %s \"$0\""])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert_eq!(output.stdout, b"/bin/bash");
-        let outside = dir.join("untrusted-target");
-        fs::copy("/usr/bin/true", &outside).unwrap();
-        for (script, detail) in [
+            ("#!/bin/sh\nprintf '%s ' \"$0\" \"$@\"\n", "/bin/sh"),
             (
-                format!("#!/bin/sh\nexec {} \"$@\"\n", outside.display()),
-                "unaudited_target_outside_program_roots",
+                "#! /usr/bin/env bash\nprintf '%s ' \"$0\" \"$@\"\n",
+                "/usr/bin/env",
             ),
             (
-                "#!/bin/sh\nprintf side-effect\nexec /usr/bin/true \"$@\"\n".into(),
-                "unaudited_wrapper",
-            ),
-            (
-                "#!/bin/sh\nexec /usr/bin/zless \"$@\"\n".into(),
-                "unaudited_wrapper_target",
+                "#!/usr/bin/python3 -I\nimport sys\nprint(*sys.argv, end=' ')\n",
+                "/usr/bin/python3",
             ),
         ] {
-            let error = audit(&script).err().unwrap();
+            write(script);
+            let binary = ProgramExecutable::open(&path).unwrap();
+            let program = binary.image.program.as_ref().unwrap();
+            assert_eq!(program.sha256, Some(digest(script.as_bytes())));
             assert_eq!(
-                (error.code.as_str(), error.detail.as_str()),
-                (LAUNCH_POLICY, detail)
+                program.interpreter.as_ref().map(|file| file.path.clone()),
+                fs::canonicalize(interpreter).ok()
+            );
+            let output = binary.command().args(["one", "two"]).output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("{} one two ", path.display())
             );
         }
+        // One file can serve several names, and the kernel starts the image that was checked.
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink("/bin/bash", &alias).unwrap();
+        let binary = ProgramExecutable::open(&alias).unwrap();
+        assert_eq!(binary.image.path, fs::canonicalize("/bin/bash").unwrap());
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", &alias).unwrap();
+        let output = binary.command().args(["-c", "printf %s \"$0\""]).output();
+        assert_eq!(output.unwrap().stdout, alias.as_os_str().as_bytes());
+        assert_eq!(binary.check().unwrap_err().code, REPLACED);
         fs::remove_dir_all(dir).unwrap();
     }
 

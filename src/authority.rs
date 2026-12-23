@@ -17,7 +17,7 @@ pub(crate) fn serial_run_policy() -> crate::run_protocol::Capabilities {
 mod run_grounding;
 use crate::{
     Fault, Result,
-    action::{Action, FocusProgram, History, Hold, Ledger, PointerAction, Proposal},
+    action::{Action, History, Hold, Ledger, PointerAction, Proposal},
     atspi::{
         APP_UNREGISTERED, Checkbox, ClickTarget, EDITABLE_MISSING, EDITABLE_UNAVAILABLE,
         EditSnapshot, Editable, FocusedDocument, PROGRAM_READ_BUDGET, PROGRAM_STARTUP_BUDGET,
@@ -64,9 +64,7 @@ const PROGRAM_POST_PROBE_RESERVE: Duration = Duration::from_millis(100);
 const BROWSER_READ_RESERVE: Duration = Duration::from_millis(250);
 const CHILD_DEADLINE: &str = "child_deadline";
 /// The time a delivered input that lost its window keeps to join the next one.
-const WINDOW_CHANGE_ROOM: Duration = Duration::from_millis(500);
 /// How long an input whose window stays active waits for another window to open.
-const WINDOW_LINGER: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 struct AuthorityDeadline {
@@ -909,14 +907,6 @@ const PROGRAM_READBACK_LIMIT: usize = 64 * 1024 * 1024;
 enum ProgramReadbackQuery {
     Read(ProgramReadbackRequest),
     Page(ProgramReadbackPage),
-    Input(ProgramInputWindow),
-}
-
-/// The window that the input issued for this frame left active.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProgramInputWindow {
-    input: String,
 }
 
 #[derive(Deserialize)]
@@ -1253,7 +1243,7 @@ enum TransientValue {
 }
 
 fn transient_value(x: &X, id: u32) -> Result<TransientValue> {
-    match x11::transient(x, id) {
+    match x11::program_transient(x, id) {
         Ok(parent) => Ok(TransientValue::Parent(parent)),
         Err(e) if e.code == "invalid_transient" => Ok(TransientValue::Malformed),
         Err(e) => Err(e),
@@ -1275,8 +1265,6 @@ struct WatchedWindows {
     transient: Option<Watch>,
     observed: HashMap<u32, WindowState>,
     program: Option<ProgramWindows>,
-    /// The startup dialog of the next `enroll_program`.
-    startup: Option<StartupDialog>,
     /// The display revision of the last input, plus this resident's own focus moves since.
     sent: u64,
     /// Active Program drawable and deferred normal departures into its descendants.
@@ -1329,88 +1317,6 @@ struct ProgramWindows {
     active: Vec<u32>,
     /// Independent roots seen during open require an explicit selection.
     unselected: HashSet<u32>,
-    startup: Option<StartupDialog>,
-    /// Root windows of other clients, watched for the focus.
-    foreign: HashSet<u32>,
-    input: Option<ProgramInput>,
-}
-
-/// What the resident saw on the display since the checked ACK of the last Program input.
-struct ProgramInput {
-    /// The session, host and frame that the input was issued for.
-    issued: [String; 3],
-    receiver: u32,
-    acknowledged: Instant,
-    /// Windows from this index on opened after the input.
-    next: u32,
-    /// The ACK epoch, plus one for each keyboard grab inside the receiver.
-    control: u64,
-    grabbed: bool,
-    held: bool,
-    /// Another client took the focus.
-    foreign: bool,
-}
-
-/// The dialog a Program showed before its primary. An unmapped primary anchors the dialog's
-/// ancestry but has no pixels, index or grant, so it stays outside `ProgramWindows::live`.
-#[derive(Clone)]
-struct StartupDialog {
-    root: Witness,
-    dialog: Witness,
-    /// The class an audited primary takes once its document is ready.
-    class: Option<&'static str>,
-    /// The root is still the unmapped window that open proved.
-    anchored: bool,
-    /// The dialog has not been unmapped or destroyed.
-    open: bool,
-}
-
-impl StartupDialog {
-    /// Whether the program has no primary to show yet: its root is unmapped or is the dialog.
-    fn unshown(&self) -> bool {
-        self.anchored || self.root.xid == self.dialog.xid
-    }
-
-    /// Whether a mapped primary of the pinned process can take the dialog's place. The root
-    /// keeps its class unless the audited launcher names the one that it settles on.
-    fn succeeded_by(&self, w: &Witness) -> bool {
-        let root = &self.root;
-        let class = match self.class {
-            Some(class) => w.class.split('\0').next() == Some(class),
-            None => w.xid != root.xid || w.class == root.class,
-        };
-        class
-            && (w.pid, w.start_time, &w.executable) == (root.pid, root.start_time, &root.executable)
-    }
-
-    /// Prove the unmapped root again under the caller's grab.
-    fn prove_root(&self, x: &X) -> Result<Option<&Witness>> {
-        let root = &self.root;
-        let owner = (root.pid, root.start_time, root.executable.clone());
-        let proved = x11::structural(x, root.xid, owner)
-            .and_then(|_| Ok((x11::primary(x, root.xid)?, x11::process_identity(root.pid)?)));
-        match proved {
-            Ok((primary, (birth, executable))) => Ok((primary
-                && birth == root.start_time
-                && executable == root.executable)
-                .then_some(root)),
-            Err(e) if unproved_link(&e) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-}
-
-/// A live read that no longer proves a window of a startup chain.
-fn unproved_link(e: &Fault) -> bool {
-    matches!(
-        e.code.as_str(),
-        "foreign_transient"
-            | "invalid_transient"
-            | "stale_process"
-            | "stale_target"
-            | "target_mismatch"
-            | "window_not_viewable"
-    )
 }
 
 impl ProgramWindows {
@@ -1437,25 +1343,14 @@ impl ProgramWindows {
                 next: 1,
                 active: vec![main.xid],
                 unselected: HashSet::new(),
-                startup: None,
-                foreign: HashSet::new(),
-                input: None,
             })
         })
-    }
-
-    /// The unmapped root behind an open startup dialog.
-    fn anchor(&self) -> Option<&StartupDialog> {
-        self.startup.as_ref().filter(|startup| startup.anchored)
     }
 
     fn base(&self, x: &X, mut id: u32) -> Result<Option<&Witness>> {
         for _ in 0..8 {
             let Some((_, window)) = self.live.get(&id) else {
-                return match self.anchor().filter(|startup| startup.root.xid == id) {
-                    Some(startup) => startup.prove_root(x),
-                    None => Ok(None),
-                };
+                return Ok(None);
             };
             match transient_value(x, id)? {
                 TransientValue::Parent(None) => return Ok(Some(window)),
@@ -1464,65 +1359,6 @@ impl ProgramWindows {
             }
         }
         Ok(None)
-    }
-
-    /// The startup dialog while `active` still is that dialog in front of the pinned root,
-    /// proved again under the caller's grab. A broken chain only withholds the role.
-    fn current_startup(
-        &self,
-        x: &X,
-        active: &Witness,
-        owners: &Owners,
-    ) -> Result<Option<&StartupDialog>> {
-        let Some(startup) = self
-            .startup
-            .as_ref()
-            .filter(|startup| startup.open && startup.dialog.xid == active.xid)
-        else {
-            return Ok(None);
-        };
-        let path = x11::startup_chain(x, active.xid, |id| {
-            let Some((_, known)) = self.live.get(&id) else {
-                return match self.anchor().filter(|startup| startup.root.xid == id) {
-                    Some(startup) => Ok(startup.prove_root(x)?.cloned()),
-                    None => Ok(None),
-                };
-            };
-            let w = owned_drawable(x, id, owners)?;
-            same_target(&w, known)?;
-            if id == startup.dialog.xid {
-                same_target(&w, &startup.dialog)?;
-            }
-            Ok(Some(w))
-        });
-        match path {
-            Ok(path) => Ok(path
-                .last()
-                .is_some_and(|root| {
-                    let pin = &startup.root;
-                    // An audited root may already have the class it settles on.
-                    (root.xid, root.pid, root.start_time, &root.executable)
-                        == (pin.xid, pin.pid, pin.start_time, &pin.executable)
-                })
-                .then_some(startup)),
-            Err(e) if unproved_link(&e) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// A parentless dialog that became an ordinary primary in place has finished starting.
-    fn retire_retyped_startup(&mut self, x: &X) -> Result<()> {
-        if let Some(startup) = self.startup.as_ref().filter(|startup| startup.open)
-            && startup.root.xid == startup.dialog.xid
-            && let Some(w) = self.base(x, startup.dialog.xid)?
-            && w.xid == startup.dialog.xid
-            && same_target(w, &startup.dialog).is_ok()
-            && x11::primary(x, w.xid)?
-            && !x11::dialog(x, w.xid)?
-        {
-            self.startup = None;
-        }
-        Ok(())
     }
 
     fn index(&self, index: u32) -> Option<u32> {
@@ -1546,10 +1382,6 @@ impl WatchedWindows {
         if let Some(program) = &mut self.program {
             program.unselected.remove(&id);
         }
-    }
-
-    fn input(&mut self) -> Option<&mut ProgramInput> {
-        self.program.as_mut()?.input.as_mut()
     }
 
     fn affects_active(&self, id: u32, main: u32) -> bool {
@@ -1596,7 +1428,6 @@ impl WatchedWindows {
         d: &mut environment::DisplayCustody,
     ) -> Result<(u64, u64)> {
         let main = &p.main;
-        let owns = |pid| owned.contains_key(&pid);
         let root = x11::root(x);
         set_watch(
             x,
@@ -1605,70 +1436,26 @@ impl WatchedWindows {
         )?;
         let mut excluded = HashSet::new();
         for id in x.query_tree(root)?.reply()?.children {
-            if id != main.xid && !x11::client_pid(x, id)?.is_some_and(owns) {
+            if id != main.xid
+                && !x11::client_pid(x, id)?.is_some_and(|pid| owned.contains_key(&pid))
+            {
                 excluded.insert(id);
             }
         }
-        // An unmapped root anchors its dialog without entering the selectable inventory.
-        let startup = self.startup.take();
-        let anchored = startup.as_ref().is_some_and(|startup| startup.anchored);
-        let mut active = vec![main.xid];
-        if let Some(startup) = startup.as_ref().filter(|_| anchored) {
-            active.insert(0, startup.dialog.xid);
-        }
-        let live = (!anchored).then(|| (main.xid, (0, main.clone())));
         self.program = Some(ProgramWindows {
             excluded,
-            next: u32::from(live.is_some()),
-            live: live.into_iter().collect(),
-            active,
+            next: 1,
+            live: HashMap::from([(main.xid, (0, main.clone()))]),
+            active: vec![main.xid],
             unselected: HashSet::new(),
-            startup,
-            foreign: HashSet::new(),
-            input: None,
         });
         self.enroll(x, main.xid)?;
         self.sync_program(x, owned)?;
         let windows = self.program.as_mut().unwrap();
-        let bound = match windows.anchor() {
-            Some(startup) => windows
-                .base(x, startup.dialog.xid)?
-                .is_some_and(|base| base.xid == main.xid),
-            None => windows
-                .live
-                .get(&main.xid)
-                .is_some_and(|(index, _)| *index == 0),
-        };
-        require(bound, "window_unproved")?;
+        require(windows.live.contains_key(&main.xid), "window_unproved")?;
         for &id in windows.live.keys() {
             if id != main.xid && windows.base(x, id)?.is_some_and(|base| base.xid == id) {
                 windows.unselected.insert(id);
-            }
-        }
-        // Make the initial frame available across proved siblings while preserving modal focus.
-        if !windows.unselected.is_empty()
-            && p.focus_path(x, owns)?
-                .first()
-                .is_some_and(|entry| entry.0 == main.xid)
-            && x11::owned_modal(x, main.xid, owns)? == main.xid
-        {
-            let current = owned_drawable(x, main.xid, owned)?;
-            same_target(&current, main)?;
-            let mut covered = false;
-            let overlap = x11::overlapped(x, &current, |id| {
-                let sibling = windows.unselected.contains(&id);
-                covered |= sibling;
-                Ok(sibling)
-            });
-            match overlap {
-                Ok(()) if covered => {
-                    d.idle()?;
-                    x11::owned_pixels(x, main.xid, owns)?;
-                    checked_focus_program(x, &current, d, owned)?;
-                }
-                // A foreign cover stays in place. Capture will refuse it.
-                Err(error) if error.code == "drawable_obscured" => (),
-                other => other?,
             }
         }
         Ok((d.revision, d.focus))
@@ -1688,27 +1475,8 @@ impl WatchedWindows {
         if destroyed {
             program.excluded.remove(&id);
             program.unselected.remove(&id);
-            program.foreign.remove(&id);
         }
-        let mut lost_root = false;
-        if let Some(startup) = &mut program.startup {
-            startup.open &= id != startup.dialog.xid;
-            // A reused XID starts a new generation, never the root that open proved.
-            lost_root = startup.anchored
-                && id == startup.root.xid
-                && !matches!(event, Event::UnmapNotify(_));
-            startup.anchored &= !lost_root;
-        }
-        lost_root
-            || program.live.remove(&id).is_some() && (id == main || program.active.contains(&id))
-    }
-
-    /// Layout of a root without pixels cannot stale the dialog in front of it.
-    fn unmapped_root(&self, id: u32) -> bool {
-        self.program
-            .as_ref()
-            .and_then(ProgramWindows::anchor)
-            .is_some_and(|startup| startup.root.xid == id)
+        program.live.remove(&id).is_some() && (id == main || program.active.contains(&id))
     }
 
     /// Called within the X server grab after draining topology events.
@@ -1725,12 +1493,7 @@ impl WatchedWindows {
             };
             let w = match owned {
                 Ok(w) => w,
-                Err(e) if e.code == "foreign_transient" => {
-                    if program.foreign.insert(id) {
-                        set_watch(x, id, EventMask::FOCUS_CHANGE)?;
-                    }
-                    continue;
-                }
+                Err(e) if e.code == "foreign_transient" => continue,
                 Err(e)
                     if matches!(
                         e.code.as_str(),
@@ -1741,16 +1504,6 @@ impl WatchedWindows {
                 }
                 Err(e) => return Err(e),
             };
-            if let Some(startup) = &mut program.startup
-                && startup.anchored
-                && startup.root.xid == id
-            {
-                // The mapped root joins the inventory once it has its audited class.
-                if !startup.succeeded_by(&w) {
-                    continue;
-                }
-                startup.anchored = false;
-            }
             present.insert(id);
             if program
                 .live
@@ -1764,14 +1517,11 @@ impl WatchedWindows {
                 .checked_add(1)
                 .ok_or_else(|| Fault::refuse("epoch_exhausted"))?;
             watch(x, id)?;
-            program.live.insert(id, (index, w));
-            added.push(id);
+            added.push((id, (index, w)));
         }
         program.live.retain(|id, _| present.contains(id));
-        let anchor = program.anchor().map(|startup| startup.root.xid);
-        self.observed
-            .retain(|id, _| present.contains(id) || Some(*id) == anchor);
-        for id in added {
+        self.observed.retain(|id, _| present.contains(id));
+        for (id, row) in added {
             // A transient watch may predate enrollment. Keep the enrollment mask
             // when switching focus away from this window later.
             if let Some((transient, prior)) = &mut self.transient
@@ -1781,6 +1531,8 @@ impl WatchedWindows {
             }
             self.observed.remove(&id);
             self.enroll(x, id)?;
+            // A sync that stops before this finds the window again.
+            self.program.as_mut().unwrap().live.insert(id, row);
         }
         Ok(())
     }
@@ -1853,7 +1605,7 @@ impl Program {
         (departures, activated): (u8, bool),
         (geometry, control, published): (&mut u64, &mut u64, bool),
         surface: Surface,
-    ) {
+    ) -> Result<()> {
         let same_window = before.xid == after.xid && same_target(after, before).is_ok();
         let path_changed = self.path != path && (published || !self.path.is_empty());
         let stamp_changed = self.focus.1 != stamp.1 && !(self.path.is_empty() && path.is_empty());
@@ -1861,12 +1613,15 @@ impl Program {
             && path_changed
             && (!stamp_changed || activated)
             && self.same_child_movement(x, after, &path, departures);
+        // Past the deadline the answer is missing, not negative.
+        require(x11::cleanup_room(), "deadline")?;
         *surface.moved(geometry, control) += u64::from(
             !same_window || !child_moved && (path_changed || stamp_changed || departures > 0),
         );
         *geometry += u64::from(same_window && (before != after || child_moved && departures == 0));
         self.focus = stamp;
         self.path = path;
+        Ok(())
     }
 
     fn same_child_movement(
@@ -1930,31 +1685,13 @@ fn enroll_opening(
             surface: Surface::Screen,
             ..WatchedWindows::default()
         };
-        let main = match &opening.startup {
-            Some(startup) => {
-                let anchored = startup.root.xid != w.xid;
-                if anchored {
-                    watch(x, startup.root.xid)?;
-                }
-                let root = if anchored { &startup.root } else { w };
-                dead.startup = Some(StartupDialog {
-                    root: root.clone(),
-                    dialog: w.clone(),
-                    class: startup.class,
-                    anchored,
-                    open: true,
-                });
-                root.clone()
-            }
-            None => w.clone(),
-        };
         let mut program = Program {
             display: seat.display.clone(),
             // Only the pinned process may open. After that the display says who is ours.
             alone: false,
             group: seat.group,
             process_root: Some(seat.process),
-            main,
+            main: w.clone(),
             focus: (0, 0),
             path: vec![],
         };
@@ -2067,7 +1804,6 @@ struct Binding {
     program: Option<Program>,
     program_edit: Option<ProgramEdit>,
     program_readback: Option<ProgramReadbackSnapshot>,
-    activation: Option<Activation>,
     view: ProfileView,
     profile: Option<crate::profile::Candidate>,
     retired: bool,
@@ -2092,7 +1828,10 @@ struct Binding {
     grant: Option<(String, (u64, u64))>,
     clipboard: Option<ProgramClipboard>,
     holder: Holder,
-    human_return: Option<(u64, u64)>,
+    /// Set while somebody only watches our screen: how far new names moved the geometry.
+    watching: Option<u64>,
+    human_return: Option<(u64, u64, Duration, bool)>,
+    human_window_gone: bool,
     view_sequence: u64,
     view_credit: Option<String>,
     view_bytes: usize,
@@ -2106,6 +1845,8 @@ struct Binding {
     popups: Vec<x11::SurfaceRect>,
     seen: Seen,
     /// A click whose answer did not wait for a window that it may still open.
+    // The existing Run checks read this marker. No Program can arm an activation.
+    activation: Option<std::convert::Infallible>,
     opening: Option<Opening>,
     /// Places that did not hold still while an input aimed at them.
     moving: Vec<Moving>,
@@ -2389,10 +2130,6 @@ impl ProgramEdit {
         }
     }
 
-    fn expects_editor(w: &Witness, main: u32) -> bool {
-        w.xid == main && w.executable.file_name().is_some_and(|name| name == "gedit")
-    }
-
     fn ambiguous_editable(snapshot: &ProgramSnapshot) -> bool {
         snapshot
             .editable
@@ -2443,15 +2180,18 @@ impl ProgramEdit {
             if !snapshot.targets.is_empty() {
                 reply["click_targets"] = snapshot.click_views();
             }
-            if snapshot.click_budget_omitted_count > 0 {
-                reply["click_budget_omitted"] = json!(true);
-                reply["click_budget_omitted_count"] = json!(snapshot.click_budget_omitted_count);
-            }
-            if snapshot.walk_failure.is_none() && !snapshot.click_inventory_stable {
-                reply["click_inventory_changed"] = json!(true);
-            }
-            if !snapshot.cut.is_empty() {
-                reply["ax_tree_cut"] = snapshot.cut.view();
+            if !snapshot.inventory_complete() {
+                if snapshot.click_budget_omitted_count > 0 {
+                    reply["click_budget_omitted"] = json!(true);
+                    reply["click_budget_omitted_count"] =
+                        json!(snapshot.click_budget_omitted_count);
+                }
+                if snapshot.walk_failure.is_none() && !snapshot.click_inventory_stable {
+                    reply["click_inventory_changed"] = json!(true);
+                }
+                if !snapshot.cut.is_empty() {
+                    reply["ax_tree_cut"] = snapshot.cut.view();
+                }
             }
         }
         if let ProgramAx::Joined(sample) = &view.ax {
@@ -2469,410 +2209,6 @@ impl ProgramEdit {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FocusCut {
-    Source,
-    Unmapped,
-    Reverting,
-    Root,
-    Leaving,
-    Entering,
-    Destination,
-}
-
-struct DeliveryOutcome {
-    dispatch_end: Instant,
-    dispatch_end_mono_ns: u64,
-    proved: bool,
-}
-
-struct Activation {
-    direction: FocusProgram,
-    main: Witness,
-    source: Witness,
-    root: u32,
-    stamp: (u64, u64),
-    revert: InputFocus,
-    cut: FocusCut,
-    root_watch: Option<Watch>,
-    dialog_watch: Option<Watch>,
-    delivery: Option<DeliveryOutcome>,
-    dialog_owner: Option<(u32, u64, PathBuf)>,
-    dialog_destroyed: bool,
-    created: HashSet<u32>,
-    mapped: HashSet<u32>,
-    input_only: HashSet<u32>,
-    destination: Option<Witness>,
-    restack: bool,
-    pointer_in: bool,
-    pointer_out: bool,
-    probing: bool,
-    invalid: bool,
-}
-
-impl Activation {
-    fn new(
-        x: &X,
-        p: &Program,
-        source: &Witness,
-        direction: FocusProgram,
-        owners: &Owners,
-    ) -> Result<Self> {
-        let root = x11::root(x);
-        let focus = x.get_input_focus()?.reply()?;
-        let opening = direction == FocusProgram::Dialog;
-        require(focus.focus == source.xid, "stale_focus")?;
-        let main = x11::drawable(
-            x,
-            p.main.xid,
-            (p.main.pid, p.main.start_time, p.main.executable.clone()),
-            !p.main.class.is_empty(),
-            true,
-        )?;
-        same_target(&main, &p.main)?;
-        let dialog = x11::direct_modal(x, p.main.xid, |pid| owners.contains_key(&pid))?;
-        require(
-            if opening {
-                source.xid == p.main.xid && dialog.is_none()
-            } else {
-                dialog == Some(source.xid)
-                    && source.parent == root
-                    && focus.revert_to == InputFocus::PARENT
-            },
-            "unjoined_effect",
-        )?;
-        Ok(Self {
-            direction,
-            main,
-            source: source.clone(),
-            root,
-            stamp: p.focus,
-            revert: focus.revert_to,
-            cut: FocusCut::Source,
-            root_watch: None,
-            dialog_watch: None,
-            delivery: None,
-            dialog_owner: None,
-            dialog_destroyed: false,
-            created: HashSet::new(),
-            mapped: HashSet::new(),
-            input_only: HashSet::new(),
-            destination: None,
-            restack: false,
-            pointer_in: false,
-            pointer_out: false,
-            probing: false,
-            invalid: false,
-        })
-    }
-
-    fn arm(&mut self, x: &X) -> Result<()> {
-        add_watch(
-            x,
-            self.root,
-            EventMask::SUBSTRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE,
-            &mut self.root_watch,
-        )?;
-        if !self.opening() {
-            add_watch(x, self.source.xid, window_events(), &mut self.dialog_watch)?;
-        }
-        Ok(())
-    }
-
-    fn opening(&self) -> bool {
-        self.direction == FocusProgram::Dialog
-    }
-
-    fn dialog(&self) -> Option<u32> {
-        if self.opening() {
-            self.dialog_watch.map(|(id, _)| id)
-        } else {
-            Some(self.source.xid)
-        }
-    }
-
-    fn source_focus(&self) -> u32 {
-        if self.opening() {
-            self.main.xid
-        } else {
-            self.root
-        }
-    }
-
-    fn focus_event(&mut self, enter: bool, id: u32, mode: NotifyMode, detail: NotifyDetail) {
-        use FocusCut::*;
-        if mode != NotifyMode::NORMAL {
-            self.invalid = true;
-            return;
-        }
-        let main = self.main.xid;
-        let next = match (self.cut, enter, detail) {
-            (Unmapped, false, NotifyDetail::ANCESTOR) if self.dialog() == Some(id) => Reverting,
-            (Reverting, true, NotifyDetail::INFERIOR) if id == self.root => Root,
-            (Leaving, false, NotifyDetail::NONLINEAR) if self.opening() && id == main => Entering,
-            (Leaving, false, NotifyDetail::INFERIOR) if !self.opening() && id == self.root => {
-                Entering
-            }
-            (Entering, true, NotifyDetail::NONLINEAR)
-                if self.opening() && self.dialog() == Some(id) =>
-            {
-                Destination
-            }
-            (Entering, true, NotifyDetail::ANCESTOR) if !self.opening() && id == main => {
-                Destination
-            }
-            (Root, true, NotifyDetail::POINTER)
-                if !self.opening() && id == main && !self.pointer_in =>
-            {
-                self.pointer_in = true;
-                Root
-            }
-            (Leaving, false, NotifyDetail::POINTER)
-                if !self.opening() && id == main && !self.pointer_out =>
-            {
-                self.pointer_out = true;
-                Leaving
-            }
-            _ => {
-                self.invalid = true;
-                return;
-            }
-        };
-        self.cut = next;
-    }
-
-    fn observe(&mut self, event: &Event) {
-        let dialog = self.dialog();
-        let main = self.main.xid;
-        let protected = |id| id == main || dialog == Some(id);
-        match event {
-            Event::FocusIn(e) => self.focus_event(true, e.event, e.mode, e.detail),
-            Event::FocusOut(e) => self.focus_event(false, e.event, e.mode, e.detail),
-            Event::CreateNotify(e) if e.parent == self.root => {
-                self.invalid |= protected(e.window) || self.mapped.contains(&e.window);
-                if self.opening() && !e.override_redirect {
-                    self.invalid |= !self.created.insert(e.window);
-                }
-            }
-            Event::MapNotify(e) if e.event == self.root => {
-                if e.override_redirect {
-                    self.created.remove(&e.window);
-                }
-                self.invalid |= !self.mapped.insert(e.window)
-                    || e.window == main
-                    || dialog == Some(e.window)
-                        && (e.override_redirect || !self.opening() || self.cut != FocusCut::Source);
-            }
-            Event::UnmapNotify(e) if e.event == self.root => {
-                self.created.remove(&e.window);
-                self.mapped.remove(&e.window);
-                let input_only = self.input_only.remove(&e.window);
-                if dialog == Some(e.window)
-                    && !self.opening()
-                    && self.cut == FocusCut::Source
-                    && !e.from_configure
-                {
-                    self.cut = FocusCut::Unmapped;
-                } else {
-                    self.invalid |= protected(e.window) || !input_only;
-                }
-            }
-            Event::DestroyNotify(e) if e.event == self.root || e.event == e.window => {
-                if dialog == Some(e.window) {
-                    self.dialog_destroyed = true;
-                    self.invalid |= self.opening()
-                        || matches!(
-                            self.cut,
-                            FocusCut::Source | FocusCut::Unmapped | FocusCut::Reverting
-                        );
-                } else {
-                    self.created.remove(&e.window);
-                    self.input_only.remove(&e.window);
-                    self.invalid |= e.window == main || self.mapped.remove(&e.window);
-                }
-            }
-            Event::ReparentNotify(e) if e.event == self.root || e.event == e.window => {
-                self.created.remove(&e.window);
-                self.input_only.remove(&e.window);
-                self.invalid |= protected(e.window) || self.mapped.remove(&e.window);
-            }
-            Event::PropertyNotify(e)
-                if protected(e.window) && e.atom == u32::from(AtomEnum::WM_TRANSIENT_FOR) =>
-            {
-                self.invalid = true;
-            }
-            Event::CirculateNotify(e) if protected(e.window) => self.invalid = true,
-            Event::ConfigureNotify(e) if e.event == e.window && protected(e.window) => {
-                if self.opening() && dialog == Some(e.window) && !self.mapped.contains(&e.window) {
-                    // The client may finish laying out its unmapped window before the map cut.
-                    return;
-                }
-                let expected = self.restack
-                    && self.destination.as_ref().is_some_and(|w| {
-                        w.xid == e.window
-                            && w.width == e.width
-                            && w.height == e.height
-                            && i32::from(w.x) == i32::from(e.x) + i32::from(e.border_width)
-                            && i32::from(w.y) == i32::from(e.y) + i32::from(e.border_width)
-                    });
-                self.restack = false;
-                self.invalid |= !expected;
-            }
-            _ => (),
-        }
-    }
-
-    fn valid(&self) -> Result<()> {
-        require(!self.invalid, "unjoined_effect")
-    }
-
-    fn check_competitors(&mut self, x: &X, expected: Option<u32>) -> Result<()> {
-        for &id in &self.mapped {
-            if Some(id) != expected {
-                let a = x
-                    .get_window_attributes(id)?
-                    .reply()
-                    .map_err(|e| x11::target_error(id, e))?;
-                // Window class cannot change during a generation. A vanished mapping
-                // or a mutable transient hint cannot prove this exclusion.
-                require(a.class == WindowClass::INPUT_ONLY, "unjoined_effect")?;
-                self.input_only.insert(id);
-            }
-        }
-        self.mapped.retain(|&id| Some(id) == expected);
-        Ok(())
-    }
-
-    fn ready(
-        &mut self,
-        x: &X,
-        owners: &Owners,
-        windows: &mut WatchedWindows,
-    ) -> Result<Option<Witness>> {
-        self.valid()?;
-        x11::live(x, &self.main, true)?;
-        let focus = x.get_input_focus()?.reply()?;
-        let owned = |pid| owners.contains_key(&pid);
-        let modal = x11::direct_modal(x, self.main.xid, owned)?;
-        self.check_competitors(x, if self.opening() { modal } else { None })?;
-        if !self.opening() {
-            if self.cut == FocusCut::Source {
-                require(
-                    focus.focus == self.source.xid
-                        && focus.revert_to == self.revert
-                        && modal == Some(self.source.xid)
-                        && owners.get(&self.source.pid).is_some_and(|(birth, exe)| {
-                            *birth == self.source.start_time && *exe == self.source.executable
-                        }),
-                    "unjoined_effect",
-                )?;
-                x11::live(x, &self.source, true)?;
-                return Ok(None);
-            }
-            require(
-                self.cut == FocusCut::Root
-                    && focus.focus == self.root
-                    && focus.revert_to == InputFocus::NONE
-                    && modal.is_none(),
-                "unjoined_effect",
-            )?;
-            let id = self.source.xid;
-            let a = x11::sibling_reply(id, x.get_window_attributes(id)?.reply())?;
-            require(
-                if self.dialog_destroyed {
-                    a.is_none()
-                } else {
-                    a.is_some_and(|a| a.map_state == MapState::UNMAPPED)
-                        && x11::transient(x, id)? == Some(self.main.xid)
-                },
-                "unjoined_effect",
-            )?;
-            return Ok(Some(self.main.clone()));
-        }
-
-        require(
-            focus.focus == self.main.xid && focus.revert_to == self.revert,
-            "unjoined_effect",
-        )?;
-        if self.dialog_watch.is_none() {
-            let mut candidate = modal;
-            for &id in &self.created {
-                if self.mapped.contains(&id) {
-                    continue;
-                }
-                let Some(a) = x11::sibling_reply(id, x.get_window_attributes(id)?.reply())? else {
-                    continue;
-                };
-                if a.class == WindowClass::INPUT_OUTPUT
-                    && !a.override_redirect
-                    && x11::client_pid(x, id)?.is_some_and(owned)
-                    && x11::transient(x, id)? == Some(self.main.xid)
-                {
-                    require(candidate.replace(id).is_none(), "unjoined_effect")?;
-                }
-            }
-            if let Some(id) = candidate {
-                require(
-                    self.created.contains(&id) && x11::top(x, id)? == id,
-                    "unjoined_effect",
-                )?;
-                let pid =
-                    x11::client_pid(x, id)?.ok_or_else(|| Fault::refuse("foreign_transient"))?;
-                let (birth, executable) = owners
-                    .get(&pid)
-                    .ok_or_else(|| Fault::refuse("foreign_transient"))?;
-                self.dialog_owner = Some((pid, *birth, executable.clone()));
-                windows.enroll(x, id)?;
-                add_watch(x, id, window_events(), &mut self.dialog_watch)?;
-            }
-        }
-        let Some((id, _)) = self.dialog_watch else {
-            return Ok(None);
-        };
-        let (pid, birth, exe) = self.dialog_owner.as_ref().unwrap();
-        require(
-            owners
-                .get(pid)
-                .is_some_and(|(since, path)| since == birth && path == exe),
-            "stale_process",
-        )?;
-        require(
-            x11::client_pid(x, id)? == Some(*pid) && x11::transient(x, id)? == Some(self.main.xid),
-            "unjoined_effect",
-        )?;
-        if modal.is_none() {
-            require(
-                self.created.contains(&id) && !self.mapped.contains(&id),
-                "unjoined_effect",
-            )?;
-            return Ok(None);
-        }
-        require(
-            modal == Some(id) && self.mapped.contains(&id),
-            "unjoined_effect",
-        )?;
-        Ok(Some(x11::drawable(
-            x,
-            id,
-            (*pid, *birth, exe.clone()),
-            false,
-            true,
-        )?))
-    }
-
-    fn receipt(&self, after: &Frame) -> Value {
-        let endpoint =
-            |w: &Witness| json!({"xid":w.xid,"rect":[w.x,w.y,w.width,w.height],"parent":w.parent});
-        let target = self.destination.as_ref().unwrap();
-        json!({
-            "operation":"FocusProgram","trigger":if self.opening() {"map"} else {"unmap"},
-            "root":self.root,"main":self.main.xid,"from_focus":self.source_focus(),"to_focus":target.xid,
-            "before":endpoint(&self.source),"after":endpoint(target),"revision_before":self.stamp.0,
-            "revision_after":self.stamp.0 + 1,"control_epoch":after.control_epoch
-        })
-    }
-}
-
 /// Drain watched events. Structure changes of `main` keep their meaning; those of another
 /// watched window (a program transient) only advance control.
 fn drain(
@@ -2882,33 +2218,11 @@ fn drain(
     control: &mut u64,
     windows: &mut WatchedWindows,
 ) -> Result<()> {
-    drain_events(x, main, (geometry, control, windows), None)
+    drain_events(x, main, (geometry, control, windows))
 }
 
-fn drain_events(
-    x: &X,
-    main: u32,
-    epochs: (&mut u64, &mut u64, &mut WatchedWindows),
-    mut activation: Option<&mut Activation>,
-) -> Result<()> {
-    drain_observing(x, main, epochs, |event| {
-        if let Some(a) = activation.as_deref_mut() {
-            // The input availability probes run under our server grab, between drains.
-            if a.probing
-                && match event {
-                    Event::FocusIn(e) | Event::FocusOut(e) => {
-                        matches!(e.mode, NotifyMode::GRAB | NotifyMode::UNGRAB)
-                            && matches!(e.detail, NotifyDetail::NONLINEAR | NotifyDetail::POINTER)
-                    }
-                    _ => false,
-                }
-            {
-                return false;
-            }
-            a.observe(event);
-        }
-        true
-    })
+fn drain_events(x: &X, main: u32, epochs: (&mut u64, &mut u64, &mut WatchedWindows)) -> Result<()> {
+    drain_observing(x, main, epochs, |_| true)
 }
 
 fn drain_observing(
@@ -2942,21 +2256,6 @@ fn drain_pending(
                 None => break,
             },
         };
-        if let (Event::FocusIn(e) | Event::FocusOut(e), Some(program)) =
-            (&event, &mut windows.program)
-            && program.foreign.contains(&e.event)
-        {
-            // PointerRoot focus only notifies the window under the pointer.
-            let taken = matches!(event, Event::FocusIn(_))
-                && !matches!(
-                    e.detail,
-                    NotifyDetail::POINTER | NotifyDetail::POINTER_ROOT | NotifyDetail::NONE
-                );
-            if let Some(input) = &mut program.input {
-                input.foreign |= taken;
-            }
-            continue;
-        }
         // The limit bounds a drain. An exact-limit replay over an empty queue
         // is complete; only a further event loses ordered coverage.
         #[cfg(test)]
@@ -3029,8 +2328,7 @@ fn drain_pending(
             Event::ReparentNotify(e) if e.event == e.window => e.window,
             Event::UnmapNotify(e) if e.event == e.window => e.window,
             Event::ConfigureNotify(e) if e.event == e.window => {
-                let active =
-                    windows.affects_active(e.window, main) && !windows.unmapped_root(e.window);
+                let active = windows.affects_active(e.window, main);
                 if let Some(state) = windows.observed.get_mut(&e.window) {
                     let next = (e.x, e.y, e.width, e.height, e.border_width);
                     *geometry += u64::from(active && next != state.geometry);
@@ -3091,24 +2389,6 @@ fn drain_pending(
                 }
                 // Count direct departures and focus leaving a watched window's descendants.
                 *surface.moved(geometry, control) += 1;
-                if (e.mode, e.detail) == (NotifyMode::GRAB, NotifyDetail::INFERIOR)
-                    && let Some(input) = windows.input()
-                    && input.receiver == e.event
-                    && !input.held
-                {
-                    input.control += u64::from(surface == Surface::Window);
-                    (input.grabbed, input.held) = (true, true);
-                }
-                continue;
-            }
-            Event::FocusIn(e)
-                if (e.mode, e.detail) == (NotifyMode::UNGRAB, NotifyDetail::INFERIOR) =>
-            {
-                if let Some(input) = windows.input()
-                    && input.receiver == e.event
-                {
-                    input.held = false;
-                }
                 continue;
             }
             _ => continue,
@@ -3125,22 +2405,6 @@ fn drain_pending(
 fn own_probe(event: &Event, probe: &[u16; 4]) -> bool {
     matches!(event, Event::FocusIn(e) | Event::FocusOut(e)
         if matches!(e.mode, NotifyMode::GRAB | NotifyMode::UNGRAB) && probe.contains(&e.sequence))
-}
-/// Refusals of a poll that a window which opens, closes or takes the focus can cause.
-fn window_moved(error: &Fault) -> bool {
-    matches!(
-        error.code.as_str(),
-        "unjoined_effect"
-            | "late_frame"
-            | "window_not_viewable"
-            | "stale_focus"
-            | "focus_mismatch"
-            | "stale_target"
-            | "stale_window"
-            | "stale_geometry"
-            | "drawable_obscured"
-            | "modal_blocks_window"
-    )
 }
 fn same_publication(before: (u64, u64), after: (u64, u64)) -> Result<()> {
     require(before == after, "late_frame")
@@ -3193,7 +2457,8 @@ impl Drop for WatchRollback<'_> {
             .outgoing
             .map(|mask| restore_watch(self.x, mask))
             .transpose();
-        if incoming.and(outgoing).is_err() {
+        // Past the deadline both have left, and nobody awaits the answers.
+        if incoming.and(outgoing).is_err() && x11::cleanup_room() {
             x11::disconnect(self.x);
         }
     }
@@ -3211,7 +2476,11 @@ fn switch_watch<T>(
     let outgoing = previous
         .map(|(id, _)| event_mask(x, id).map(|mask| (id, mask)))
         .transpose()
-        .inspect_err(|_| x11::disconnect(x))?;
+        .inspect_err(|_| {
+            if x11::cleanup_room() {
+                x11::disconnect(x);
+            }
+        })?;
     let mut rollback = WatchRollback {
         x,
         outgoing,
@@ -3286,7 +2555,7 @@ fn checked_focus_program(
 }
 impl Binding {
     fn holder_name(&self) -> &'static str {
-        if self.uncertain {
+        if self.uncertain || self.human_window_gone && matches!(self.holder, Holder::Human { .. }) {
             "fenced"
         } else {
             self.holder.name()
@@ -3307,7 +2576,6 @@ impl Binding {
             program: None,
             program_edit: None,
             program_readback: None,
-            activation: None,
             view: ProfileView::default(),
             profile: None,
             retired: false,
@@ -3328,7 +2596,9 @@ impl Binding {
             grant: None,
             clipboard: None,
             holder: Holder::default(),
+            watching: None,
             human_return: None,
+            human_window_gone: false,
             view_sequence: 0,
             view_credit: None,
             view_bytes: 0,
@@ -3344,6 +2614,7 @@ impl Binding {
                 keyboard: None,
                 main: None,
             },
+            activation: None,
             opening: None,
             moving: Vec::new(),
             stale: Vec::new(),
@@ -3363,6 +2634,13 @@ impl Binding {
             }
             (result, _) => result,
         }
+    }
+    /// The answer of a session that has ended on its own names what ended it.
+    fn live(&self) -> Result<()> {
+        if self.retired && x11::disconnected(&self.x) {
+            return Err(x11::lost(&self.x));
+        }
+        require(!self.retired, "retired_session")
     }
     fn retire(&mut self) {
         self.retired = true;
@@ -3534,10 +2812,31 @@ impl Binding {
             &self.x,
             self.main(),
             (&mut self.geometry, &mut self.control, &mut self.dead),
-            self.activation.as_mut(),
         );
-        if self.program.is_some() && (result.is_err() || self.holds(epoch).is_err()) {
+        if self.watching.is_none()
+            && self.program.is_some()
+            && (result.is_err() || self.holds(epoch).is_err())
+        {
             self.revoke();
+        }
+        result
+    }
+    /// Look for somebody who only watches, or during the turn of a person. A failure is the answer
+    /// to the one who looked. What the look learns about the windows of our own screen stays out
+    /// of the account of the agent, whose next step finds the changes itself, a hand on the
+    /// display among them. A borrowed window that has changed still ends the lease at once.
+    fn watch<T>(&mut self, look: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let screen = self.on_screen();
+        let program = self.program.as_ref();
+        let known = program
+            .filter(|_| screen && self.holder.ai().is_ok())
+            .map(|p| (self.w.clone(), p.main.clone(), p.focus, p.path.clone()));
+        self.watching = screen.then_some(0);
+        let result = look(self);
+        let renamed = self.watching.take().unwrap_or_default();
+        if let (Some(p), Some(known)) = (&mut self.program, known) {
+            (self.w, p.main, p.focus, p.path) = known;
+            self.geometry -= renamed;
         }
         result
     }
@@ -3547,21 +2846,27 @@ impl Binding {
             .as_ref()
             .map(|p| (p.focus, (self.geometry, self.control)));
         let result = self.refresh_target();
+        if x11::disconnected(&self.x) {
+            self.retire();
+            return self.live();
+        }
         let Some((focus, epoch)) = before else {
             return result;
         };
-        if x11::disconnected(&self.x) {
-            self.retire();
-        } else if result.is_err()
-            || self.holds(epoch).is_err()
-            || self.program.as_ref().is_some_and(|p| p.focus != focus)
+        if self.watching.is_none()
+            && (result.is_err()
+                || self.holds(epoch).is_err()
+                || self.program.as_ref().is_some_and(|p| p.focus != focus))
         {
             self.revoke();
         }
         result
     }
     fn refresh_target(&mut self) -> Result<()> {
-        require(!self.retired, "retired_session")?;
+        self.live()?;
+        if self.program.is_none() && self.whole_screen() && !matches!(self.holder, Holder::Ai) {
+            return self.follow_browser();
+        }
         if self.program.is_some() {
             self.dead.child_focus.get_or_insert((self.w.xid, 0));
         }
@@ -3615,7 +2920,7 @@ impl Binding {
                 x11::witness_with(x, id, pid, x11::start(pid)?, false)
             };
             let w = named(top.id)?;
-            let parent = x11::transient(x, top.id).unwrap_or(None);
+            let parent = x11::program_transient(x, top.id).unwrap_or(None);
             // Its parent carries the title and the focus of a dialog, if it is still there.
             let main = parent
                 .filter(|parent| windows.iter().any(|window| window.id == *parent))
@@ -3641,7 +2946,8 @@ impl Binding {
                 let stays = owners(x, |pid| pid != own && environment::member(pid, group))?;
                 require(!stays.is_empty(), "stale_process")?;
             }
-            Err(e) if x11::disconnected(x) => return Err(e),
+            // A look that ran out of time has learned nothing about the windows.
+            Err(e) if x11::disconnected(x) || !x11::cleanup_room() => return Err(e),
             Err(_) => p.path.clear(),
         }
         self.dead.child_focus = Some((self.w.xid, 0));
@@ -3694,7 +3000,6 @@ impl Binding {
                 x,
                 main,
                 (&mut self.geometry, &mut self.control, &mut self.dead),
-                self.activation.as_mut(),
             )?;
             x11::live(x, &w, true)?;
             let actual = p.focus_path(x, |pid| owners.contains_key(&pid))?;
@@ -3702,21 +3007,20 @@ impl Binding {
                 actual == path && x.get_input_focus()?.reply()?.focus == at,
                 "stale_focus",
             )?;
-            if self.activation.is_none() {
-                (self.dead.transient, ()) = switch_watch(x, self.dead.transient, next, || {
-                    if let Some(id) = next {
-                        self.dead.enroll(x, id)?;
-                    }
-                    Ok(())
-                })
-                .inspect_err(|_| self.dead.retain_active(main))?;
-                self.dead.retain_active(main);
-            }
+            (self.dead.transient, ()) = switch_watch(x, self.dead.transient, next, || {
+                if let Some(id) = next {
+                    self.dead.enroll(x, id)?;
+                }
+                Ok(())
+            })
+            .inspect_err(|_| self.dead.retain_active(main))?;
+            self.dead.retain_active(main);
             let departures = self
                 .dead
                 .child_focus
                 .replace((w.xid, 0))
                 .map_or(0, |(_, n)| n);
+            let before = self.geometry;
             p.refresh_focus(
                 x,
                 (&self.w, &w),
@@ -3724,14 +3028,15 @@ impl Binding {
                 (departures, false),
                 (&mut self.geometry, &mut self.control, self.sequence != 0),
                 self.dead.surface,
-            );
+            )?;
+            self.watching = self.watching.map(|sum| sum + self.geometry - before);
             self.w = w;
             Ok(())
         })
     }
 
     /// A selection by a client names the frame it saw. Settlement holds no grant.
-    fn refresh_program_windows(&mut self, select: Option<(u32, Option<&str>)>) -> Result<()> {
+    fn refresh_program_windows(&mut self, select: Option<(u32, &str)>) -> Result<()> {
         let x = &self.x;
         let p = self.program.as_mut().unwrap();
         let display = p.display.clone();
@@ -3749,22 +3054,15 @@ impl Binding {
                 x,
                 p.main.xid,
                 (&mut self.geometry, &mut self.control, &mut self.dead),
-                None,
             )?;
             self.dead.sync_program(x, &owned)?;
             let windows = self.dead.program.as_mut().unwrap();
-            windows.retire_retyped_startup(x)?;
             let focus = x.get_input_focus()?.reply()?.focus;
             let top = if focus > 1 && focus != root {
                 Some(x11::top(x, focus)?)
             } else {
                 None
             };
-            if let Some(input) = &mut windows.input
-                && top.is_some()
-            {
-                input.foreign |= !x11::client_pid(x, focus)?.is_some_and(owns);
-            }
             let focused = if let Some(id) = top
                 && (focus == id || x11::client_pid(x, focus)?.is_some_and(owns))
             {
@@ -3778,6 +3076,7 @@ impl Binding {
             let rehome = select.is_none()
                 && (unselected_focus || top.is_none() && !windows.live.contains_key(&self.w.xid))
                 && matches!(self.holder, Holder::Ai)
+                && self.watching.is_none()
                 && !self.uncertain;
             let (target, base, with_focus) = if let Some((index, frame)) = select {
                 let target = windows
@@ -3787,11 +3086,10 @@ impl Binding {
                     .base(x, target)?
                     .ok_or_else(|| Fault::refuse("stale_window"))?;
                 require(
-                    frame.is_none_or(|frame| {
-                        self.grant
-                            .as_ref()
-                            .is_some_and(|(id, epochs)| id == frame && epochs.1 == self.control)
-                    }) && (d.revision, d.focus) == p.focus,
+                    self.grant
+                        .as_ref()
+                        .is_some_and(|(id, epochs)| id == frame && epochs.1 == self.control)
+                        && (d.revision, d.focus) == p.focus,
                     "stale_frame",
                 )?;
                 d.idle()?;
@@ -3828,43 +3126,9 @@ impl Binding {
                 .get(&target)
                 .ok_or_else(|| Fault::refuse("stale_window"))?;
             same_target(&w, known)?;
-            let base = match windows.live.get(&base.xid) {
-                Some((_, known)) => {
-                    let base = owned_drawable(x, base.xid, &owned)?;
-                    same_target(&base, known)?;
-                    base
-                }
-                // `base` has just proved the unmapped root under this grab.
-                None => base.clone(),
-            };
-            // A selection without a frame is a settlement's, not a client's.
-            let settling = select.is_some_and(|(_, frame)| frame.is_none());
-            // Further dialogs of the same unshown primary keep the binding on the pinned root.
-            let handoff = windows.startup.as_ref().filter(|startup| {
-                (select.is_none() || settling)
-                    && p.main.xid == startup.root.xid
-                    && (base.xid != startup.root.xid
-                        || w.xid != startup.dialog.xid && !startup.unshown())
-            });
-            let mut started = handoff.is_some();
-            if let Some(startup) = handoff {
-                // Only the one focused primary of the process that open pinned follows its
-                // startup, as the pinned root or as a replacement. A refusal leaves the binding
-                // on the dialog, so every later read proves the next window again.
-                require(with_focus, "stale_focus")?;
-                require(
-                    w.xid == base.xid && startup.succeeded_by(&w) && x11::primary(x, w.xid)?,
-                    "stale_target",
-                )?;
-                if w.xid != startup.root.xid {
-                    for &id in windows.live.keys() {
-                        let unique = windows.base(x, id)?.is_none_or(|other| {
-                            other.xid == base.xid || windows.unselected.contains(&other.xid)
-                        });
-                        require(unique, "ambiguous_window")?;
-                    }
-                }
-            }
+            let known_base = base;
+            let base = owned_drawable(x, known_base.xid, &owned)?;
+            same_target(&base, known_base)?;
             if rehome || select.is_some() {
                 d.idle()?;
                 x11::give_keyboard(x, target)?;
@@ -3881,12 +3145,6 @@ impl Binding {
             };
             if select.is_some() {
                 windows.unselected.remove(&base.xid);
-                started |= windows.startup.as_ref().is_some_and(|startup| {
-                    w.xid == startup.root.xid && w.xid != startup.dialog.xid
-                });
-            }
-            if started {
-                windows.startup = None;
             }
             let stamp = (d.revision, d.focus);
             windows.active = path.iter().map(|(id, _, _)| *id).collect();
@@ -3895,6 +3153,7 @@ impl Binding {
                 .child_focus
                 .replace((w.xid, 0))
                 .map_or(0, |(_, n)| n);
+            let before = self.geometry;
             p.refresh_focus(
                 x,
                 (&self.w, &w),
@@ -3902,7 +3161,8 @@ impl Binding {
                 (departures, rehome || select.is_some()),
                 (&mut self.geometry, &mut self.control, self.sequence != 0),
                 self.dead.surface,
-            );
+            )?;
+            self.watching = self.watching.map(|sum| sum + self.geometry - before);
             p.main = base;
             self.w = w;
             Ok(())
@@ -3910,12 +3170,12 @@ impl Binding {
     }
 
     fn select_program_window(&mut self, frame: &str, index: u32) -> Result<Output> {
-        require(!self.retired, "retired_session")?;
+        self.live()?;
         require(self.dead.program.is_some(), "not_program")?;
         self.holder.ai()?;
         require(!self.uncertain, "delivery_uncertain")?;
         self.opening = None;
-        let result = self.refresh_program_windows(Some((index, Some(frame))));
+        let result = self.refresh_program_windows(Some((index, frame)));
         let drained = self.drain();
         self.revoke();
         result?;
@@ -3923,23 +3183,6 @@ impl Binding {
         Ok(json_output(
             json!({"index":index,"focus":self.w.xid,"frame_id":frame,"control_epoch":self.control}),
         ))
-    }
-
-    /// The last checked input, while only this resident moved the focus since its ACK.
-    fn input_custody(&self) -> Result<&ProgramInput> {
-        self.holder.ai()?;
-        let (p, input) = (|| {
-            Some((
-                self.program.as_ref()?,
-                self.dead.program.as_ref()?.input.as_ref()?,
-            ))
-        })()
-        .ok_or_else(|| Fault::refuse("stale_frame"))?;
-        let d = deadline_display_lock(&p.display)?;
-        d.idle()?;
-        require(d.revision == self.dead.sent, "custody_unavailable")?;
-        require(!input.foreign, "foreign_focus")?;
-        Ok(input)
     }
 
     /// Whether this display is private and nobody but the agent had it since the last input. It is
@@ -3999,78 +3242,6 @@ impl Binding {
         Ok(target.is_some())
     }
 
-    /// Prove the window that the last checked input left active in this Program. Nothing is sent.
-    /// Two frames at one epoch show that its mapping and layout have settled.
-    fn changed_window(&mut self, until: Instant) -> Result<Frame> {
-        self.input_custody()?;
-        let mut settled: Option<Frame> = None;
-        loop {
-            authority_live()?;
-            let next = self.active_window();
-            // No settlement probe may export an input grant.
-            self.grant.take();
-            settled = match (settled, next) {
-                (Some(old), Ok(f))
-                    if (old.xid, old.geometry_epoch, old.control_epoch)
-                        == (f.xid, f.geometry_epoch, f.control_epoch) =>
-                {
-                    return Ok(f);
-                }
-                (_, Ok(f)) => Some(f),
-                (_, Err(e)) if window_moved(&e) => None,
-                (_, Err(e)) => return Err(e),
-            };
-            // A Program that left the display opens no other window.
-            let program = self.program.as_ref().unwrap();
-            let running = !owners(&self.x, |pid| program.owned(pid))?.is_empty();
-            require(running && settle_retry(until)?, "unjoined_effect")?;
-        }
-    }
-
-    fn active_window(&mut self) -> Result<Frame> {
-        self.refresh()?;
-        let input = self.input_custody()?;
-        let ([session, host, _], next) = (input.issued.clone(), input.next);
-        let (x, windows) = (&self.x, self.dead.program.as_ref().unwrap());
-        let opened = |id| windows.live.get(id).filter(|(index, _)| *index >= next);
-        // Without a window manager a new window can open above the one that keeps the focus.
-        let stack = x.query_tree(x11::root(x))?.reply()?.children;
-        if let Some((index, _)) = stack.iter().rev().find_map(opened)
-            && (opened(&self.w.xid).is_none() || x11::unobscured(x, &self.w).is_err())
-        {
-            self.refresh_program_windows(Some((*index, None)))?;
-            self.revoke();
-        }
-        let (meta, _) = self.capture_frame(&session, &host, false)?;
-        release(&mut self.credits, meta["frame_id"].as_str().unwrap())?;
-        let f: Frame = serde_json::from_value(meta)?;
-        let input = self.input_custody()?;
-        if f.xid == input.receiver {
-            // The window that received the input joins only by its own finished keyboard grabs,
-            // and only when no other window took its place meanwhile.
-            let lingered = input.acknowledged.elapsed() >= WINDOW_LINGER;
-            require(input.grabbed || !lingered, "program_window_unchanged")?;
-            require(
-                lingered && !input.held && f.control_epoch == input.control,
-                "unjoined_effect",
-            )?;
-        }
-        require(
-            (f.geometry_epoch, f.control_epoch) == (self.geometry, self.control),
-            "unjoined_effect",
-        )?;
-        self.input_custody()?;
-        Ok(f)
-    }
-
-    /// Join again, under the custody of its checked ACK, the window that an input left active.
-    fn input_window(&mut self, frame: &str) -> Result<Output> {
-        require(!self.uncertain, "delivery_uncertain")?;
-        require(self.input_custody()?.issued[2] == frame, "stale_frame")?;
-        let after = self.changed_window(Instant::now() + WINDOW_CHANGE_ROOM)?;
-        Ok(json_output(json!({"frame_id":frame,"after":after})))
-    }
-
     fn window_status(&mut self) -> Result<Value> {
         let p = self.program.as_ref().unwrap();
         let x = &self.x;
@@ -4080,7 +3251,6 @@ impl Binding {
                 x,
                 p.main.xid,
                 (&mut self.geometry, &mut self.control, &mut self.dead),
-                None,
             )?;
             let windows = self.dead.program.as_ref().unwrap();
             let focused = p.focused(x, |pid| owned.contains_key(&pid)).is_ok();
@@ -4103,14 +3273,10 @@ impl Binding {
             rows.sort_unstable_by_key(|(index, _)| *index);
             // The root that the current picture was taken for, until the next look.
             let main = self.seen.main.as_ref().filter(|_| self.grant.is_some());
-            let mut status = json!({
+            Ok(json!({
                 "windows":rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
                 "root":drawable_identity(main.unwrap_or(&p.main)),
-            });
-            if windows.current_startup(x, &self.w, &owned)?.is_some() {
-                status["startup_dialog"] = drawable_identity(&self.w);
-            }
-            Ok(status)
+            }))
         })
     }
     fn viewer_guard(&mut self) -> Result<Value> {
@@ -4136,10 +3302,28 @@ impl Binding {
         )
     }
 
+    fn human_observation(&self) -> bool {
+        matches!(self.holder, Holder::Human { .. })
+            && !self.human_window_gone
+            && !self.uncertain
+            && self.owned.is_some()
+            && (self.owned_browser.is_some() || self.program.is_some())
+    }
+
     fn browser_publication(&mut self, id: &str) -> Result<()> {
-        require(!self.retired, "retired_session")?;
+        self.browser_bound_publication(id, false)
+    }
+
+    fn browser_read_publication(&mut self, id: &str) -> Result<()> {
+        self.browser_bound_publication(id, true)
+    }
+
+    fn browser_bound_publication(&mut self, id: &str, read: bool) -> Result<()> {
+        self.live()?;
         require(self.owned_browser.is_some(), "owned_browser_required")?;
-        self.holder.ai()?;
+        if !(read && self.human_observation()) {
+            self.holder.ai()?;
+        }
         require(!self.uncertain, "delivery_uncertain")?;
         self.owned.as_ref().unwrap().check_profile_roots()?;
         self.refresh()?;
@@ -4152,7 +3336,7 @@ impl Binding {
     }
 
     fn browser_observe(&mut self, id: &str) -> Result<Value> {
-        self.browser_publication(id)?;
+        self.browser_read_publication(id)?;
         let b = self.owned_browser.as_mut().unwrap();
         let at = b
             .publication
@@ -4176,7 +3360,7 @@ impl Binding {
                 }]
             });
             at.dialog_observed = true;
-            self.browser_publication(id)?;
+            self.browser_read_publication(id)?;
             authority_live()?;
             return Ok(projection);
         }
@@ -4250,7 +3434,7 @@ impl Binding {
             "rotated_document",
         )?;
         at.tab_offer = Some(offer);
-        self.browser_publication(id)?;
+        self.browser_read_publication(id)?;
         authority_live()?;
         // Join the existing credit without offering another credit on this reply.
         projection["publication"] = json!(id);
@@ -4290,7 +3474,7 @@ impl Binding {
 
     /// Read text of the document behind this publication. The view keeps its credit and grant.
     fn browser_text(&mut self, id: &str, container: Option<&str>, page: usize) -> Result<Value> {
-        self.browser_publication(id)?;
+        self.browser_read_publication(id)?;
         let b = self.owned_browser.as_mut().unwrap();
         let at = b
             .publication
@@ -4314,7 +3498,7 @@ impl Binding {
         let text = b.port.container_text(&at.document, field, page)?;
         b.port
             .check_owned_document(&b.profile, &self.x, &self.w, &at.document)?;
-        self.browser_publication(id)?;
+        self.browser_read_publication(id)?;
         authority_live()?;
         Ok(text)
     }
@@ -4802,7 +3986,7 @@ impl Binding {
     /// Read the fixture entry for the current visual publication; it issues no credit or grant.
     fn fixture_read(&mut self, frame: u64, read: &FixtureRead) -> Result<Value> {
         require_child_room(Duration::from_secs(2))?;
-        require(!self.retired, "retired_session")?;
+        self.live()?;
         require(!self.uncertain, "delivery_uncertain")?;
         self.refresh()?;
         let epoch = (self.geometry, self.control);
@@ -4878,7 +4062,7 @@ impl Binding {
     /// Read the current owned publication without taking a frame credit or an input grant.
     fn ground_publication(&mut self, id: &str) -> Result<Value> {
         require(self.owned.is_some(), "borrowed_read_only")?;
-        require(!self.retired, "retired_session")?;
+        self.live()?;
         require(!self.uncertain, "delivery_uncertain")?;
         self.refresh()?;
         let epoch = (self.geometry, self.control);
@@ -4975,6 +4159,9 @@ impl Binding {
         passive: bool,
         read_program_ax: bool,
     ) -> Result<Output> {
+        if passive || self.human_observation() {
+            return self.watch(|b| b.sample_frame(session, host, passive, read_program_ax));
+        }
         let result = self.sample_frame(session, host, passive, read_program_ax);
         if (self.program.is_some() || self.owned_browser.is_some())
             && let Err(error) = &result
@@ -4994,6 +4181,9 @@ impl Binding {
         passive: bool,
         read_program_ax: bool,
     ) -> Result<Output> {
+        if passive && self.whole_screen() && matches!(self.holder, Holder::Human { .. }) {
+            return self.turn_view(session, host);
+        }
         let started = Instant::now();
         authority_live()?;
         if self.owned_browser.is_some()
@@ -5001,17 +4191,15 @@ impl Binding {
         {
             owned.sample_source_access();
         }
-        if self.activation.is_none() {
-            self.refresh()?;
-            #[cfg(test)]
-            tests::interpose(&tests::AFTER_CAPTURE_REFRESH);
-        }
+        self.refresh()?;
+        #[cfg(test)]
+        tests::interpose(&tests::AFTER_CAPTURE_REFRESH);
         let w = self.w.clone();
         let main = self.main();
         let multiple = self.dead.program.as_ref().is_some_and(|p| p.live.len() > 1);
-        let expects_editor = ProgramEdit::expects_editor(&w, main);
         // A person watches and moves the active window. The agent sees and aims at the screen.
-        let screen = self.on_screen() && !passive;
+        let screen = self.on_screen();
+        let human = self.human_observation();
         let edit_before = if read_program_ax && let Some(editor) = &mut self.program_edit {
             let read_title = || match x11::title(&self.x, w.xid) {
                 Err(_) if screen => Ok(String::new()),
@@ -5030,7 +4218,9 @@ impl Binding {
             };
             // Settlement already polls for a successor frame with Visual taken.
             let mode = if observing {
-                ProgramRead::Observe { expects_editor }
+                ProgramRead::Observe {
+                    expects_editor: false,
+                }
             } else {
                 ProgramRead::Recheck(None)
             };
@@ -5059,10 +4249,17 @@ impl Binding {
         let pixels = || {
             if let (Some(p), Some(d), true) = (&self.program, &d, screen) {
                 require(d.revision == p.focus.0, "late_frame")?;
-                d.idle()?;
+                if !passive && !human {
+                    d.idle()?;
+                }
                 x11::grabbed(&self.x, || {
                     let windows = x11::shown(&self.x, |id| p.ours(&self.x, id))?;
-                    let picture = x11::screen_picture(&self.x, &w, &windows);
+                    // The place of the active window shows its menus too, whoever has the keyboard.
+                    let picture = if passive {
+                        x11::on_root(&self.x, &w)
+                    } else {
+                        x11::screen_picture(&self.x, &w, &windows)
+                    };
                     let result = x11::captured(&self.x, &picture)?;
                     popups = x11::popups_over(&windows, w.xid)
                         .filter(|window| window.ours)
@@ -5070,7 +4267,7 @@ impl Binding {
                         .collect();
                     let title = x11::title(&self.x, w.xid).unwrap_or_default();
                     let parent = (w.xid != p.main.xid).then(|| {
-                        let parent = x11::transient(&self.x, w.xid).unwrap_or(None);
+                        let parent = x11::program_transient(&self.x, w.xid).unwrap_or(None);
                         parent.unwrap_or(p.main.xid)
                     });
                     window = Some((p.focus.0, p.main.xid, title, parent));
@@ -5084,7 +4281,7 @@ impl Binding {
                 })
             } else if let (Some(p), Some(d), Some(owners)) = (&self.program, &d, &owners) {
                 require(d.revision == p.focus.0, "late_frame")?;
-                if !passive {
+                if !passive && !human {
                     d.idle()?;
                 }
                 x11::grabbed(&self.x, || {
@@ -5109,7 +4306,9 @@ impl Binding {
                 })
             } else if self.owned.is_some() && self.profile.is_none() {
                 x11::grabbed(&self.x, || {
-                    x11::focus(&self.x, w.xid)?;
+                    if !human {
+                        x11::focus(&self.x, w.xid)?;
+                    }
                     capture()
                 })
             } else {
@@ -5142,7 +4341,6 @@ impl Binding {
             }
             _ => match &mut self.owned_browser {
                 Some(b) if !passive => {
-                    b.publication = None;
                     if self.visual.is_none() {
                         // Visual settlement has already spent the grant and
                         // retains its minimum budget for the successor proof.
@@ -5166,6 +4364,10 @@ impl Binding {
                     let mut paint = (false, false);
                     let result = timed("observe_capture", || {
                         x11::grabbed(&self.x, || {
+                            if !human && x11::keyboard(&self.x)?.is_none() {
+                                // The dialog that had it is closed.
+                                x11::give_keyboard(&self.x, w.xid)?;
+                            }
                             browser_popups = x11::browser_windows(&self.x, &w)?;
                             x11::captured_screen(&self.x, &w)
                         })
@@ -5231,7 +4433,7 @@ impl Binding {
                     multiple,
                     ProgramRead::Recheck(None),
                 )?;
-                ProgramEdit::join(before, after, expects_editor)
+                ProgramEdit::join(before, after, false)
             });
             authority_live()?;
             Some(joined.map_or_else(ProgramAx::failed, |sample| {
@@ -5273,7 +4475,7 @@ impl Binding {
         let d = display.as_deref().map(deadline_display_lock).transpose()?;
         if let (Some(p), Some(d)) = (&self.program, &d) {
             require((d.revision, d.focus) == p.focus, "late_frame")?;
-            if !passive {
+            if !passive && !human {
                 d.idle()?;
             }
             if screen {
@@ -5291,16 +4493,8 @@ impl Binding {
                     x,
                     p.main.xid,
                     (&mut self.geometry, &mut self.control, &mut self.dead),
-                    self.activation.as_mut(),
                 )?;
                 same_publication((g, c), (self.geometry, self.control))?;
-                if let Some(a) = &self.activation {
-                    a.valid()?;
-                    require(
-                        a.cut == FocusCut::Destination && focus == w.xid,
-                        "unjoined_effect",
-                    )?;
-                }
                 let owned = |pid| owners.contains_key(&pid);
                 p.pixels(x, &w, owned)?;
                 own_popups(x, &w, owners)?;
@@ -5353,12 +4547,7 @@ impl Binding {
             .filter(|&[l, t, r, b]| l >= 0 && t >= 0 && r <= size.0 && b <= size.1)
             .map(|[l, t, r, b]| (l as u16, t as u16, (r - l) as u16, (b - t) as u16))
             .collect();
-        if !passive
-            && !self.uncertain
-            && self.activation.is_none()
-            && self.profile.is_none()
-            && self.provider.is_none()
-        {
+        if !passive && !self.uncertain && self.profile.is_none() && self.provider.is_none() {
             self.grant = Some((id.clone(), (g, c)));
         }
 
@@ -5439,24 +4628,23 @@ impl Binding {
         Ok((metadata, rgb))
     }
     fn act(&mut self, frame: &str, g: &Gesture) -> Result<Output> {
-        self.dispatch(frame, g, None, None, None)
+        self.dispatch(frame, g, None, None)
     }
     fn dispatch(
         &mut self,
         frame: &str,
         g: &Gesture,
-        focus: Option<FocusProgram>,
         program_target: Option<ProgramTarget<'_>>,
         input: Option<RasterDispatch<'_, '_>>,
     ) -> Result<Output> {
-        self.dispatch_checked(frame, g, focus, program_target, input, None)
+        self.dispatch_checked(frame, g, None, program_target, input, None)
     }
 
     fn dispatch_checked(
         &mut self,
         frame: &str,
         g: &Gesture,
-        focus: Option<FocusProgram>,
+        _retired: Option<std::convert::Infallible>,
         program_target: Option<ProgramTarget<'_>>,
         input: Option<RasterDispatch<'_, '_>>,
         mut press: Option<run_executor::ProgramPress<'_, '_>>,
@@ -5464,10 +4652,7 @@ impl Binding {
         // Even a refused hover can have moved the pointer without a new epoch.
         self.raster_history = RasterHistory::default();
         self.opening = None;
-        if let Some(windows) = &mut self.dead.program {
-            windows.input = None;
-        }
-        let (raster, mut wake, run_hover, guard, mut browser_press, mut startup) = match input {
+        let (raster, mut wake, run_hover, guard, mut browser_press) = match input {
             Some(input) => {
                 require(
                     std::ptr::eq(input.wake.x, self.x.as_ref()),
@@ -5479,10 +4664,9 @@ impl Binding {
                     input.hover,
                     input.guard,
                     Some(input.browser_press),
-                    input.startup,
                 )
             }
-            None => (None, None, None, None, None, None),
+            None => (None, None, None, None, None),
         };
         authority_live()?;
         self.holder.ai()?;
@@ -5546,11 +4730,6 @@ impl Binding {
                 adopted => adopted?,
             }
         }
-        let owners = self
-            .program
-            .as_ref()
-            .map(|p| p.owners(&self.x, &self.w))
-            .transpose()?;
         let display = self.program.as_ref().map(|p| p.display.clone());
         #[cfg(test)]
         tests::interpose(&tests::BEFORE_DISPATCH_CUSTODY);
@@ -5567,7 +4746,7 @@ impl Binding {
         require(issued.1 != u64::MAX, "epoch_exhausted")?;
         let browser_click = match *g {
             Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y)))
-                if focus.is_none() && run_hover.is_none() =>
+                if run_hover.is_none() =>
             {
                 Some((x, y))
             }
@@ -5788,21 +4967,6 @@ impl Binding {
                             && !matches!(g, Gesture::Chord(keys)
                                 if !RasterEditable::has_key_readback(target, keys))
                         {
-                            // Bind a named click receiver to the inventory it was
-                            // issued from. Only a control new to this inventory
-                            // can later stand in for a receiver that disappears.
-                            let named = matches!(target, ProgramTarget::Click(_))
-                                && matches!(g, Gesture::Click(..))
-                                && receiver.view.name.as_deref().is_some_and(|n| !n.is_empty());
-                            // The observed and the rechecked inventories both count:
-                            // a control either already held is never a successor.
-                            proof.successor_basis.replace(named.then(|| {
-                                let observed = issued.ax.sample().ok().map(|s| &s.snapshot);
-                                SuccessorBasis::new(
-                                    observed.into_iter().chain(std::iter::once(current)),
-                                    observed.is_some(),
-                                )
-                            }));
                             proof.receiver.replace(Some(RasterReceiver::Control(Box::new(receiver))));
                         }
                     } else if ProgramEdit::ambiguous_editable(current) {
@@ -5848,7 +5012,6 @@ impl Binding {
                 {
                     authority_live()?;
                     proof.receiver.replace(None);
-                    proof.successor_basis.replace(None);
                     proof
                         .ax_fallback
                         .set(Some(if error.code == crate::atspi::AX_DEADLINE {
@@ -5868,10 +5031,6 @@ impl Binding {
         {
             proof.ax_fallback.set(Some("ax_key_effect_unavailable"));
         }
-        // The observer must round-trip on its own X connection before the server grab.
-        let mut recording = focus
-            .zip(d.as_ref())
-            .map(|(_, d)| x11::InputRecord::start(|| d.observe_display()));
         let copied = if matches!(g, Gesture::Copy) {
             let Some(ProgramTarget::Editable(edit)) = program_target else {
                 return Err(Fault::refuse("clipboard_source_unproved"));
@@ -5947,9 +5106,7 @@ impl Binding {
             .and_then(|_| raster?.unbound_pointer_path(g));
         let picture = &self.seen.picture;
         let raster_pixels = |region| x11::captured_region(&self.x, picture, region);
-        let staged_browser_point = browser_path
-            .filter(|_| focus.is_none())
-            .map(|[from, _]| from);
+        let staged_browser_point = browser_path.map(|[from, _]| from);
         let staged_point = program_click.or(staged_browser_point).or_else(|| {
             raster?;
             match *g {
@@ -5967,13 +5124,11 @@ impl Binding {
         let press_readback = RefCell::new(None);
         let browser_drag = staged_browser_point.is_some()
             && matches!(g, Gesture::Pointer(PointerAction::Drag(..)));
-        let stage_click = focus.is_none()
-            && native_popup.is_none()
-            && (staged_point.is_some() || unbound_raster_click);
+        let stage_click =
+            native_popup.is_none() && (staged_point.is_some() || unbound_raster_click);
         let measure_hover = self.owned_browser.is_some() && run_hover.is_none();
         let open_program = self.on_screen()
             && run_hover.is_none()
-            && focus.is_none()
             && matches!(
                 g,
                 Gesture::Click(..)
@@ -5995,7 +5150,7 @@ impl Binding {
             && guard.is_some()
             && self.owned_browser.is_none()
             && d.is_some();
-        // Like the activation recorder, it round-trips before the server grab.
+        // The passive Lab recorder round-trips before the server grab.
         #[cfg(test)]
         let mut rest_recording = (h0 && self.dead.rest.is_some()).then(|| {
             x11::InputRecord::start_rest(|| d.as_ref().expect("display custody").observe_display())
@@ -6043,8 +5198,24 @@ impl Binding {
                 for popup in &proof.native_popups {
                     require(raster_pixels(popup.region)? == popup.rgb, "stale_region")?;
                 }
-            } else if let (Some(_), Some(proof)) = (browser, raster) {
-                let popups = x11::browser_surface(&self.x, &self.w)?;
+            } else if let (Some(browser), Some(proof)) = (browser, raster) {
+                let windows = x11::browser_windows(&self.x, &self.w)?;
+                if dead.surface == Surface::Screen
+                    && guard.is_none()
+                    && run_hover.is_none()
+                    && (browser_click.is_some()
+                        || matches!(g, Gesture::Pointer(PointerAction::RightClick(_))))
+                    && let Some(at) = browser.publication.as_ref().filter(|at| at.frame == frame)
+                {
+                    // A menu in this picture owns the press even when its point is beside it.
+                    // Notification windows such as datalist suggestions leave page clicks alone.
+                    for &(id, rect) in &windows {
+                        if at.popup_windows.contains(&(id, rect)) && browser_menu(&self.x, id)? {
+                            return Err(Fault::refuse("browser_popup_open"));
+                        }
+                    }
+                }
+                let popups: Vec<_> = windows.into_iter().map(|(_, rect)| rect).collect();
                 require(guard.is_none() || popups.is_empty(), "stale_browser_target")?;
                 let readback = proof.browser_readback.borrow();
                 if let Some(field) = readback
@@ -6247,15 +5418,6 @@ impl Binding {
                         return Err(Fault::refuse(overlap::UNQUALIFIED));
                     }
                     let mut positioned_click = program_click;
-                    if run_hover.is_none()
-                        && proof.receiver.borrow().is_none()
-                        && let (Some(point), Gesture::Click(..)) = (program_click, g)
-                        && proof.label_origin == (0, 0)
-                        && let Some(readout) = XcalcReadout::read(&self.x, &self.w, point)
-                            .filter(|readout| readout.overlaps(proof.region))
-                    {
-                        proof.receiver.replace(Some(RasterReceiver::Xcalc(readout)));
-                    }
                     if let (Some(press), Some(path)) = (browser_press.as_deref_mut(), browser_path)
                     {
                         if !browser_drag {
@@ -6310,41 +5472,8 @@ impl Binding {
                     }
                 }
             }
-            if let Some(direction) = focus {
-                let p = self
-                    .program
-                    .as_ref()
-                    .ok_or_else(|| Fault::refuse("not_program"))?;
-                self.activation
-                    .insert(Activation::new(
-                        &self.x,
-                        p,
-                        &self.w,
-                        direction,
-                        owners.as_ref().unwrap(),
-                    )?)
-                    .arm(&self.x)?;
-            }
             let focus = self.x.get_input_focus()?.reply()?;
-            drain_events(
-                &self.x,
-                main,
-                (geometry, control, dead),
-                self.activation.as_mut(),
-            )?;
-            if let Some(a) = &mut self.activation {
-                a.valid()?;
-                require(
-                    focus.focus == target && focus.revert_to == a.revert,
-                    "stale_focus",
-                )?;
-                a.probing = true;
-                let idle = x11::input_idle(&self.x, target);
-                let events = drain_events(&self.x, main, (geometry, control, dead), Some(a));
-                a.probing = false;
-                idle.and(events)?;
-                a.valid()?;
-            }
+            drain_events(&self.x, main, (geometry, control, dead))?;
             require(
                 self.program.is_some() || *geometry == issued.0,
                 "stale_geometry",
@@ -6658,12 +5787,8 @@ impl Binding {
                 }
                 return Ok((None, Some(stage)));
             }
-            let delivery = recording
-                .take()
-                .map(|record| record?.begin(&self.x, &self.w, owned_hit.as_ref(), &strokes, owned))
-                .transpose()?;
             #[cfg(test)]
-            let delivery = rest_delivery.or(delivery);
+            let delivery = rest_delivery;
             if let Some(press) = &mut press {
                 require(self.credits.contains(frame), "stale_frame")?;
                 press.check(&self.x, picture)?;
@@ -6719,14 +5844,6 @@ impl Binding {
                 // The passive crop of a legacy semantic click, under the grab
                 // of its motion and press.
                 feedback.guarded(&self.x, picture, true);
-            }
-            if let (Some(join), Some(windows), Some(owners)) =
-                (startup.as_deref_mut(), &dead.program, &owners)
-            {
-                // The offer and the hover can both predate a change of the dialog's role.
-                let confirmed = matches!(g, Gesture::Chord(_));
-                *join = Binding::startup_join(&self.x, windows, &self.w, owners, confirmed)
-                    .unwrap_or(None);
             }
             // The window under a press takes the keyboard, as with any window manager.
             if self.program.is_some() {
@@ -6819,7 +5936,7 @@ impl Binding {
                 delivery.and_then(|delivery| delivery.end(&self.x).ok())
             };
             #[cfg(not(test))]
-            let delivery = delivery.and_then(|delivery| delivery.end(&self.x).ok());
+            let delivery = None::<()>;
             if let (Some(stage), None, Some(_)) = (&staged, run_hover, &self.program) {
                 let next = (issued.0, issued.1 + 1);
                 dead.resting = Some(((next, target, stage.point), Instant::now()));
@@ -6948,7 +6065,6 @@ impl Binding {
                     // the final grabbed baseline. Never offer this as readback.
                     #[cfg(test)]
                     if run_hover.is_none()
-                        && focus.is_none()
                         && self.dead.overlap.is_none()
                         && let (Some(proof), Gesture::Click(x, y)) = (raster, g)
                         && proof.browser_readback.borrow().is_none()
@@ -7137,7 +6253,7 @@ impl Binding {
         }
         // The keys arrived, but nobody took the text that they were to bring.
         let untaken = selected && result.is_err();
-        let delivery = if acknowledged {
+        let _delivery = if acknowledged {
             result.unwrap_or_default()
         } else {
             result?
@@ -7147,14 +6263,14 @@ impl Binding {
         // motion requested, delivered or raw. Anything less is not a known
         // click.
         #[cfg(test)]
-        let (delivery, rest_proof) = match rested.take() {
+        let rest_proof = match rested.take() {
             Some(certificate) => {
-                let proved = delivery
+                let proved = _delivery
                     .zip(rest_markers)
                     .ok_or_else(|| Fault::refuse("invalid_input_record"))
                     .and_then(|(delivery, markers)| delivery.prove_rest(markers));
                 match proved {
-                    Ok(record) => (None, Some((certificate, record))),
+                    Ok(record) => Some((certificate, record)),
                     Err(error) => {
                         self.uncertain = true;
                         self.revoke();
@@ -7174,7 +6290,7 @@ impl Binding {
                     }
                 }
             }
-            None => (delivery, None),
+            None => None,
         };
         self.control = issued.1 + 1;
         self.opening = opening;
@@ -7237,208 +6353,9 @@ impl Binding {
                 }
             }
         }
-        if let Some(a) = self.activation.as_mut() {
-            let dispatch_end = Instant::now();
-            let dispatch_end_mono_ns = crate::action::mono_ns();
-            // Prove after ungrabbing X, with display custody still held.
-            #[cfg(test)]
-            tests::interpose(&tests::BEFORE_DELIVERY_PROOF);
-            let proved = delivery.is_some_and(|delivery| delivery.prove().is_ok());
-            a.delivery = Some(DeliveryOutcome {
-                dispatch_end,
-                dispatch_end_mono_ns,
-                proved,
-            });
-        }
         Ok(json_output(ack))
     }
 
-    fn advance_activation(&mut self) -> Result<bool> {
-        self.holder.ai()?;
-        let p = self.program.as_mut().unwrap();
-        let a = self.activation.as_mut().unwrap();
-        let mut d = deadline_display_lock(&p.display)?;
-        d.idle()?;
-        require((d.revision, d.focus) == a.stamp, "unjoined_effect")?;
-        let x = &self.x;
-        let members = owners(x, |pid| p.owned(pid) || d.owns(pid))?;
-        let mut owned = members.clone();
-        owned.retain(|pid, _| p.owned(*pid));
-        require(
-            owned.get(&a.main.pid) == Some(&(a.main.start_time, a.main.executable.clone())),
-            "stale_process",
-        )?;
-        let mut drain = |a: &mut Activation, windows: &mut WatchedWindows| {
-            drain_events(
-                x,
-                p.main.xid,
-                (&mut self.geometry, &mut self.control, windows),
-                Some(a),
-            )
-        };
-        let next = x11::grabbed(x, || {
-            x.get_input_focus()?.reply()?;
-            drain(a, &mut self.dead)?;
-            let Some(w) = a.ready(x, &owned, &mut self.dead)? else {
-                return Ok(None);
-            };
-            let from = a.source_focus();
-            require(
-                x.get_input_focus()?.reply()?.focus == from,
-                "unjoined_effect",
-            )?;
-            a.probing = true;
-            let idle = x11::input_idle(x, from);
-            let events = drain(a, &mut self.dead);
-            a.probing = false;
-            idle.and(events)?;
-            a.valid()?;
-            x11::owned_pixels(x, w.xid, |pid| owned.contains_key(&pid))?;
-            a.destination = Some(w.clone());
-            a.cut = FocusCut::Leaving;
-            a.restack = true;
-            let revision = d.revision;
-            let moved = checked_focus_program(x, &w, &mut d, &members);
-            self.dead.sent += d.revision - revision;
-            moved?;
-            drain(a, &mut self.dead)?;
-            a.restack = false;
-            a.valid()?;
-            require(a.cut == FocusCut::Destination, "unjoined_effect")?;
-            let path = x11::owned_focus(x, p.main.xid, |pid| owned.contains_key(&pid))?;
-            require(
-                path.first().is_some_and(|entry| entry.0 == w.xid)
-                    && x.get_input_focus()?.reply()?.focus == w.xid,
-                "unjoined_effect",
-            )?;
-            Ok(Some((w, path)))
-        })?;
-        let Some((w, path)) = next else {
-            return Ok(false);
-        };
-        self.control += 1 + u64::from(w.xid != self.w.xid || p.path != path);
-        p.focus = (d.revision, d.focus);
-        p.path = path;
-        self.dead.child_focus = Some((w.xid, 0));
-        self.w = w;
-        Ok(true)
-    }
-
-    fn finish_activation(&mut self, after: Option<&Frame>) -> Result<Option<Value>> {
-        if self.activation.is_none() {
-            return Ok(None);
-        }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.restore_activation(after)
-        }));
-        let proof = match result {
-            Ok(Ok(proof)) => proof,
-            Ok(Err(e)) => {
-                x11::disconnect(&self.x);
-                self.retire();
-                self.activation.take();
-                return Err(e);
-            }
-            Err(panic) => {
-                x11::disconnect(&self.x);
-                self.retire();
-                Err(panic)
-            }
-        };
-        self.activation.take();
-        match proof {
-            Ok(result) => result,
-            Err(panic) => {
-                self.uncertain = true;
-                self.revoke();
-                std::panic::resume_unwind(panic);
-            }
-        }
-    }
-
-    fn restore_activation(
-        &mut self,
-        after: Option<&Frame>,
-    ) -> Result<std::thread::Result<Result<Option<Value>>>> {
-        let a = self.activation.as_mut().unwrap();
-        let p = self.program.as_ref().unwrap();
-        let x = &self.x;
-        let w = &self.w;
-        let owned = after.map(|_| p.owners(x, w)).transpose();
-        let custody = p.display.lock().map_err(Fault::runtime)?;
-        x11::grabbed(x, || {
-            let focus = x.get_input_focus()?.reply()?;
-            let drained = match drain_events(
-                x,
-                p.main.xid,
-                (&mut self.geometry, &mut self.control, &mut self.dead),
-                Some(a),
-            ) {
-                Err(e) if e.code != "stale_target" => return Err(e),
-                result => result,
-            };
-            let proof = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let Some(f) = after else {
-                    return Ok(None);
-                };
-                #[cfg(test)]
-                tests::interpose(&tests::BEFORE_ACTIVATION_RESTORE);
-                drained?;
-                a.valid()?;
-                self.holder.ai()?;
-                custody.idle()?;
-                require(
-                    (custody.revision, custody.focus) == p.focus
-                        && custody.revision == a.stamp.0 + 1
-                        && a.cut == FocusCut::Destination
-                        && focus.focus == w.xid
-                        && focus.revert_to == InputFocus::PARENT
-                        && a.destination.as_ref() == Some(w)
-                        && f.xid == w.xid
-                        && (f.geometry_epoch, f.control_epoch) == (self.geometry, self.control),
-                    "unjoined_effect",
-                )?;
-                let owners = owned?.unwrap();
-                let owned = |pid| owners.contains_key(&pid);
-                p.pixels(x, w, owned)?;
-                let expected_dialog = a.opening().then_some(w.xid);
-                a.check_competitors(x, expected_dialog)?;
-                require(
-                    x11::direct_modal(x, p.main.xid, owned)? == expected_dialog,
-                    "unjoined_effect",
-                )?;
-                own_popups(x, w, &owners)?;
-                require(
-                    x.get_input_focus()?.reply()?.focus == focus.focus,
-                    "unjoined_effect",
-                )?;
-                Ok(Some(a.receipt(f)))
-            }));
-
-            let dialog = match a.dialog_watch {
-                Some(mask) if !a.dialog_destroyed => restore_watch(x, mask),
-                _ => Ok(()),
-            };
-            let root = match a.root_watch {
-                Some(mask) => restore_watch(x, mask),
-                None => Ok(()),
-            };
-            dialog.and(root)?;
-            if matches!(proof, Ok(Ok(Some(_)))) {
-                let next = (w.xid != p.main.xid).then_some(w.xid);
-                match switch_watch(x, self.dead.transient, next, || Ok(())) {
-                    Ok((watch, ())) => self.dead.transient = watch,
-                    Err(e) if x11::disconnected(x) => return Err(e),
-                    Err(e) => {
-                        self.dead.retain_active(p.main.xid);
-                        return Ok(Ok(Err(e)));
-                    }
-                }
-            }
-            self.dead.retain_active(p.main.xid);
-            Ok(proof)
-        })
-    }
     /// Give display focus back to this program: its deepest live modal first, raised only
     /// across windows of the display's members. Foreign focus or overlap refuses.
     fn focus_program(&mut self, epoch: u64) -> Result<Output> {
@@ -7477,7 +6394,6 @@ impl Binding {
                 x,
                 main,
                 (&mut self.geometry, &mut self.control, &mut self.dead),
-                None,
             )?;
             require(
                 (self.geometry, self.control) == (geometry, epoch),
@@ -7569,7 +6485,7 @@ impl Binding {
                 (departures, true),
                 (&mut self.geometry, &mut self.control, self.sequence != 0),
                 self.dead.surface,
-            );
+            )?;
             if let Some(windows) = &mut self.dead.program {
                 windows.active = p.path.iter().map(|(id, _, _)| *id).collect();
             }
@@ -7591,7 +6507,6 @@ impl Binding {
                 x,
                 p.main.xid,
                 (&mut self.geometry, &mut self.control, &mut self.dead),
-                None,
             )?;
             require(
                 focus.focus == w.xid
@@ -7649,7 +6564,6 @@ impl Binding {
         let query = match serde_json::from_str(body)? {
             ProgramReadbackQuery::Read(query) => query,
             ProgramReadbackQuery::Page(page) => return self.program_readback_page(page),
-            ProgramReadbackQuery::Input(query) => return self.input_window(&query.input),
         };
         self.program_readback = None;
         let now = Instant::now();
@@ -7748,7 +6662,10 @@ impl Binding {
     }
 
     fn program_editable(&mut self, frame: &str) -> Result<Output> {
-        self.holder.ai()?;
+        let human = self.human_observation();
+        if !human {
+            self.holder.ai()?;
+        }
         let (window, _) = self.program_window(frame)?;
         require(
             self.grant.as_ref().is_some_and(|(id, _)| id == frame),
@@ -7770,7 +6687,8 @@ impl Binding {
                 view[name] = json!(boxes.collect::<Vec<_>>());
             }
         }
-        if let Some(edit) = &self.program_edit
+        if !human
+            && let Some(edit) = &self.program_edit
             && let Some((publication, access)) =
                 edit.publication.as_ref().zip(edit.raster_access.as_ref())
             && let Ok(snapshot) = publication.snapshot()
@@ -8277,7 +7195,6 @@ impl Service {
                             identity: id.clone(),
                             serial: 0,
                             current_document: None,
-                            prompt_pixels: None,
                         },
                     )),
                     Err(e) => {
@@ -8857,18 +7774,24 @@ impl Service {
                 let mut b = self.binding(&session)?;
                 // A program reports the epoch after the focus moves its display has seen; a
                 // refusal here returns on its next operation.
-                if b.program.is_some() {
-                    let _ = b.refresh();
-                }
-                let windows = b
-                    .dead
-                    .program
-                    .is_some()
-                    .then(|| b.window_status())
-                    .transpose()?;
+                let windows = b.watch(|b| {
+                    if b.program.is_some() {
+                        let _ = b.refresh();
+                    }
+                    // Who has control is known without the display. Its windows are not.
+                    let listed = b.dead.program.is_some() && !b.retired;
+                    listed.then(|| b.window_status()).transpose()
+                })?;
                 let mut status = json!({"host":self.incarnation,"session":session,"holder":b.holder_name(),"control_epoch":b.control,
                  "frames":b.view_releases+u64::from(b.view_credit.is_some()),"charged_bytes":b.view_bytes,
                  "peak_charged_bytes":b.view_peak,"released":b.view_releases});
+                // Only a screen of our own says so. A borrowed window proves itself with a picture.
+                if b.whole_screen() {
+                    status["ended"] = json!(b.ended());
+                }
+                if b.owned_browser.is_some() {
+                    status["window"] = drawable_identity(&b.w);
+                }
                 if b.receiver.is_some() {
                     status["receiver"] = b.receiver_status().inspect_err(|_| b.uncertain = true)?;
                 }
@@ -8878,8 +7801,9 @@ impl Service {
                 if let Holder::Human { epoch, .. } = &b.holder {
                     status["human_take_epoch"] = json!(epoch);
                 }
-                if let Some((take, returned)) = b.human_return {
-                    status["human_return"] = json!({"take_epoch":take,"control_epoch":returned});
+                if let Some((take, returned, elapsed, lost)) = b.human_return {
+                    status["human_return"] = json!({"take_epoch":take,"control_epoch":returned,
+                        "seconds":elapsed.as_secs(),"reason":if lost {"viewer_closed"} else {"returned"}});
                 }
                 if let Some(provider) = &b.provider {
                     status["provider"] = json!(provider);
@@ -8984,6 +7908,7 @@ impl Service {
                 deadline_lock(&binding)?
             };
             authority_live()?;
+            b.live()?;
             if let Observation::ProgramReadback(body) = &kind {
                 // The tagged frame string retains the existing ProgramWindow transport.
                 return b.program_readback(body);
@@ -9007,7 +7932,16 @@ impl Service {
                 b.view_credit = Some(out.0["frame_id"].as_str().unwrap().into());
                 return Ok(out);
             }
-            b.holder.ai()?;
+            if !(b.human_observation()
+                && matches!(
+                    kind,
+                    Observation::Frame
+                        | Observation::OwnedBrowser(_)
+                        | Observation::BrowserText(..)
+                ))
+            {
+                b.holder.ai()?;
+            }
             if let Observation::GroundPublication(id) = &kind {
                 return b.ground_publication(id).map(json_output);
             }
@@ -9034,7 +7968,6 @@ impl Service {
                 return b.observe(&session, &host);
             }
             if matches!(kind, Observation::ViewerWidget | Observation::Guest) {
-                require(!b.retired, "retired_session")?;
                 require(!b.uncertain, "delivery_uncertain")?;
                 let viewer = b
                     .viewer
@@ -9093,7 +8026,6 @@ impl Service {
                 }
                 return result;
             }
-            require(!b.retired, "retired_session")?;
             require(!b.uncertain, "delivery_uncertain")?;
             if kind == Observation::Profile {
                 b.refresh()?;
@@ -9270,9 +8202,17 @@ impl Service {
                 "stale_lease",
             )?;
         }
+        if !expired && !poisoned {
+            // Nothing that a person holds stays down on a display that others can share.
+            b.end_turn();
+        }
         // Keep CDP through live sampling and window notification. EOF then gives
         // Chrome a chance to exit before waiting for profile idle and draining the group.
         let owned_browser = b.owned_browser.take();
+        if owned_browser.is_some() {
+            // Its environment closes the window of the opening. A person can have closed that one.
+            b.w.xid = entry.xid;
+        }
         b.retire();
         let fixture = b.fixture.take();
         let view_owner = b.view.owner.take();
@@ -9413,7 +8353,7 @@ impl Binding {
         host: &str,
         mut buffer: impl FnMut(&Frame, &[u8], &str) -> Result<Value>,
     ) -> Result<Output> {
-        require(!self.retired, "retired_session")?;
+        self.live()?;
         require(self.browser.is_none(), "structured_observation_required")?;
         if self.editor.is_none() {
             return self.capture(session, host);
@@ -9609,6 +8549,8 @@ impl Job {
             return Ok(json_output(answer(t)?));
         }
         require(!rejoin, "unknown_proposal")?;
+        // The retired focus field preserves the digest of historical receipts.
+        require(p.focus_program.is_none(), "unsupported_action")?;
         authority_live()?;
         require(
             h.host == p.host && p.host == self.host && h.session == p.session,
@@ -9620,12 +8562,8 @@ impl Job {
         if crate::ipc::has_proposal_control() {
             require(raster, "unsupported_action")?;
         }
-        require(!binding.retired, "retired_session")?;
+        binding.live()?;
         require(binding.profile.is_none(), "observation_only")?;
-        require(
-            p.focus_program.is_none() || binding.program.is_some() && visual == Some(true),
-            "unsupported_action",
-        )?;
         require(
             !raster
                 || (binding.program.is_some() || binding.owned_browser.is_some())
@@ -10020,7 +8958,6 @@ struct OwnedBrowser {
     identity: String,
     serial: u64,
     current_document: Option<OwnedDocument>,
-    prompt_pixels: Option<(String, Option<&'static str>)>,
 }
 
 fn owned_cdp_deadline(port: &mut ProfilePort) -> Result<()> {
@@ -10030,80 +8967,6 @@ fn owned_cdp_deadline(port: &mut ProfilePort) -> Result<()> {
 }
 
 impl OwnedBrowser {
-    fn check_prompt(
-        &mut self,
-        x: &X,
-        window: &Witness,
-        frame: &Frame,
-        pixels: &[u8],
-    ) -> Result<()> {
-        let Some(at) = self
-            .publication
-            .as_ref()
-            .filter(|at| at.frame == frame.frame_id)
-        else {
-            return Ok(());
-        };
-        // A permission bubble can share the main X window with the page. Only analyze
-        // the browser chrome above the live renderer viewport, below the tab titles.
-        owned_cdp_deadline(&mut self.port)?;
-        let Some(bottom) = self.port.chrome_content_top(&at.document, window)? else {
-            return Ok(());
-        };
-        let height = 50;
-        let Some(top) = bottom.checked_sub(height).filter(|top| *top >= 80) else {
-            return Ok(());
-        };
-        let seen = x11::grabbed(x, || {
-            // A suggestion or menu may itself cover the chrome. Its text can originate
-            // in the renderer and does not identify a prompt in the main window.
-            if x11::browser_surface(x, window)?
-                .iter()
-                .any(|&[_, t, _, b]| t < i64::from(bottom) && b > i64::from(top))
-            {
-                return Ok(None);
-            }
-            x11::captured_region(x, &x11::on_root(x, window), (0, top, frame.width, height))
-                .map(Some)
-        })?;
-        let Some(seen) = seen else {
-            return Ok(());
-        };
-        let digest = frame::digest(&seen);
-        if self
-            .prompt_pixels
-            .as_ref()
-            .is_none_or(|(held, _)| *held != digest)
-        {
-            let stride = usize::from(frame.width) * 3;
-            let start = usize::from(top) * stride;
-            let mut current = std::borrow::Cow::Borrowed(pixels);
-            if pixels[start..start + seen.len()] != seen {
-                current.to_mut()[start..start + seen.len()].copy_from_slice(&seen);
-            }
-            let raster = crate::vision::Raster::new(frame, &current)?;
-            let crop = raster.crop(Some((0, top.into(), frame.width.into(), height.into())))?;
-            let budget = crate::vision::OcrBudget::current(Some(
-                crate::action::mono_ns().saturating_add(450_000_000),
-            ));
-            // Unreadable native chrome supplies no prompt identity. Retry on the next action.
-            self.prompt_pixels = crop.ocr_blocks_bounded(None, budget).ok().map(|(text, _)| {
-                let text = text
-                    .to_lowercase()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                (digest.clone(), browser_prompt(&text))
-            });
-        }
-        if let Some((held, Some(reason))) = &self.prompt_pixels
-            && *held == digest
-        {
-            return Err(Fault::refuse(reason));
-        }
-        Ok(())
-    }
-
     fn proves_raster(
         &mut self,
         x: &X,
@@ -10150,24 +9013,6 @@ struct BrowserPublication {
     popup_windows: Vec<(u32, x11::SurfaceRect)>,
     fields: Option<Vec<BrowserField>>,
     tab_offer: Option<crate::cdp::TabOffer>,
-}
-
-fn browser_prompt(text: &str) -> Option<&'static str> {
-    if text.contains("wants to") {
-        Some("browser_permission_prompt")
-    } else if ["save card", "save payment", "pay with"]
-        .iter()
-        .any(|label| text.contains(label))
-    {
-        Some("browser_payment_prompt")
-    } else if ["save password", "update password", "use a passkey"]
-        .iter()
-        .any(|label| text.contains(label))
-    {
-        Some("browser_password_prompt")
-    } else {
-        None
-    }
 }
 
 struct BrowserPopupSample {
@@ -10374,6 +9219,21 @@ fn check_browser_raster_surface(
     )
 }
 
+fn browser_menu(x: &X, id: u32) -> Result<bool> {
+    let kind = x.intern_atom(true, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
+    let menu = x
+        .intern_atom(true, b"_NET_WM_WINDOW_TYPE_MENU")?
+        .reply()?
+        .atom;
+    if kind == 0 || menu == 0 {
+        return Ok(false);
+    }
+    let property = x
+        .get_property(false, id, kind, AtomEnum::ATOM, 0, 1)?
+        .reply()?;
+    Ok(property.bytes_after == 0 && property.value32().is_some_and(|atoms| atoms.eq([menu])))
+}
+
 fn browser_context_menu(
     x: &X,
     w: &Witness,
@@ -10404,21 +9264,7 @@ fn browser_context_menu(
         let (Some(window), None) = (matching.next(), matching.next()) else {
             return Ok(None);
         };
-        let kind = x.intern_atom(true, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
-        let menu = x
-            .intern_atom(true, b"_NET_WM_WINDOW_TYPE_MENU")?
-            .reply()?
-            .atom;
-        if kind == 0 || menu == 0 {
-            return Ok(None);
-        }
-        let property = x
-            .get_property(false, window.id, kind, AtomEnum::ATOM, 0, 1)?
-            .reply()?;
-        Ok(
-            (property.bytes_after == 0 && property.value32().is_some_and(|atoms| atoms.eq([menu])))
-                .then_some(window.id),
-        )
+        Ok(browser_menu(x, window.id)?.then_some(window.id))
     })
 }
 
@@ -10696,14 +9542,7 @@ mod raster_ax {
             self.identity == after.identity && self.view.same_widget(&after.view)
         }
 
-        /// A different live object in the same application window and bus.
-        pub(super) fn succeeds(&self, issued: &Self) -> bool {
-            let (a, b) = (&self.identity, &issued.identity);
-            (&a.bus, &a.registry, &a.app, &a.window) == (&b.bus, &b.registry, &b.app, &b.window)
-                && a.path != b.path
-                && !issued.view.same_widget(&self.view)
-        }
-
+        #[cfg(test)]
         pub(super) fn path(&self) -> &str {
             &self.identity.path
         }
@@ -10998,7 +9837,7 @@ mod raster_ax {
             self.readback.as_mut().unwrap().readback(scope, kind, end)
         }
 
-        /// Read the issued gedit Text object even when the last glyph is off-screen.
+        /// Read the issued text object even when the last glyph is off-screen.
         pub(super) fn insert_readback(
             &self,
             w: &Witness,
@@ -11217,28 +10056,6 @@ mod raster_ax {
             editable_path: Option<&str>,
             gesture: &super::Gesture,
         ) -> Result<Receiver> {
-            self.resolve(w, window_title, Some(target), editable_path, gesture)
-        }
-
-        /// Read whichever owned control now receives the gesture's point.
-        pub(super) fn successor(
-            &self,
-            w: &Witness,
-            window_title: &str,
-            gesture: &super::Gesture,
-        ) -> Result<Receiver> {
-            require(matches!(gesture, super::Gesture::Click(..)), CHANGED)?;
-            self.resolve(w, window_title, None, None, gesture)
-        }
-
-        fn resolve(
-            &self,
-            w: &Witness,
-            window_title: &str,
-            target: Option<&RasterTargetView>,
-            editable_path: Option<&str>,
-            gesture: &super::Gesture,
-        ) -> Result<Receiver> {
             let point = match *gesture {
                 super::Gesture::Click(x, y)
                 | super::Gesture::Pointer(
@@ -11277,14 +10094,10 @@ mod raster_ax {
                 let (path, role, states, kind) = match (point, editable_path) {
                     (None, Some(path)) => verify_editable(&bus, app, &window, path).await?,
                     (point, _) => {
-                        let point = match (point, target) {
-                            (Some(point), _) => point,
-                            (None, Some(target)) => {
-                                let (left, top, width, height) = target.bounds;
-                                (left + width / 2, top + height / 2)
-                            }
-                            (None, None) => return Err(Fault::refuse(CHANGED)),
-                        };
+                        let point = point.unwrap_or_else(|| {
+                            let (left, top, width, height) = target.bounds;
+                            (left + width / 2, top + height / 2)
+                        });
                         let surface = (0, 0, i32::from(w.width), i32::from(w.height));
                         hit(&bus, app, &window, point, surface).await?
                     }
@@ -11325,7 +10138,7 @@ mod raster_ax {
                     bounds,
                     focused: states.contains(State::Focused),
                 };
-                require(target.is_none_or(|target| view == *target), CHANGED)?;
+                require(view == *target, CHANGED)?;
                 atspi::identity(&bus, &id, app, w.pid).await?;
                 require(x11::start(w.pid)? == w.start_time, CHANGED)?;
                 let current_registry: String =
@@ -11626,8 +10439,6 @@ struct RasterDispatch<'a, 'x> {
     hover: Option<RunHover<'a>>,
     guard: Option<&'a run_grounding::VisualGuard<'a>>,
     browser_press: &'a mut BrowserPress,
-    /// Filled right before an input that can close the startup dialog.
-    startup: Option<&'a mut Option<StartupJoin>>,
 }
 
 #[derive(Default)]
@@ -12024,7 +10835,7 @@ impl RasterWake<'_> {
             pending,
             |_| true,
         );
-        if replay.is_err() || epoch != (b.geometry, b.control) {
+        if replay.is_err() || b.holds(epoch).is_err() {
             b.revoke();
             replay?;
             return Err(Fault::refuse("unjoined_effect"));
@@ -13540,7 +12351,6 @@ impl RasterSource {
         if b.owned.is_none()
             || b.retired
             || b.uncertain
-            || b.activation.is_some()
             || b.provider.is_some()
             || b.profile.is_some()
             || b.holder.ai().is_err()
@@ -14051,9 +12861,6 @@ struct RasterAnchor {
     alternate: Option<RasterCandidate>,
     sequence: u64,
     document: Option<String>,
-    /// HV016: the successor F read for a disappearing receiver. G must read
-    /// the same one; a surviving receiver anchors `None`.
-    successor: Option<ReceiverSuccessor>,
 }
 
 impl RasterAnchor {
@@ -14162,9 +12969,7 @@ impl RasterDwell {
         self.maturity().map_or(tick, |due| due.min(tick))
     }
 
-    /// Validate before dating F. Even a long capture that finishes after
-    /// maturity is ineligible as G if it started before the cut.
-    #[cfg(test)]
+    /// Validate and date the first changed sample. The confirming capture must start after maturity.
     fn observe(
         &mut self,
         proof: &RasterProof,
@@ -14173,24 +12978,6 @@ impl RasterDwell {
         probe: RasterProbe<'_>,
         validate: impl FnOnce() -> Option<Instant>,
     ) -> Result<Option<RasterCandidate>> {
-        Ok(self
-            .observe_joined(proof, gesture, allow_caret, probe, || {
-                validate().map(|at| (at, None))
-            })?
-            .map(|(image, _)| image))
-    }
-
-    /// As `observe`, with the readback's successor witness bound to the
-    /// anchor. A change of regime (surviving receiver, one successor, another)
-    /// re-anchors, so each successor must itself dwell the full period.
-    fn observe_joined(
-        &mut self,
-        proof: &RasterProof,
-        gesture: &Gesture,
-        allow_caret: bool,
-        probe: RasterProbe<'_>,
-        validate: impl FnOnce() -> Option<(Instant, Option<ReceiverSuccessor>)>,
-    ) -> Result<Option<(RasterCandidate, Option<ReceiverSuccessor>)>> {
         let witnessed = self.witnessed && proof.dispatched.get();
         if !witnessed && !proof.changed(probe.rgb, gesture, None) {
             self.reset();
@@ -14216,16 +13003,11 @@ impl RasterDwell {
         } else {
             false
         };
-        let Some((validated, successor)) = validate() else {
+        let Some(validated) = validate() else {
             self.reset();
             return Ok(None);
         };
-        let matches = pixels
-            && self
-                .first
-                .as_ref()
-                .is_some_and(|first| first.successor == successor);
-        if matches {
+        if pixels {
             if self.maturity().is_some_and(|due| probe.started >= due) {
                 let first = self.first.as_mut().expect("matching anchor");
                 // Publish two independent samples of the same phase and retain
@@ -14240,7 +13022,7 @@ impl RasterDwell {
                     }
                     std::mem::swap(&mut first.image, alternate);
                 }
-                return Ok(self.first.take().map(|f| (f.image, f.successor)));
+                return Ok(self.first.take().map(|f| f.image));
             }
             return Ok(None);
         }
@@ -14249,7 +13031,6 @@ impl RasterDwell {
             alternate: None,
             sequence: probe.sequence,
             document: probe.document.map(str::to_owned),
-            successor,
         });
         Ok(None)
     }
@@ -14281,7 +13062,6 @@ struct RasterProof {
     window_rgb: RefCell<Vec<Vec<u8>>>,
     hover_tail: std::cell::RefCell<RasterHoverTail>,
     receiver: RefCell<Option<RasterReceiver>>,
-    successor_basis: std::cell::RefCell<Option<SuccessorBasis>>,
     ax_fallback: std::cell::Cell<Option<&'static str>>,
     browser_readback: std::cell::RefCell<Option<BrowserRasterReadback>>,
     native_popups: Vec<BrowserPopupSample>,
@@ -14292,7 +13072,6 @@ struct RasterProof {
 enum RasterReceiver {
     Control(Box<raster_ax::Receiver>),
     Document(FocusedDocument),
-    Xcalc(XcalcReadout),
 }
 
 impl RasterReceiver {
@@ -14302,145 +13081,6 @@ impl RasterReceiver {
             _ => None,
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct XcalcReadout {
-    point: (u16, u16),
-    button: u32,
-    window: u32,
-    bounds: (i32, i32, i32, i32),
-}
-
-impl XcalcReadout {
-    fn overlaps(self, (x, y, w, h): RasterBox) -> bool {
-        let (left, top, width, height) = self.bounds;
-        let [x, y, w, h] = [x, y, w, h].map(i32::from);
-        x < left + width && left < x + w && y < top + height && top < y + h
-    }
-
-    fn read(x: &X, w: &Witness, point: (u16, u16)) -> Option<Self> {
-        if w.executable.file_name()? != "xcalc" {
-            return None;
-        }
-        let [panel] = x
-            .query_tree(w.xid)
-            .ok()?
-            .reply()
-            .ok()?
-            .children
-            .try_into()
-            .ok()?;
-        // XCalc's Xt form stacks the display bevel above the keypad children.
-        let bevel = *x.query_tree(panel).ok()?.reply().ok()?.children.last()?;
-        let button = x
-            .translate_coordinates(w.xid, panel, point.0 as i16, point.1 as i16)
-            .ok()?
-            .reply()
-            .ok()?
-            .child;
-        if button == 0
-            || button == bevel
-            || !x.query_tree(button).ok()?.reply().ok()?.children.is_empty()
-        {
-            return None;
-        }
-        let [screen] = x
-            .query_tree(bevel)
-            .ok()?
-            .reply()
-            .ok()?
-            .children
-            .try_into()
-            .ok()?;
-        let screen_width = x.get_geometry(screen).ok()?.reply().ok()?.width;
-        let children = x.query_tree(screen).ok()?.reply().ok()?.children;
-        if children.len() > 16 {
-            return None;
-        }
-        let mut readout = None;
-        for window in children {
-            let size = x.get_geometry(window).ok()?.reply().ok()?;
-            if size.width > screen_width / 2 && readout.replace((window, size)).is_some() {
-                return None;
-            }
-        }
-        let (window, size) = readout?;
-        if x.get_window_attributes(window)
-            .ok()?
-            .reply()
-            .ok()?
-            .map_state
-            != MapState::VIEWABLE
-            || x11::client_pid(x, window).ok()? != Some(w.pid)
-        {
-            return None;
-        }
-        let origin = x
-            .translate_coordinates(window, w.xid, 0, 0)
-            .ok()?
-            .reply()
-            .ok()?;
-        let bounds = (
-            origin.dst_x.into(),
-            origin.dst_y.into(),
-            size.width.into(),
-            size.height.into(),
-        );
-        crate::atspi::contains((0, 0, w.width.into(), w.height.into()), bounds).then_some(Self {
-            point,
-            button,
-            window,
-            bounds,
-        })
-    }
-}
-
-/// The pre-click inventories (observed and rechecked before dispatch) a named
-/// click receiver was issued from. A successor must be an AT-SPI object, and
-/// a control view, that neither inventory already contained.
-struct SuccessorBasis {
-    objects: std::collections::HashSet<String>,
-    views: Vec<RasterTargetView>,
-    complete: bool,
-}
-
-impl SuccessorBasis {
-    fn new<'a>(snapshots: impl Iterator<Item = &'a ProgramSnapshot>, observed: bool) -> Self {
-        let mut basis = Self {
-            objects: Default::default(),
-            views: Vec::new(),
-            complete: observed,
-        };
-        for snapshot in snapshots {
-            basis.complete &= snapshot.inventory_complete();
-            basis.objects.extend(
-                snapshot
-                    .targets
-                    .iter()
-                    .map(|target| run_ax::Target::from(target).object),
-            );
-            basis.views.extend(
-                snapshot
-                    .click_views()
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|row| RasterTargetView::control(row).ok()),
-            );
-        }
-        basis
-    }
-}
-
-/// The owned control that replaced a disappearing named receiver at the click
-/// point, with the full published inventory it was read from. A dwell anchor
-/// carries it, so first and maturing samples must read the same successor.
-#[derive(Clone, PartialEq)]
-struct ReceiverSuccessor {
-    path: String,
-    view: RasterTargetView,
-    inventory: Vec<Value>,
 }
 
 impl RasterProof {
@@ -14497,7 +13137,6 @@ impl RasterProof {
             window_rgb: RefCell::default(),
             hover_tail: std::cell::RefCell::new(RasterHoverTail::NotRequired),
             receiver: std::cell::RefCell::new(None),
-            successor_basis: std::cell::RefCell::new(None),
             ax_fallback: std::cell::Cell::new(None),
             browser_readback: std::cell::RefCell::new(None),
             native_popups: Vec::new(),
@@ -14674,12 +13313,8 @@ impl RasterComparator<'_> {
         let width = usize::from(w);
         let endpoints = proof.gesture_endpoints.get();
         let receiver = proof.receiver.borrow();
-        let positioned_click = proof
-            .positioned_program_click
-            .get()
-            .filter(|_| !matches!(receiver.as_ref(), Some(RasterReceiver::Xcalc(_))));
+        let positioned_click = proof.positioned_program_click.get();
         let effect_bounds = match receiver.as_ref() {
-            Some(RasterReceiver::Xcalc(readout)) => Some(readout.bounds),
             Some(RasterReceiver::Document(document)) => {
                 let ((x, y, w, h), (dx, dy)) = (document.bounds, proof.label_origin);
                 Some((x + dx, y + dy, w, h))
@@ -14895,27 +13530,13 @@ impl RasterEditable {
     }
 }
 
-/// `None` when the sample fails readback. `Some(None)` when the issued
-/// receiver (if any) proved its own effect, `Some(Some(successor))` when a
-/// disappearing named receiver joined its owned successor (HV016).
+/// Read the receiver named before dispatch against the current publication.
 fn raster_readback(
     b: &Binding,
     frame: &Frame,
     proof: &RasterProof,
     gesture: &Gesture,
     before: Option<&Editable>,
-) -> Option<Option<ReceiverSuccessor>> {
-    let mut successor = None;
-    raster_readback_into(b, frame, proof, gesture, before, &mut successor).then_some(successor)
-}
-
-fn raster_readback_into(
-    b: &Binding,
-    frame: &Frame,
-    proof: &RasterProof,
-    gesture: &Gesture,
-    before: Option<&Editable>,
-    joined: &mut Option<ReceiverSuccessor>,
 ) -> bool {
     let receiver = proof.receiver.borrow();
     let Some(gesture) = &in_window(gesture, b.label_origin()) else {
@@ -14930,9 +13551,6 @@ fn raster_readback_into(
                 .filter(|view| view.frame == frame.frame_id && view.drawable == b.w)
                 .and_then(|view| view.snapshot().ok())
                 .is_some_and(|snapshot| snapshot.cut.document.as_ref() == Some(document));
-        }
-        Some(RasterReceiver::Xcalc(readout)) => {
-            return XcalcReadout::read(&b.x, &b.w, readout.point) == Some(*readout);
         }
         Some(RasterReceiver::Control(issued)) if proof.positioned_program_click.get().is_none() => {
             issued
@@ -14976,8 +13594,7 @@ fn raster_readback_into(
             .filter_map(|row| RasterTargetView::control(row).ok())
             .filter(|view| issued.view.same_widget(view));
         let Some(view) = matching.next() else {
-            *joined = receiver_successor(b, proof, issued, access, &title, snapshot, rows, gesture);
-            return joined.is_some();
+            return false;
         };
         if matching.next().is_some() {
             return false;
@@ -15078,86 +13695,6 @@ fn raster_readback_into(
     }
 }
 
-/// HV016: a named click receiver left the published inventory. Join it only
-/// to an owned control that is new since dispatch and now receives the same
-/// point in the same application window. Disappearance alone proves nothing.
-/// The dwell anchor carries the result, so the join must also be stable.
-#[allow(clippy::too_many_arguments)]
-fn receiver_successor(
-    b: &Binding,
-    proof: &RasterProof,
-    issued: &raster_ax::Receiver,
-    access: &raster_ax::Access,
-    title: &str,
-    snapshot: &ProgramSnapshot,
-    rows: &[Value],
-    gesture: &Gesture,
-) -> Option<ReceiverSuccessor> {
-    let basis = proof.successor_basis.borrow();
-    let basis = basis.as_ref()?;
-    let Gesture::Click(x, y) = *gesture else {
-        return None;
-    };
-    let holds = |(left, top, width, height): (i64, i64, i64, i64)| {
-        left <= i64::from(x)
-            && i64::from(x) < left + width
-            && top <= i64::from(y)
-            && i64::from(y) < top + height
-    };
-    let widen = |(left, top, width, height): (i32, i32, i32, i32)| {
-        (left.into(), top.into(), width.into(), height.into())
-    };
-    let ((rx, ry, rw, rh), (dx, dy)) = (proof.region, proof.label_origin);
-    let (rx, ry) = (i64::from(rx) - i64::from(dx), i64::from(ry) - i64::from(dy));
-    if issued.view.name.as_deref().is_none_or(str::is_empty)
-        || !basis.complete
-        || !snapshot.inventory_complete()
-        || rows.len() != snapshot.targets.len()
-        || !holds((rx, ry, rw.into(), rh.into()))
-    {
-        return None;
-    }
-    let published = snapshot
-        .targets
-        .iter()
-        .zip(rows)
-        .map(|(target, row)| {
-            RasterTargetView::control(row)
-                .ok()
-                .map(|view| (run_ax::Target::from(target).object, view))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    // A receiver that moved, or merely changed state, did not disappear.
-    if published.iter().any(|(object, view)| {
-        object == issued.path() || (view.role == issued.view.role && view.name == issued.view.name)
-    }) {
-        return None;
-    }
-    let successor = access.successor(&b.w, title, gesture).ok()?;
-    let mut same = published
-        .iter()
-        .filter(|(_, view)| successor.view.same_widget(view));
-    let published_once = same
-        .next()
-        .is_some_and(|(object, _)| object == successor.path())
-        && same.next().is_none();
-    // Uncovering, or reflowing, a control either pre-click inventory already
-    // held is not a successor: its object or its view was there before.
-    (successor.succeeds(issued)
-        && holds(widen(successor.view.bounds))
-        && published_once
-        && !basis.objects.contains(successor.path())
-        && !basis
-            .views
-            .iter()
-            .any(|view| successor.view.same_widget(view)))
-    .then(|| ReceiverSuccessor {
-        path: successor.path().to_owned(),
-        view: successor.view.clone(),
-        inventory: rows.to_vec(),
-    })
-}
-
 /// The one input a visual click, key or type delivers; typing lands at the caret.
 fn visual_gesture(a: &Action) -> Result<Gesture> {
     Ok(match a.kind.as_str() {
@@ -15188,28 +13725,13 @@ fn visual_gesture(a: &Action) -> Result<Gesture> {
 }
 impl Visual {
     fn execute(&mut self, b: &mut Binding, p: &Proposal, record: &mut Value) -> Result<()> {
-        let focus = p.focus_program.or_else(|| save_as_focus(b, p));
-        if focus.is_none() {
-            let result = self.execute_visual(b, p, record, focus, None);
-            if p.decision.action.program_click_id().is_some()
-                && let Err(error) = &result
-            {
-                record["error_detail"] = json!({"stage":"program_input","reason":error.code});
-            }
-            return result;
+        let result = self.execute_visual(b, p, record, None);
+        if p.decision.action.program_click_id().is_some()
+            && let Err(error) = &result
+        {
+            record["error_detail"] = json!({"stage":"program_input","reason":error.code});
         }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.execute_visual(b, p, record, focus, None)
-        }));
-        let cleanup = b.finish_activation(None);
-        match result {
-            Ok(result) => result.and(cleanup.map(drop)),
-            Err(panic) => {
-                b.uncertain = true;
-                b.revoke();
-                std::panic::resume_unwind(panic);
-            }
-        }
+        result
     }
 
     fn execute_visual(
@@ -15217,11 +13739,10 @@ impl Visual {
         b: &mut Binding,
         p: &Proposal,
         record: &mut Value,
-        focus: Option<FocusProgram>,
         // Ordinary proposals have no eligible terminal witness.
         hover: Option<RunHover<'_>>,
     ) -> Result<()> {
-        self.execute_grounded(b, p, record, focus, hover, None)
+        self.execute_grounded(b, p, record, None, hover, None)
     }
 
     fn execute_grounded(
@@ -15229,7 +13750,7 @@ impl Visual {
         b: &mut Binding,
         p: &Proposal,
         record: &mut Value,
-        focus: Option<FocusProgram>,
+        _retired: Option<std::convert::Infallible>,
         hover: Option<RunHover<'_>>,
         guard: Option<&run_grounding::VisualGuard<'_>>,
     ) -> Result<()> {
@@ -15243,7 +13764,7 @@ impl Visual {
             .as_ref()
             .ok_or_else(|| Fault::refuse("missing_publication"))?;
         b.refresh()?;
-        if !b.on_screen() {
+        if !b.whole_screen() {
             x11::focus(&b.x, b.w.xid)?;
         }
         let issued = (before.geometry_epoch, before.control_epoch);
@@ -15284,7 +13805,7 @@ impl Visual {
         let aimed_at = b.seen.picture.clone();
         let shown = b.seen.windows.iter().map(|window| window.id).collect();
         record["before"] = json!(before);
-        let save = focus.is_none() && a.kind == "key" && a.keysym.as_deref() == Some("ctrl+s");
+        let save = a.kind == "key" && a.keysym.as_deref() == Some("ctrl+s");
         require(
             a.kind == "type"
                 || save
@@ -15309,7 +13830,7 @@ impl Visual {
                 return Err(Fault::refuse(reason));
             }
             require(
-                a.element_id.as_deref() == Some(&Editable::element_id(&p.frame)) && focus.is_none(),
+                a.element_id.as_deref() == Some(&Editable::element_id(&p.frame)),
                 "invalid_editable_target",
             )?;
             let publication = editor
@@ -15430,9 +13951,8 @@ impl Visual {
             && hover.is_none()
             && guard.is_none()
             && let Some(proof) = &mut raster
-            && let Some(browser) = &mut b.owned_browser
+            && let Some(browser) = &b.owned_browser
         {
-            browser.check_prompt(&b.x, &b.w, before, pixels)?;
             if let Some(at) = browser
                 .publication
                 .as_ref()
@@ -15504,16 +14024,11 @@ impl Visual {
             }
             _ => None,
         };
-        // A confirmation can replace the startup dialog with its primary. Runs prove their own steps.
-        let confirms = matches!(gesture, Gesture::Click(..))
-            || matches!(&gesture, Gesture::Chord(keys) if keys.as_slice() == [0xff0d]);
-        let mut startup = None;
         let mut browser_press = BrowserPress::default();
         let ack = timed("dispatch_input", || {
             b.dispatch(
                 &p.frame,
                 &gesture,
-                focus,
                 program_target,
                 raster.as_ref().map(|proof| RasterDispatch {
                     proof,
@@ -15521,8 +14036,6 @@ impl Visual {
                     hover,
                     guard,
                     browser_press: &mut browser_press,
-                    startup: (confirms && hover.is_none() && guard.is_none())
-                        .then_some(&mut startup),
                 }),
             )
         });
@@ -15530,16 +14043,7 @@ impl Visual {
         if hover.is_some() {
             record["motion"] = json!(wake.run_motion);
         }
-        let delivery = b.activation.as_mut().and_then(|a| a.delivery.take());
-        let (dispatch_ns, dispatch_end_mono_ns) = delivery.as_ref().map_or_else(
-            || (ns(dispatch), crate::action::mono_ns()),
-            |d| {
-                (
-                    d.dispatch_end.duration_since(dispatch).as_nanos() as u64,
-                    d.dispatch_end_mono_ns,
-                )
-            },
-        );
+        let (dispatch_ns, dispatch_end_mono_ns) = (ns(dispatch), crate::action::mono_ns());
         let acknowledged = Instant::now();
         record["dispatch_ns"] = json!(dispatch_ns);
         record["dispatch_end_mono_ns"] = json!(dispatch_end_mono_ns);
@@ -15579,27 +14083,6 @@ impl Visual {
         }
         record["ack"] = ack?.0;
         let opening = b.opening.take();
-        // A Program input can open or close a window. A Run proves its own steps, and a save has
-        // its own readback. The window set still dates from the last refresh before the input.
-        if focus.is_none()
-            && hover.is_none()
-            && (raster.is_some()
-                || click.is_some()
-                || matches!(gesture, Gesture::Chord(_)) && !save)
-            && let (Some(q), Some(windows)) = (&b.program, &mut b.dead.program)
-            && revision == Some(q.focus.0)
-        {
-            windows.input = Some(ProgramInput {
-                issued: [&p.session, &p.host, &p.frame].map(String::clone),
-                receiver: source.xid,
-                acknowledged,
-                next: windows.next,
-                control: b.control,
-                grabbed: false,
-                held: false,
-                foreign: false,
-            });
-        }
         if let Some(reason) = record["ack"]["hold"]["stopped"].as_str().map(str::to_owned) {
             // Whoever ended the hold gets the session without a wait for its effect.
             record["status"] = json!("unproved");
@@ -15635,11 +14118,6 @@ impl Visual {
         {
             edit.history = None;
         }
-        // The server's record proves the receiver. The ACK has already proved the arrival.
-        require(
-            focus.is_none() || delivery.is_some_and(|d| d.proved),
-            "unjoined_effect",
-        )?;
         #[cfg(test)]
         tests::interpose(&tests::BEFORE_SETTLE);
         // The Lab lane takes the armed proof at this split point. Its window
@@ -15704,7 +14182,6 @@ impl Visual {
             (until, until)
         };
         // Whether the last poll found a modal window of this Program above the receiver.
-        let covered = Cell::new(false);
         let early = Cell::new(false);
         let (mut given, mut left) = (false, 0);
         let mut dwell = RasterDwell::new(
@@ -15729,8 +14206,7 @@ impl Visual {
             && raster
                 .as_ref()
                 .is_some_and(|proof| proof.receiver.borrow().is_none());
-        // A startup dialog that closes is awaited below.
-        let pressed = windows.pop().filter(|_| startup.is_none());
+        let pressed = windows.pop();
         // A control of a Program that was pressed by its name has no field of its own here.
         let point = point.filter(|_| {
             let positioned = |proof: &RasterProof| proof.positioned_program_click.get().is_some();
@@ -15757,8 +14233,6 @@ impl Visual {
                 })
         };
         let settle = || -> Result<Option<Frame>> {
-            let modal = focus.is_some();
-            let mut active = false;
             if let Some(run) = hover {
                 run.window.check()?;
             }
@@ -15830,19 +14304,6 @@ impl Visual {
                     break;
                 }
                 polls += 1;
-                if modal && !active {
-                    active = b.advance_activation().map_err(|error| {
-                        if matches!(error.code.as_str(), "deadline" | CHILD_DEADLINE) {
-                            error
-                        } else {
-                            Fault::refuse("unjoined_effect")
-                        }
-                    })?;
-                    if !active {
-                        require(settle_retry(until)?, "unjoined_effect")?;
-                        continue;
-                    }
-                }
                 // Changes replayed by the wait invalidate the old anchor, but
                 // the following capture can still establish a fresh one.
                 dwell.interrupted(&mut b.dead);
@@ -15867,7 +14328,6 @@ impl Visual {
                 // A publication can fail after minting its input grant. No
                 // settlement probe, successful or otherwise, may export it.
                 b.grant.take();
-                covered.set(matches!(&capture, Err(e) if e.code == "unjoined_effect"));
                 let (meta, bytes) = match dwell.reset_on_error(capture) {
                     Ok(frame) => frame,
                     Err(e) if matches!(e.code.as_str(), "deadline" | CHILD_DEADLINE) => {
@@ -15908,20 +14368,14 @@ impl Visual {
                         if b.program.is_some() && !pending {
                             return Err(e);
                         }
-                        let coherent = if let Some(a) = &b.activation {
-                            a.valid().is_ok()
-                                && a.cut == FocusCut::Destination
-                                && b.program.as_ref().unwrap().focus.0 == a.stamp.0 + 1
-                        } else {
-                            b.w == source
-                                && b.geometry == before.geometry_epoch
-                                && record["ack"]["control_epoch"].as_u64() == Some(b.control)
-                        };
+                        let coherent = b.w == source
+                            && b.geometry == before.geometry_epoch
+                            && record["ack"]["control_epoch"].as_u64() == Some(b.control);
                         let custody = if let Some(q) = &b.program {
                             let d = deadline_display_lock(&q.display)?;
                             d.idle().is_ok()
                                 && (d.revision, d.focus) == q.focus
-                                && (modal || revision == Some(d.revision))
+                                && revision == Some(d.revision)
                         } else {
                             true
                         };
@@ -15958,9 +14412,6 @@ impl Visual {
                 };
                 release(&mut b.credits, meta["frame_id"].as_str().unwrap())?;
                 let f: Frame = serde_json::from_value(meta)?;
-                if modal {
-                    return Ok(Some(f));
-                }
                 let same_drawable = if screen {
                     source.xid == b.w.xid
                         && b.seen.windows.iter().any(|window| window.id == source.xid)
@@ -15985,9 +14436,6 @@ impl Visual {
                     left = if same_drawable { 0 } else { left + 1 };
                     if joined && left > 1 && dwell.first.is_none() {
                         // The input left another window at work. The agent sees it.
-                        if startup.is_some() {
-                            return Err(Fault::refuse("unjoined_effect"));
-                        }
                         record["status"] = json!("unproved");
                         record["reason"] = json!("program_window_changed");
                         record["effect"] = json!({"after":f});
@@ -16169,16 +14617,15 @@ impl Visual {
                         };
                     }
                     let mut validated = None;
-                    let mature = dwell.observe_joined(
+                    let mature = dwell.observe(
                         proof,
                         &gesture,
                         program_caret || browser_caret,
                         probe,
                         || {
-                            let successor =
-                                raster_readback(b, &f, proof, &gesture, editable.as_ref())?;
-                            validated = Some(Instant::now());
-                            validated.map(|at| (at, successor))
+                            validated = raster_readback(b, &f, proof, &gesture, editable.as_ref())
+                                .then(Instant::now);
+                            validated
                         },
                     )?;
                     if let Some(mut trial) = b.dead.raster_trial.take() {
@@ -16228,7 +14675,7 @@ impl Visual {
                             observer(&f.frame_id, capture_started, anchor);
                         }
                     });
-                    if let Some((sample, successor)) = mature {
+                    if let Some(sample) = mature {
                         let readback = proof.browser_readback.borrow();
                         let proved = if native_menu.is_some() {
                             before_document == after_document
@@ -16364,16 +14811,8 @@ impl Visual {
                             }
                             let receiver = proof.receiver.borrow();
                             let receiver = receiver.as_ref().and_then(RasterReceiver::control);
-                            if !positioned_click && let Some(issued) = receiver {
+                            if !positioned_click && receiver.is_some() {
                                 record["effect"]["semantic_readback"] = json!("atspi");
-                                // Only the successor the matured anchor and G both read.
-                                if let Some(successor) = successor.as_ref() {
-                                    let view = |v: &RasterTargetView| json!({"role":v.role,"name":v.name,"bounds":v.bounds});
-                                    record["effect"]["receiver_successor"] = json!({
-                                        "issued": view(&issued.view),
-                                        "successor": view(&successor.view),
-                                    });
-                                }
                             }
                             let undo_redo = matches!(&gesture, Gesture::Chord(keys)
                                         if matches!(keys.as_slice(), [0xffe3, 0x79 | 0x7a]));
@@ -16616,36 +15055,6 @@ impl Visual {
         {
             browser.port.end_requests();
         }
-        let effect = match &startup {
-            Some(startup) => timed("settle_probe", || {
-                b.settle_startup(startup, p, record, until, effect)
-            }),
-            None => effect,
-        };
-        // The checked ACK proves delivery even when the input replaced the window it was
-        // issued for. The effect stays unproved. Without a joined window the refusal stands.
-        let moved = match &effect {
-            Err(e) => e.code == CHILD_DEADLINE || window_moved(e),
-            Ok(_) => covered.get() && record["status"] == "unproved",
-        };
-        let effect = if moved && !b.uncertain {
-            let end = until.max(Instant::now() + WINDOW_CHANGE_ROOM);
-            match timed("settle_probe", || b.changed_window(end)) {
-                Ok(after) => {
-                    record["status"] = json!("unproved");
-                    record["reason"] = json!(if after.xid == source.xid {
-                        "region_change_unproved"
-                    } else {
-                        "program_window_changed"
-                    });
-                    record["effect"] = json!({"after":after});
-                    Ok(None)
-                }
-                Err(_) => effect,
-            }
-        } else {
-            effect
-        };
         #[cfg(test)]
         if let Some(proof) = &raster {
             proof.stop_canvas(b);
@@ -16676,8 +15085,6 @@ impl Visual {
                     record["status"] = json!("unproved");
                     record["reason"] = json!("region_change_unproved");
                     Ok(None)
-                } else if focus.is_some() {
-                    Err(Fault::refuse("unjoined_effect"))
                 } else if clipboard || editable.is_some() && !save {
                     Err(Fault::refuse("ax_edit_unproved"))
                 } else if record["effect"]["after"].is_object() {
@@ -16748,187 +15155,13 @@ impl Visual {
                 });
             }
         }
-        let effect = if focus.is_some() {
-            let receipt = b.finish_activation(effect.as_ref().ok().and_then(Option::as_ref));
-            effect.and_then(|frame| {
-                let activation = receipt
-                    .map_err(|_| Fault::refuse("unjoined_effect"))?
-                    .ok_or_else(|| Fault::refuse("unjoined_effect"))?;
-                record["effect"] = json!({"after":frame,"activation":activation});
-                Ok(())
-            })
-        } else {
-            effect.map(drop)
-        };
         record["effect_wait_ns"] = json!(ns(start));
         record["settle_end_mono_ns"] = json!(crate::action::mono_ns());
         record["polls"] = json!(polls);
-        effect
+        effect.map(drop)
     }
 }
 
-/// How long a change that a click proved inside a startup dialog waits for it to close.
-const STARTUP_LINGER: Duration = Duration::from_secs(1);
-
-/// The startup dialog one input was issued for, and the windows that existed before it.
-struct StartupJoin {
-    dialog: StartupDialog,
-    known: HashSet<u32>,
-    /// Return activates the dialog's default button.
-    confirmed: bool,
-}
-
-impl Binding {
-    fn startup_join(
-        x: &X,
-        windows: &ProgramWindows,
-        active: &Witness,
-        owners: &Owners,
-        confirmed: bool,
-    ) -> Result<Option<StartupJoin>> {
-        let dialog = windows.current_startup(x, active, owners)?;
-        Ok(dialog.map(|dialog| StartupJoin {
-            known: windows
-                .live
-                .keys()
-                .chain(&windows.excluded)
-                .copied()
-                .collect(),
-            dialog: dialog.clone(),
-            confirmed,
-        }))
-    }
-
-    /// Join a closed startup dialog to its primary. The ordinary outcome stands while the
-    /// dialog stays, and a closed dialog without a proved successor stays unjoined.
-    fn settle_startup(
-        &mut self,
-        join: &StartupJoin,
-        p: &Proposal,
-        record: &mut Value,
-        until: Instant,
-        outcome: Result<Option<Frame>>,
-    ) -> Result<Option<Frame>> {
-        if outcome.as_ref().is_err_and(|e| {
-            e.rc != 2 || matches!(e.code.as_str(), "deadline" | CHILD_DEADLINE | "cancelled")
-        }) || record["status"] == "unproved"
-        {
-            return outcome;
-        }
-        let (dialog, root) = (join.dialog.dialog.xid, join.dialog.root.xid);
-        // A click may only change an option, so its joined change waits briefly. Return confirms,
-        // and a broken join is already the first sign of closing: both keep the whole bound.
-        let linger = if outcome.is_ok() && !join.confirmed {
-            until.min(Instant::now() + STARTUP_LINGER)
-        } else {
-            until
-        };
-        // Without a window manager the mapped primary covers the dialog that is closing.
-        while x11::viewable(&self.x, dialog)? && (root == dialog || !x11::viewable(&self.x, root)?)
-        {
-            if !settle_retry(linger)? {
-                return outcome;
-            }
-        }
-        match with_child_deadline(until, || self.startup_successor(join, p, until)) {
-            Ok(after) => {
-                record["effect"] = json!({
-                    "kind":"program-startup-dialog-closed","after":after,
-                    "dialog":drawable_identity(&join.dialog.dialog),
-                    "root":drawable_identity(&join.dialog.root),
-                    "successor":drawable_identity(&self.w),
-                });
-                Ok(None)
-            }
-            Err(e) if e.rc != 2 || e.code == "deadline" => Err(e),
-            Err(_) if x11::viewable(&self.x, dialog)? => outcome,
-            Err(_) => Err(Fault::refuse("unjoined_effect")),
-        }
-    }
-
-    /// Capture the primary twice at one epoch. Its remapping and layout then have settled,
-    /// so the successor frame that the journal keeps can still be followed.
-    fn startup_successor(
-        &mut self,
-        join: &StartupJoin,
-        p: &Proposal,
-        until: Instant,
-    ) -> Result<Frame> {
-        let mut settled: Option<Frame> = None;
-        loop {
-            authority_live()?;
-            self.holder.ai()?;
-            require(!self.uncertain, "delivery_uncertain")?;
-            let frame = if x11::viewable(&self.x, join.dialog.dialog.xid)? {
-                None
-            } else {
-                let captured = self.capture_frame(&p.session, &p.host, false);
-                // A settlement probe never exports an input grant.
-                self.grant.take();
-                match captured {
-                    Ok((meta, _)) => {
-                        release(&mut self.credits, meta["frame_id"].as_str().unwrap())?;
-                        let frame: Frame = serde_json::from_value(meta)?;
-                        self.startup_succeeded(join).then_some(frame)
-                    }
-                    Err(e)
-                        if e.rc == 2 && !matches!(e.code.as_str(), "deadline" | CHILD_DEADLINE) =>
-                    {
-                        None
-                    }
-                    Err(e) => return Err(e),
-                }
-            };
-            settled = match (settled, frame) {
-                (Some(first), Some(frame))
-                    if (first.xid, first.geometry_epoch, first.control_epoch)
-                        == (frame.xid, frame.geometry_epoch, frame.control_epoch) =>
-                {
-                    return Ok(frame);
-                }
-                (_, frame) => frame,
-            };
-            require(settle_retry(until)?, "unjoined_effect")?;
-        }
-    }
-
-    /// The focused drawable is the dialog's own root, or a primary mapped after the input.
-    fn startup_succeeded(&self, join: &StartupJoin) -> bool {
-        let (startup, w) = (&join.dialog, &self.w);
-        self.program.as_ref().is_some_and(|p| {
-            p.main.xid == w.xid && p.path.first().is_some_and(|entry| entry.0 == w.xid)
-        }) && w.xid != startup.dialog.xid
-            && (w.xid == startup.root.xid || !join.known.contains(&w.xid))
-            && startup.succeeded_by(w)
-            && x11::primary(&self.x, w.xid).unwrap_or(false)
-    }
-}
-
-fn save_as_focus(b: &Binding, p: &Proposal) -> Option<FocusProgram> {
-    let action = &p.decision.action;
-    if b.program_edit.is_none()
-        || b.program.is_none()
-        || b.w.executable.file_name()?.to_str()? != "gedit"
-        || action.kind != "key"
-        || action.element_id.is_some()
-        || !p.expects_state_change()
-    {
-        return None;
-    }
-    let title = x11::title(&b.x, b.w.xid).ok()?;
-    match (action.keysym.as_deref(), b.w.xid == b.main()) {
-        (Some("ctrl+shift+s"), true) => Some(FocusProgram::Dialog),
-        (Some("ctrl+s"), true)
-            if title
-                .trim_start_matches('*')
-                .starts_with("Untitled Document ") =>
-        {
-            Some(FocusProgram::Dialog)
-        }
-        (Some("return" | "escape"), false) if title == "Save As" => Some(FocusProgram::Main),
-        _ => None,
-    }
-}
 #[cfg(test)]
 #[allow(unused_macros)]
 macro_rules! authority_unit_tests {
@@ -17147,7 +15380,7 @@ mod tests {
     pub(super) struct RasterFixture {
         pub(super) actor: Arc<X>,
         pub(super) binding: Arc<AuthorityLock<Binding>>,
-        ledger: Arc<Ledger>,
+        pub(super) ledger: Arc<Ledger>,
         pub(super) drawable: u32,
         pub(super) _display: TestDisplay,
     }

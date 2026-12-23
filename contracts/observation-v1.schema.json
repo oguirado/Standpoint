@@ -1,9 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Standpoint public observation",
-  "description": "A standalone standpoint.observation/v1 result in an observe reply carries its raw session binding in context. Open and propose replies embed the context-free $defs/NestedObservation at result.observation.",
+  "description": "A standalone standpoint.observation/v1 result carries its raw session binding in context while the AI has control. A human-held view carries holder: human and no binding. Open and propose replies embed the context-free $defs/NestedObservation at result.observation.",
   "$ref": "#/$defs/ObservationShape",
-  "required": ["context"],
+  "if": {"required": ["holder"]},
+  "then": {
+    "not": {"anyOf": [{"required": ["context"]}, {"required": ["next_context"]}]},
+    "properties": {
+      "capabilities": {"properties": {"input": {"const": false}, "actions": {"maxItems": 0}, "effects": {"maxItems": 0}}},
+      "targets": {"items": {"properties": {"actions": {"maxItems": 0}}}}
+    }
+  },
+  "else": {"required": ["context"]},
   "$defs": {
     "ObservationShape": {
       "description": "Closed shape shared by the standalone observation and the nested view. The variants differ only in the raw session binding.",
@@ -94,6 +102,8 @@
         "session_id": {"type": "string", "minLength": 1, "maxLength": 256},
         "observation_id": {"type": "string", "minLength": 1, "maxLength": 256},
         "context": {"$ref": "control-v2.schema.json#/$defs/Session"},
+        "holder": {"const": "human"},
+        "human_return": {"$ref": "control-v2.schema.json#/$defs/HumanReturn"},
         "frame": {"$ref": "#/$defs/Frame"},
         "surface": {"oneOf": [{"$ref": "#/$defs/Surface"}, {"$ref": "#/$defs/SerialSurface"}]},
         "text_screen": {"$ref": "#/$defs/TextScreen"},
@@ -106,7 +116,7 @@
         "choices": {"type": "array", "minItems": 1, "maxItems": 26, "items": {"$ref": "#/$defs/Choice"}},
         "choices_omitted": {"type": "integer", "minimum": 1},
         "inventory_sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
-        "limitations": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "limitations": {"description": "MCP picture views preserve warning text, summarize AX cuts and OCR label limits by name, and omit request-omission notices. A click_at_fallback includes its point when the target has no box in the reply.", "type": "array", "items": {"type": "string", "minLength": 1}},
         "ax_readiness": {"enum": ["pending", "ready", "unavailable"]},
         "reason": {"$ref": "launch-v1.schema.json#/$defs/ProgramAccessibilityReason"},
         "next_action": {"const": "observe"},
@@ -131,7 +141,7 @@
           "items": {"$ref": "control-v2.schema.json#/$defs/Box"}
         },
         "browser_popups": {
-          "description": "Browser-owned popup rectangles in the published picture. Permission, password and payment prompts require human control.",
+          "description": "Browser-owned popup rectangles in the published picture. Field-attached password and payment suggestions refuse automated input. Use the picture to act by position on permission prompts drawn inside the main browser window.",
           "type": "array",
           "minItems": 1,
           "items": {"$ref": "control-v2.schema.json#/$defs/Box"}
@@ -287,7 +297,7 @@
         "sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
         "coordinate_space": {"enum": ["surface", "document_viewport", "guest"]},
         "placement": {
-          "description": "Where the picture lies when it is not the whole private screen. Boxes and points are always pixels of the picture.",
+          "description": "Optional placement on the private screen in raw control observations. MCP omits placement. Boxes and points are always pixels of the picture.",
           "type": "string",
           "pattern": "^at [0-9]{1,5},[0-9]{1,5} on a [0-9]{1,5}x[0-9]{1,5} screen(?![\\s\\S])"
         }
@@ -322,7 +332,18 @@
         },
         "effects": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
         "tab_shortcuts": {"type": "array", "items": {"type": "string"}},
-        "tab_url": {"type": "boolean"}
+        "tab_url": {"type": "boolean"},
+        "visual_input": {
+          "description": "Requirements for offered whole-picture raster actions. The region fits frame.width and frame.height. Stationary holds and close-ups can supply their own region.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["region"],
+          "properties": {
+            "region": {"const": "required"},
+            "hold_drag_button": {"const": "left"},
+            "focused_text": {"const": "type_visible"}
+          }
+        }
       }
     },
     "Image": {
@@ -351,7 +372,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["status"],
-          "properties": {"status": {"enum": ["unavailable", "failed", "restricted", "omitted"]}}
+          "properties": {"status": {"enum": ["unavailable", "failed", "restricted", "omitted", "on_request"]}}
         },
         {
           "description": "This view shows the last picture that a reply of this session carried, so the picture is not sent again.",
@@ -457,7 +478,8 @@
           "items": {"enum": ["click", "type", "key", "guest_click", "guest_key", "click_at"]},
           "uniqueItems": true
         },
-        "select": {"$ref": "#/$defs/Select"}
+        "select": {"$ref": "#/$defs/Select"},
+        "covered": {"const": true, "description": "A page hit test found another element over the target centre."}
       }
     },
     "Select": {

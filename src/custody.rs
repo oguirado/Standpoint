@@ -32,8 +32,11 @@ pub(super) enum Holder {
         lease: String,
         geometry: u64,
         epoch: u64,
-        /// The drawable proved at take: input and releases go only to it.
-        target: Witness,
+        /// What the input is aimed at: the drawable proved at take, or the last picture that the
+        /// person got of a screen of our own.
+        target: Box<Witness>,
+        /// The windows that were there at the last press or key.
+        known: HashSet<u32>,
         keys: HashSet<u8>,
         buttons: HashSet<u8>,
     },
@@ -87,7 +90,19 @@ fn server_buttons(x: &X) -> Result<HashSet<u8>> {
 fn neutral(x: &X) -> Result<bool> {
     Ok(server_keys(x)?.is_empty() && u16::from(x.query_pointer(x11::root(x))?.reply()?.mask) == 0)
 }
+fn keyboard_layout(x: &X) -> Result<(Vec<u32>, Vec<u8>)> {
+    let setup = x.setup();
+    let first = setup.min_keycode;
+    let keys = x
+        .get_keyboard_mapping(first, setup.max_keycode - first + 1)?
+        .reply()?;
+    let modifiers = x.get_modifier_mapping()?.reply()?;
+    Ok((keys.keysyms, modifiers.keycodes))
+}
+
 pub(crate) struct Lease {
+    began: Instant,
+    layout: Option<(Vec<u32>, Vec<u8>)>,
     ledger: Arc<Ledger>,
     binding: Arc<Mutex<Binding>>,
     id: String,
@@ -131,6 +146,8 @@ impl Service {
         }
         b.holder = Holder::Taking(id.clone());
         Ok(Lease {
+            began: Instant::now(),
+            layout: None,
             binding: handle.clone(),
             id,
             session: session.into(),
@@ -140,7 +157,12 @@ impl Service {
     }
 }
 impl Lease {
-    pub(crate) fn acquire(self, geometry: u64, epoch: u64) -> Result<(Self, u64)> {
+    pub(crate) fn acquire(
+        mut self,
+        geometry: u64,
+        epoch: u64,
+        viewer: bool,
+    ) -> Result<(Self, u64)> {
         let mut b = self.binding.lock().map_err(Fault::runtime)?;
         require(
             matches!(&b.holder,Holder::Taking(id) if *id==self.id),
@@ -149,29 +171,107 @@ impl Lease {
         if let Some(editor) = &b.editor {
             self.ledger.read(&editor.run)?.settled()?;
         }
+        // The window that a screen of our own shows may change at any time, also now.
+        let whole = b.whole_screen();
+        let fresh = |b: &Binding| b.control == epoch && (whole || b.geometry == geometry);
         b.refresh()?;
-        require((b.control, b.geometry) == (epoch, geometry), "stale_view")?;
+        require(fresh(&b), "stale_view")?;
         let next = epoch
             .checked_add(1)
             .ok_or_else(|| Fault::refuse("epoch_exhausted"))?;
-        x11::grabbed(&b.x, || {
-            validate_target(&b.x, &b.w)?;
-            require(neutral(&b.x)?, "held_input")
+        let known = x11::grabbed(&b.x, || {
+            if !whole {
+                validate_target(&b.x, &b.w)?;
+            }
+            require(neutral(&b.x)?, "held_input")?;
+            if viewer {
+                self.layout = keyboard_layout(&b.x).ok();
+            }
+            // A borrowed window is watched alone, and nothing else on its desktop is asked for.
+            let windows = if whole { b.desk().shown()? } else { vec![] };
+            Ok(windows.iter().map(|window| window.id).collect())
         })?;
         b.refresh()?;
-        require((b.control, b.geometry) == (epoch, geometry), "stale_view")?;
+        require(fresh(&b), "stale_view")?;
         b.revoke();
         b.control = next;
         b.holder = Holder::Human {
             lease: self.id.clone(),
             geometry,
             epoch: next,
-            target: b.w.clone(),
+            target: Box::new(if whole {
+                x11::on_root(&b.x, &b.w)
+            } else {
+                b.w.clone()
+            }),
+            known,
             keys: HashSet::new(),
             buttons: HashSet::new(),
         };
+        b.human_window_gone = false;
+        self.began = Instant::now();
         drop(b);
         Ok((self, next))
+    }
+}
+/// The screen of a session as a person uses it.
+struct Desk<'a> {
+    x: &'a X,
+    program: Option<&'a Program>,
+}
+impl Desk<'_> {
+    fn shown(&self) -> Result<Vec<x11::Shown>> {
+        x11::shown(self.x, |id| {
+            self.program.map_or(Ok(true), |p| p.ours(self.x, id))
+        })
+    }
+    /// Move the pointer to a point of the picture, and name the window there.
+    fn point(&self, picture: &Witness, px: u16, py: u16) -> Result<Option<u32>> {
+        let owned = |pid| self.program.is_none_or(|p| p.owned(pid));
+        let hit = x11::program_hit(self.x, picture, px, py, owned)?;
+        inject(self.x, MOTION_NOTIFY_EVENT, 0, hit.point)?;
+        Ok(hit.top(self.x))
+    }
+    /// Hand the keyboard on as a window manager does: to the window of a press, to a dialog that
+    /// opened since the last input, and to the highest window if no window of ours has it.
+    fn keyboard(&self, pressed: Option<u32>, known: &mut HashSet<u32>) -> Result<()> {
+        let (x, windows) = (self.x, self.shown()?);
+        let holder = x11::keyboard(x)?;
+        let dialog = |id| matches!(x11::transient_parent(x, id), Ok(Some(_)));
+        let mut managed = windows.iter().rev().filter(|w| w.ours && !w.popup);
+        let next = if pressed.is_some() {
+            pressed
+        } else if windows.iter().any(|w| w.ours && Some(w.id) == holder) {
+            let opened = |id| !known.contains(&id) && dialog(id);
+            managed
+                .find(|w| opened(w.id) && x11::accepts_keyboard(x, w.id).unwrap_or(false))
+                .map(|w| w.id)
+        } else {
+            managed.next().map(|w| w.id)
+        };
+        *known = windows.iter().map(|w| w.id).collect();
+        let Some(id) = next.filter(|_| next != holder) else {
+            return Ok(());
+        };
+        x11::give_keyboard(x, id)?;
+        if x11::keyboard(x)? == Some(id) {
+            // The dialogs over it stay over it.
+            let above = windows.iter().skip_while(|w| w.id != id).skip(1);
+            for w in above.filter(|w| w.ours && !w.popup && dialog(w.id)) {
+                let raise = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+                x11::sibling_reply(w.id, x.configure_window(w.id, &raise)?.check())?;
+            }
+        }
+        Ok(())
+    }
+    /// A key may only reach a window of this session.
+    fn receives(&self) -> Result<()> {
+        let holder = x11::keyboard(self.x)?;
+        let ours = match (holder, self.program) {
+            (Some(id), Some(p)) => p.ours(self.x, id)?,
+            _ => true,
+        };
+        require(ours, "foreign_receiver")
     }
 }
 fn validate_target(x: &X, w: &Witness) -> Result<()> {
@@ -186,6 +286,15 @@ fn validate_target(x: &X, w: &Witness) -> Result<()> {
 }
 
 impl Lease {
+    pub(crate) fn window_gone(&self) {
+        if let Ok(mut b) = self.binding.lock()
+            && matches!(&b.holder, Holder::Human { lease, .. } if lease == &self.id)
+        {
+            // The keeper observes this and restores the keyboard before closing its stream.
+            b.human_window_gone = true;
+        }
+    }
+
     pub(crate) fn reply(
         &self,
         epoch: u64,
@@ -193,6 +302,15 @@ impl Lease {
         send: impl FnOnce(Result<Output>) -> Result<()>,
     ) -> Result<bool> {
         let mut b = self.binding.lock().map_err(Fault::runtime)?;
+        let window_gone = b.human_window_gone;
+        if window_gone
+            && !matches!(
+                input,
+                Input::Return | Input::Key { down: false, .. } | Input::Button { down: false, .. }
+            )
+        {
+            return send(Err(Fault::refuse("viewer_closed"))).map(|()| false);
+        }
         let returning = matches!(input, Input::Return);
         let result = self.apply(&mut b, epoch, input);
         let done = returning && result.is_ok();
@@ -204,13 +322,17 @@ impl Lease {
             return Err(e);
         }
         if done {
-            b.human_return = Some((epoch, b.control));
+            b.human_return = Some((epoch, b.control, self.began.elapsed(), window_gone));
         }
         Ok(done)
     }
     fn apply(&self, b: &mut Binding, epoch: u64, input: Input) -> Result<Output> {
+        let whole = b.whole_screen();
         if let Err(e) = b.refresh() {
-            self.fence(b);
+            // Whatever the windows of our own screen do, only the end of the program ends the turn.
+            if !whole || b.retired || b.ended() {
+                self.fence(b);
+            }
             return Err(e);
         }
         let (geometry, expected, target) = match &b.holder {
@@ -223,8 +345,8 @@ impl Lease {
             } if lease == &self.id => (*geometry, *epoch, target.clone()),
             _ => return Err(Fault::refuse("invalid_lease")),
         };
-        // A dialog opening or closing moves the active drawable off the pinned target.
-        if b.control != expected || geometry != b.geometry || b.w != target {
+        // A dialog opening or closing moves the active drawable off a target pinned in a window.
+        if b.control != expected || !whole && (geometry != b.geometry || b.w != *target) {
             self.fence(b);
             return Err(Fault::refuse("stale_lease"));
         }
@@ -232,25 +354,51 @@ impl Lease {
         let returning = matches!(input, Input::Return);
         // Keep the receiver fenced through every checked request, including partial delivery.
         let mut holder = std::mem::replace(&mut b.holder, Holder::Fenced);
-        let Holder::Human { keys, buttons, .. } = &mut holder else {
+        let Holder::Human {
+            keys,
+            buttons,
+            known,
+            ..
+        } = &mut holder
+        else {
             unreachable!()
         };
         let main = b.main();
         let x = &b.x;
         let w = &target;
+        let desk = Desk {
+            x,
+            program: b.program.as_ref().filter(|_| whole),
+        };
         let delivery = x11::grabbed(x, || {
-            validate_target(x, w)?;
-            drain(x, main, &mut b.geometry, &mut b.control, &mut b.dead)?;
-            require(epoch == b.control && geometry == b.geometry, "stale_lease")?;
+            if !whole {
+                validate_target(x, w)?;
+                drain(x, main, &mut b.geometry, &mut b.control, &mut b.dead)?;
+                require(epoch == b.control && geometry == b.geometry, "stale_lease")?;
+            }
             require(
                 server_keys(x)? == *keys && server_buttons(x)? == *buttons,
                 "input_state_changed",
             )?;
             match input {
-                Input::Return => require(
-                    keys.is_empty() && buttons.is_empty() && neutral(x)?,
-                    "held_input",
-                ),
+                Input::Return => {
+                    require(
+                        keys.is_empty() && buttons.is_empty() && neutral(x)?,
+                        "held_input",
+                    )?;
+                    if b.human_window_gone {
+                        require(
+                            self.layout.as_ref() == Some(&keyboard_layout(x)?),
+                            "keyboard_layout_mismatch",
+                        )?;
+                    }
+                    if whole {
+                        // The AI finds the keyboard where the person would.
+                        desk.keyboard(None, known)?;
+                    }
+                    Ok(())
+                }
+                Input::Motion { x, y } if whole => desk.point(w, x, y).map(drop),
                 Input::Motion { x, y } => position(&b.x, w, x, y),
                 Input::Key {
                     code,
@@ -268,6 +416,10 @@ impl Lease {
                         "invalid_key_transition",
                     )?;
                     if down {
+                        if whole {
+                            desk.keyboard(None, known)?;
+                            desk.receives()?;
+                        }
                         keys.insert(code);
                     }
                     inject(
@@ -290,7 +442,14 @@ impl Lease {
                         (1..=5).contains(&button) && buttons.contains(&button) != down,
                         "invalid_button_transition",
                     )?;
-                    position(&b.x, w, x, y)?;
+                    if whole {
+                        let pressed = desk.point(w, x, y)?.filter(|_| down && button < 4);
+                        if pressed.is_some() {
+                            desk.keyboard(pressed, known)?;
+                        }
+                    } else {
+                        position(&b.x, w, x, y)?;
+                    }
                     if down {
                         buttons.insert(button);
                     }
@@ -313,7 +472,8 @@ impl Lease {
         });
         b.holder = holder;
         if let Err(e) = delivery {
-            if !retryable_delivery(&e) {
+            // A place or a key of another session was not sent, and the turn goes on.
+            if !retryable_delivery(&e) && !(whole && e.code == "foreign_receiver") {
                 self.fence(b);
             }
             return Err(e);
@@ -334,18 +494,20 @@ impl Lease {
             // OCR and document I/O ran without the server grab. Recheck even on
             // a repairable document refusal before allowing another human input.
             let main = b.main();
-            let current = b.refresh().and_then(|()| {
+            let mut current = || {
+                b.refresh()?;
                 x11::grabbed(&b.x, || {
                     drain(&b.x, main, &mut b.geometry, &mut b.control, &mut b.dead)?;
                     require(
-                        (epoch, geometry, &target) == (b.control, b.geometry, &b.w),
+                        (epoch, geometry, &*target) == (b.control, b.geometry, &b.w),
                         "stale_lease",
                     )?;
                     validate_target(&b.x, &target)?;
                     require(neutral(&b.x)?, "input_state_changed")
                 })
-            });
-            if let Err(e) = current {
+            };
+            // A whole screen is given back as it is.
+            if !whole && let Err(e) = current() {
                 self.fence(b);
                 return Err(e);
             }
@@ -366,6 +528,12 @@ impl Lease {
                 e.projection = None;
                 e.publication = None;
             }
+            if whole && let Ok(Some(id)) = x11::keyboard(&b.x) {
+                b.dead.chosen(id);
+            }
+            if let Some(browser) = &mut b.owned_browser {
+                browser.port.recount_tabs();
+            }
             b.control = next;
             b.revoke();
             b.holder = Holder::Ai;
@@ -377,33 +545,8 @@ impl Lease {
         ))
     }
     fn fence(&self, b: &mut Binding) {
-        if !matches!(&b.holder,Holder::Human{lease,..} if lease==&self.id) {
-            return;
-        }
-        let Holder::Human {
-            keys,
-            buttons,
-            target,
-            ..
-        } = std::mem::replace(&mut b.holder, Holder::Fenced)
-        else {
-            unreachable!()
-        };
-        b.release_input(&self.id);
-        b.revoke();
-        b.control = b.control.saturating_add(1);
-        // Never send releases to a different or already retired target.
-        if !b.retired {
-            let _ = x11::grabbed(&b.x, || {
-                validate_target(&b.x, &target)?;
-                for key in keys {
-                    inject(&b.x, KEY_RELEASE_EVENT, key, (0, 0))?;
-                }
-                for button in buttons {
-                    inject(&b.x, BUTTON_RELEASE_EVENT, button, (0, 0))?;
-                }
-                require(neutral(&b.x)?, "drain_unproved")
-            });
+        if matches!(&b.holder,Holder::Human{lease,..} if lease==&self.id) {
+            b.end_turn();
         }
     }
 }
@@ -422,6 +565,11 @@ impl Drop for Lease {
         if matches!(&b.holder,Holder::Taking(id) if id==&self.id) {
             b.holder = Holder::Ai;
             b.release_input(&self.id);
+        } else if b.human_window_gone
+            && let Holder::Human { epoch, .. } = b.holder
+            && self.apply(&mut b, epoch, Input::Return).is_ok()
+        {
+            b.human_return = Some((epoch, b.control, self.began.elapsed(), true));
         } else {
             self.fence(&mut b);
         }
@@ -767,6 +915,184 @@ impl Receiver {
 }
 
 impl Binding {
+    /// Whether the session has a screen of its own, so that all that a person does there is theirs
+    /// to do. Another binding is one window, and any change of it ends the turn.
+    pub(super) fn whole_screen(&self) -> bool {
+        self.surface() == Surface::Screen
+            && (self.program.is_some() || self.owned_browser.is_some())
+    }
+    fn desk(&self) -> Desk<'_> {
+        Desk {
+            x: &self.x,
+            program: self.program.as_ref(),
+        }
+    }
+    /// End the turn of a person, if there is one, who does not give the control back. What they
+    /// still hold is released, and nobody has the input.
+    pub(super) fn end_turn(&mut self) {
+        if !matches!(self.holder, Holder::Human { .. }) {
+            return;
+        }
+        let Holder::Human {
+            lease,
+            keys,
+            buttons,
+            target,
+            ..
+        } = std::mem::replace(&mut self.holder, Holder::Fenced)
+        else {
+            unreachable!()
+        };
+        self.release_input(&lease);
+        self.revoke();
+        self.control = self.control.saturating_add(1);
+        // Never send releases to a different or already retired target.
+        if !self.retired {
+            let _room = x11::XDeadline::release();
+            let _ = x11::grabbed(&self.x, || {
+                if self.whole_screen() {
+                    self.desk().receives()?;
+                } else {
+                    validate_target(&self.x, &target)?;
+                }
+                for key in keys {
+                    inject(&self.x, KEY_RELEASE_EVENT, key, (0, 0))?;
+                }
+                for button in buttons {
+                    inject(&self.x, BUTTON_RELEASE_EVENT, button, (0, 0))?;
+                }
+                require(neutral(&self.x)?, "drain_unproved")
+            });
+        }
+    }
+    /// Whether the program or browser has left, and not only its windows.
+    pub(super) fn ended(&self) -> bool {
+        if self.retired || x11::disconnected(&self.x) {
+            return false;
+        }
+        let (leader, birth) = match &self.program {
+            Some(p) => (
+                p.group.as_raw_pid() as u32,
+                p.process_root.map(|(_, birth)| birth),
+            ),
+            None => (self.w.pid, Some(self.w.start_time)),
+        };
+        let alive = x11::process_identity(leader)
+            .is_ok_and(|(since, _)| birth.is_none_or(|birth| birth == since));
+        // A program can leave its windows to another process of its group.
+        !alive
+            && self.program.as_ref().is_none_or(|p| {
+                let own = std::process::id();
+                owners(&self.x, |pid| {
+                    pid != own && environment::member(pid, p.group)
+                })
+                .is_ok_and(|owners| owners.is_empty())
+            })
+    }
+    /// Name the browser window that a person uses: the one with the keyboard or its dialog, else
+    /// the one of before, else the highest.
+    pub(super) fn follow_browser(&mut self) -> Result<()> {
+        match self.drain() {
+            // That window is gone. The browser may have another one.
+            Err(e) if e.code == "stale_target" => (),
+            drained => drained?,
+        }
+        let (x, pid, birth) = (&self.x, self.w.pid, self.w.start_time);
+        require(x11::process_identity(pid)?.0 == birth, "stale_process")?;
+        let next = x11::grabbed(x, || {
+            let windows = environment::profile_clients(x, pid, birth)?;
+            let named = |id| windows.iter().find(|w| Some(w.xid) == id).cloned();
+            let mut active = x11::keyboard(x)?;
+            for _ in 0..8 {
+                match active {
+                    Some(id) if named(active).is_none() => {
+                        active = x11::transient_parent(x, id).unwrap_or(None);
+                    }
+                    _ => break,
+                }
+            }
+            let highest = || {
+                let mut shown = x11::shown(x, |_| Ok(true)).ok()?.into_iter().rev();
+                shown.find_map(|window| named(Some(window.id)))
+            };
+            Ok(named(active)
+                .or_else(|| named(Some(self.w.xid)))
+                .or_else(highest))
+        })?;
+        let Some(next) = next else {
+            return Ok(());
+        };
+        if next.xid != self.w.xid {
+            watch(x, next.xid)?;
+            self.dead.observed.remove(&self.w.xid);
+            if let Some(b) = &mut self.owned_browser
+                && let Ok(seal) = b.profile.native_seal(&next)
+            {
+                b.profile.seal(seal);
+            }
+        }
+        self.dead.main_lost = false;
+        self.geometry += u64::from(next != self.w);
+        self.w = next;
+        Ok(())
+    }
+    /// What a person sees of the session during their turn: its screen, cut to its windows. The
+    /// next input is aimed at this picture.
+    pub(super) fn turn_view(&mut self, session: &str, host: &str) -> Result<Output> {
+        if let Err(e) = self.refresh() {
+            if !self.retired && self.ended() {
+                self.end_turn();
+            }
+            return Err(e);
+        }
+        let (picture, (rgb, bpp, capture_ns, normalize_ns)) = x11::grabbed(&self.x, || {
+            let picture = x11::screen_picture(&self.x, &self.w, &self.desk().shown()?);
+            let pixels = x11::captured(&self.x, &picture)?;
+            Ok((picture, pixels))
+        })?;
+        let started = Instant::now();
+        let sha256 = frame::digest(&rgb);
+        let hash_ns = ns(started);
+        self.view_sequence += 1;
+        let whole = &self.x.setup().roots[0];
+        let (width, height) = (whole.width_in_pixels, whole.height_in_pixels);
+        let Holder::Human {
+            geometry, target, ..
+        } = &mut self.holder
+        else {
+            return Err(Fault::refuse("invalid_lease"));
+        };
+        **target = picture;
+        let f = Frame {
+            session: session.into(),
+            host: host.into(),
+            pid: self.w.pid,
+            start_time: self.w.start_time,
+            frame_id: token()?,
+            sequence: self.view_sequence,
+            // A turn has one geometry. No window that opens in it ends it.
+            geometry_epoch: *geometry,
+            control_epoch: self.control,
+            xid: self.w.xid,
+            width: target.width,
+            height: target.height,
+            stride: usize::from(target.width) * 3,
+            depth: target.depth,
+            bpp,
+            source: "x11.GetImage".into(),
+            guest: None,
+            screen: ((target.width, target.height) != (width, height))
+                .then_some((target.x, target.y, width, height)),
+            moving: Vec::new(),
+            sha256,
+            capture_ns,
+            normalize_ns,
+            hash_ns,
+            publish_ns: ns(started),
+        };
+        Ok((serde_json::to_value(&f)?, rgb))
+    }
+
     pub(super) fn receiver_status(&mut self) -> Result<Value> {
         self.holder.ai()?;
         self.refresh()?;

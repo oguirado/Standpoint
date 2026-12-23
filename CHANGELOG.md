@@ -1,5 +1,93 @@
 # Changelog
 
+## 0.0.44 — 2026-12-23
+
+### What you will notice
+
+- Type repeated letters and digits into LibreOffice and get all of them: `1000` no longer becomes `10`. Every version before this one could lose them and still answer `SETTLED`.
+- Watch a session in its own window, take control, and return it so the AI can continue from what you left open.
+- Start installed Programs through scripts and launchers, including LibreOffice and VS Code.
+- Keep working when a web page stays busy, changes its address or writes often to the browser console.
+- Start from the first view supplied when a session opens, with a picture when the page or Program needs one.
+
+### Window and control
+
+- **HAND1** (`9134180`) The AI can watch while you have control and renew its lease on the next look after you return it. Release testers returned control 120 of 120 times without losing a session after the handback repair, compared with two sessions lost in six attempts before it.
+- **DESK1** (`bafd521`) The session window opens through Xwayland on a Wayland desktop. Release testers opened it on a clean Ubuntu 26.04 GNOME desktop at `b2a13cc`, where it had failed to open before this release.
+- **VIEW2** (`148a952`) The viewer shows when control is changing and finishes returning control after any buffered input has been resolved. Timing was not measured.
+- **VIEW3** (`fa308eb`) The viewer keeps the picture in proportion, shows the page or Program name, and wraps the return shortcut when space is tight. Timing was not measured.
+- **TURN1** (`b2a13cc`) During a human turn, use menus, file choosers, dialogs and tabs, then let the AI pick up there. On a clean Ubuntu 26.04 GNOME desktop with a real mouse and keyboard, a tester continued Chrome, LibreOffice Calc and GIMP sessions in ten of ten trials and found nothing left after close.
+
+### Browser
+
+- **BAR1** (`46510e9`) Position actions detect native menus without reading the toolbar by OCR. In a replay of 139 recordings alternating builds without a model on one x86_64 machine, the first position press took 0.28 s less than on 0.0.43, improving in 11 of 13 cases.
+- **COVER1** (`ec80f7c`) When an advertisement or another element covers a control, the reply can identify the cover and list controls inside it. In 32 ad tasks the release team measured 19 to 3 stale replies, 5 to 0 clicks on the ad and 284 to 267 turns, with 31 tasks solved both times, while a separate set of 30 unseen pages with six cover types went from 34 to 5 stale replies and 272 to 204 turns, with no pressable control called covered.
+- **PAINT1** (`b1dfdbb`) Opening waits for Chrome to paint before giving the first picture. Across 38 openings selected because the model had looked again, release testers went from 23 blank or undrawn pictures and 6 missing pictures at `46510e9` to zero of each after the repair, with the model looking again first in 34 tasks before and 10 after and solving 37 both times.
+- **STAB1** (`2ec858c`) Browser sessions survive console floods and busy pages that change address. Release testers solved 9 of 32 tasks on 0.0.43 (20 pages failed to open) and 32 of 32 after the repair with 300 console lines at load and 20 a second, and in a separate test of pages busy for 3.5 s after each click with an address change, they solved 20 of 32 at `46510e9` and 31 of 32 after the repair, with no Browser session lost in either repaired test.
+
+### Programs
+
+- **LAW3** (`fd1e01d`) Programs open from the visible private screen and accept ordinary input through menus and file dialogs. Its independent timing was not measured.
+- **STAB2** (`64e4094`) A Program click can finish checking its effect while its window grows or focus moves within the same private screen. Timing was not measured.
+- **ANY1** (`90f883e`) Open an executable file or script with its own arguments, including a launcher that starts another process, and close the whole session together. Release testers saved and read back a value in Calc on aarch64 and x86_64 and in VS Code on x86_64, and on Ubuntu 26.04 x86_64 they opened and closed GIMP, Writer and Impress and saw Firefox packaged as a snap report its user-service requirement.
+- **WORK1** (`370de23`) Repeated letters and digits survive typing in LibreOffice. In saved-file tests without a model, release testers went from 32 of 160 correct texts on 0.0.43 to 160 of 160 in Impress 24.2, and from 50 of 50 wrong to 0 of 50 wrong in Calc 26.2.
+
+### Replies
+
+- **LOOK2** (`7bc82fd`) Successor replies keep the picture when the visible surface needs it, including Program windows outside the accessibility tree, and can report `image.status: on_request` when targets cover the view. The effect on reply size was not measured.
+- **COLD1** (`f3e1b0b`) Shutdown keeps retained transport journals usable so earlier input receipts remain available for recovery. Timing was not measured.
+- **FIRST1** (`cfd6cf2`) Browser and Program opens offer a compact first view and action context by default, or a `ready_view` notice that asks you to observe. Its separate effect was not measured.
+- **STAB3** (`e500308`) Session teardown rechecks the display and staging directory, and the transport trims retained pictures. Release testers opened and closed 531 sessions in 30 minutes on four cores and found no process, file or display left behind.
+- **LENS2** (`1b683d9`) A close-up explains how to use its own context and pixel coordinates, while a whole-picture position action still needs `region`. The change in retries was not measured.
+- **TRUE1** (`ca23756`) A Run distinguishes a field click from text delivery, and a whole-page text read can refresh after a Run changes the page. Release testers found no false arrival in 112 plans on `370de23`.
+- **LOST1** (`b1e007e`) Late pictures are discarded after a timed-out look, and a Run on an ended display reports an unsent `display_ended` refusal. The effect on task times was not measured.
+- **QUIET2** (`9e3062b`) MCP observations omit placement metadata and duplicate warnings while retaining image dimensions and warnings you can act on. When release testers asked a model to aim at labels in seven pictures, points inside the label rose from 72% to 97% with the shorter replies.
+
+### Tests
+
+- **CMAP1** (`1a45f61`) The generated code map takes maintainers to the declarations behind each surface, and CI checks its links. User-facing effects were not measured. [Code map](docs/CODE_MAP.md)
+- **QUICK2** (`18dec23`) Quick install retries a failed connection over IPv4 and provides a removal path for its own installation. Elapsed time on the stalled IPv6 route was not measured.
+- **SUITE1** (`1434440`) The Lab checks Program, Browser and viewer behavior on current request forms, and timed human views reserve time for a picture. Timing was not measured.
+- **SUITE2** (`8d23dac`) The Lab checks that description-only Program views stay read-only, explicit views retain Run controls and opening prefers a ready Program window over an unfocused popup. Timing was not measured.
+
+### For agents that already use 0.0.43
+
+Start with `result.observation` and its top-level `context` from `standpoint_session_open`. Use `ready_include` to choose sections, or observe when the reply gives `ready_view`. In a successor, `image.status: on_request` means you can request the PNG with `successor_include: ["image"]` or a fresh `include: ["image"]`. Aim with `frame.width` and `frame.height`. MCP views omit `frame.placement`, and they can fold repeated tree and OCR limits into one warning. For `area`, use the close-up’s context and local pixels. For a position in the whole picture, send `region`.
+
+While a person has control, observations can show `holder: "human"` with no action context. New proposals and Runs can return `human_return_pending`. Use `standpoint_observe` with `timeout_ms` to wait for the return and get a fresh context. Read `human_return` when supplied and verify any input with unknown delivery before resuming.
+
+A Browser target may carry `covered: true`. An unsent `covered` refusal can name the cover and the issued controls inside it. Use or close the cover first. A whole-page `include: ["text"]` read can now take a fresh view. In `result.focus_receipts`, a focus click only proves focus. Read the corresponding main receipt and field value before deciding whether to send text again.
+
+### Known issues
+
+- Chrome’s ordinary native lists remain usable after LAW4. BAR1 removed the toolbar OCR cost of the first position action, and native menus or recognized password and payment suggestions can still block page input. A button beside an open list may still return `stale_focus`. Press Escape before retrying an unsent press. Retesting the full native-list matrix was not measured.
+- HERE3’s Tk field-to-field repair remains. A position click whose effect lands elsewhere can still return `UNPROVED`. Read `result.changed` when present. Hover changes and a blinking caret can still cause `stale_region`, and clicking or typing by position in a page field can sometimes take 0.64 s longer while the caret blinks. A field that gained focus between the look and press can refuse once as `stale_target`.
+- Input aimed at an inner frame can still be refused. A frame that takes the point or focus between the last check and dispatch can leave the step `UNPROVED`.
+- The prior visual-editor comparison solved 4 of 20 tasks with either client method. The solve rate with the built-in close-up was not measured. Inspect the result with `area` before declaring the task done.
+- The old Chrome click-by-target timing of 228 ms on 0.0.41 and 251 ms on 0.0.42 came from one window. The release comparison below used a different workload. Typing into a GTK field remains slower in the paired windows that measured 163 to 185 ms since 0.0.43.
+- DESK1 repaired the Wayland viewer opening on the tested GNOME desktop. HAND1 and TURN1 repaired the old manual handback path. Closing the window during a human turn still returns control silently at that moment. Look again for the handback and a fresh context.
+- QUICK2 added an IPv4 retry for the stalled IPv6 install path. End-to-end timing on that network was not measured.
+- ANY1 repaired launch by ordinary scripts. Packages that depend on the desktop’s user service, such as Ubuntu’s Firefox snap, still report a launch refusal. WORK1 repaired the lost repeated characters in LibreOffice. A save can still return `UNPROVED` / `program_window_changed` even when the file was written.
+- STAB1 repaired the console flood and busy-navigation failures in the tested pages. A dialog shown at the start of page load can still cause `LAUNCH_FAILED` with `cdp_read_failed`. A page painted in one solid colour can still look blank on opening after PAINT1.
+- TRUE1 repaired false text-arrival reports when only a Run’s focus click reached the field, and recurring `STALE_FRAME` replies from whole-page text reads after a Run. Container IDs still belong to their issuing view.
+- A hold shorter than about 0.66 s is still one press. Buttons with the same name can still need the picture. On a loaded machine, GNOME Calculator can return `UNPROVED` for a key that arrived. Some canvas drags can also return `UNPROVED` after producing the intended effect.
+
+### Release evidence
+
+In one plain pass with a small local model, release testers solved 95 of 95 web tasks in 517 turns on `46510e9`, with no false “done”. The 0.0.43 cut solved 95 in 563 turns and 0.0.42 solved 91 in 635. In the desktop pass they solved 58 of 59 tasks in 321 turns with no false “done”, compared with 58 in 363 on 0.0.42.
+
+On the `370de23` cut, the release team solved 95 of 95 web tasks in 512 turns and 58 of 59 desktop tasks in 314 turns, one pass each. They saw no false “done”, no blank first picture on the web pass and no lost session on either pass. No dead press in the traps was called `SETTLED`. In 139 recorded runs the same 130 tasks were solved as on 0.0.43.
+
+The release team measured a median of 768 ms and a slowest time of 1,467 ms when opening 16 sessions at once. In earlier paired flights with published files, the first position press took 1.25 s on 0.0.42 and 1.57 s on 0.0.43, and the first scroll took 0.99 and 1.20 s respectively.
+
+In a separate single-model timing run, release testers ran the same 15 web pages twice per version. Average page times were 24.8 s on 0.0.43 and 26.7 s on `46510e9`, with a median ratio of 1.00 and about eight of every ten seconds spent in model inference. Median action times went from 125 to 100 ms for a click by target, 90 to 70 ms for a key, and 58 to 31 ms for a look.
+
+In a separate 30-minute test with one Browser and one conversation per session, two testers per build completed 76 jobs on `46510e9` without a failure and about 71 on 0.0.43 without a confirmed failure. On `46510e9`, looks went from 36 to 33 ms between halves and Standpoint used about 13 MB more memory.
+
+On a clean desktop, one AI used Standpoint to make a price list in Calc in 36 calls, crop and mark an image in GIMP, make a slide in Impress in 27 calls, and write a small program in VS Code. The release team checked all four files.
+
+The Product integration range is `6845f4f..9e3062b`. `lab.lock` matches Lab revision `169c7f69265c8b9d1f5fdb059922836dad0f389e` and satisfies the exact-pair revision rule. Full installed exact-pair qualification is pending. [Release qualification](docs/RUNBOOK.md#release-qualification)
+
 ## 0.0.43 — 2026-12-23
 
 ### What you will notice

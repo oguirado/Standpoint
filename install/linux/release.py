@@ -1,8 +1,11 @@
 """Build a pinned native release or verify a private MCP installation."""
 
 import argparse
+from functools import partial
 from hashlib import file_digest, md5, sha256
+from http.client import HTTPConnection, HTTPSConnection
 import importlib.util
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -21,7 +24,7 @@ import tarfile
 from tempfile import TemporaryDirectory, mkdtemp
 from time import monotonic, sleep
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import HTTPHandler, HTTPSHandler, build_opener
 from zipfile import BadZipFile, ZipFile
 from zlib import crc32
 
@@ -439,6 +442,60 @@ def _check_artifact(path, pin, fault):
     _require(actual["bytes"] == pin["bytes"] and actual["sha256"] == pin["sha256"], fault)
 
 
+_ASSET_FAMILIES = {}
+
+
+def _asset_connection(address, timeout, source_address=None):
+    rows = socket.getaddrinfo(*address, type=socket.SOCK_STREAM)
+    if not rows:
+        raise OSError("no addresses for release server")
+    # Interleave families and start with the one that worked for this host.
+    preferred = _ASSET_FAMILIES.get(address[0], rows[0][0])
+    first = (row for row in rows if row[0] == preferred)
+    second = (row for row in rows if row[0] != preferred)
+    for pair in zip_longest(first, second):
+        for family, kind, protocol, _, peer in filter(None, pair):
+            connection = None
+            try:
+                connection = socket.socket(family, kind, protocol)
+                connection.settimeout(5)
+                if source_address:
+                    connection.bind(source_address)
+                connection.connect(peer)
+                connection.settimeout(timeout)
+            except OSError as error:
+                if connection is not None:
+                    connection.close()
+                last_error = error
+                continue
+            _ASSET_FAMILIES[address[0]] = family
+            return connection
+    raise last_error
+
+
+def _asset_http_connection(connection_type, host, **kwargs):
+    connection = connection_type(host, **kwargs)
+    connection._create_connection = _asset_connection
+    return connection
+
+
+class _AssetHTTPHandler(HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(partial(_asset_http_connection, HTTPConnection), request)
+
+
+class _AssetHTTPSHandler(HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(partial(_asset_http_connection, HTTPSConnection), request, context=self._context)
+
+
+urlopen = build_opener(_AssetHTTPHandler(), _AssetHTTPSHandler()).open
+
+
+def _download_progress(number, total, name):
+    print(f"downloading {number} of {total}: {name}", file=sys.stderr, flush=True)
+
+
 def _fetch_asset(url, path, limit):
     with urlopen(url, timeout=60) as response, os.fdopen(
             os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
@@ -455,6 +512,7 @@ def _download_release(tag, directory, revision, manifest_pin, installer_pin):
     url = f"{wheel_backend.PROJECT['urls']['Repository']}/releases/download/{tag}"
     directory.mkdir(mode=0o700)
     index = directory / "runtime-manifest.json"
+    _download_progress(1, 4, assets[index.name])
     try:
         _fetch_asset(f"{url}/{assets[index.name]}", index, 4 << 20)
     except HTTPError as error:
@@ -473,10 +531,11 @@ def _download_release(tag, directory, revision, manifest_pin, installer_pin):
     assets[wheel] = wheel
     rows = {"standpoint-install": payload["installer"], "standpoint-viewer": payload["helper"],
             wheel: payload["wheel"]["row"]}
-    for name, pin in rows.items():
+    for number, (name, pin) in enumerate(rows.items(), start=2):
         path = directory / name
         _check_file_row(pin, name)
         _check_artifact_mode(name, pin["mode"], pin["mode"])
+        _download_progress(number, 1 + len(rows), assets[name])
         _fetch_asset(f"{url}/{assets[name]}", path, pin["bytes"])
         path.chmod(pin["mode"])
         _require(_file_row(path) == pin, f"release artifact differs: {name}")
@@ -1019,11 +1078,14 @@ def _dependency_wheelhouse(payload, python, wheelhouse, work, *, published):
     staged = work / "dependency-wheels"
     staged.mkdir(mode=0o700)
     missing_names = {wheel["filename"] for wheel in missing}
+    downloaded = 0
     for wheel in dependencies:
         name, pin = wheel["filename"], wheel["row"]
         path = staged / name
         if name in missing_names:
             url, remedy = download_source(wheel)
+            downloaded += 1
+            _download_progress(downloaded, len(missing), name)
             try:
                 _fetch_asset(url, path, pin["bytes"])
             except OSError as error:

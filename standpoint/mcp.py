@@ -26,7 +26,7 @@ from standpoint.control import (
     decode_message, project_reply_remedy, stdio_lines,
 )
 from standpoint.effects import delivery_evidence
-from standpoint.observation import LENS_SCHEMA, PNG, SCHEMA as OBSERVATION_SCHEMA
+from standpoint.observation import LENS_SCHEMA, PNG, SCHEMA as OBSERVATION_SCHEMA, TARGET_PAGE_SCHEMA, mcp_observation
 from standpoint.program import _dispatch_trace
 from standpoint.protocol import RUN, RUN_TOOL, endpoint_tools, mcp_input_schema, refusal_message, validate
 from standpoint.session import digest, json_bytes
@@ -1005,6 +1005,13 @@ def _render_tool_reply(message_id, dispatcher, name, arguments, identity, starte
     if (reply.get("code") == "NO_LEASE" and isinstance(detail := reply.get("error_detail"), dict)
             and isinstance(action := detail.get("next_action"), str) and action):
         reply["next_action"] = action
+    for key in ("result", "successor"):
+        if isinstance(container := reply.get(key), dict):
+            view = container.get("observation", container)
+            if isinstance(view, dict) and (view.get("schema") == TARGET_PAGE_SCHEMA
+                                          or view.get("schema") == OBSERVATION_SCHEMA and "frame" in view):
+                projected = mcp_observation(view)
+                reply = reply | {key: projected if view is container else container | {"observation": projected}}
     return _encode_tool_reply(message_id, reply, image, started=started, admitted=admitted,
                               dispatched=dispatched, call=call, spans=spans, dispatch_spans=dispatch_spans)
 

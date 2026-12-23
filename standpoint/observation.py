@@ -8,7 +8,7 @@ import stat
 import time
 from uuid import uuid4
 
-from standpoint.program import _CALCULATOR_BUTTONS, _dispatch_span
+from standpoint.program import _dispatch_span
 from standpoint.protocol import CLIPBOARD_ACTIONS, InvalidRequest, program_ax_state
 from standpoint.session import digest, json_bytes, require
 
@@ -25,6 +25,12 @@ DESCRIPTION_LIMIT = 64 * 1024
 POINTER_ACTIONS = ("scroll", "drag", "double_click", "right_click")
 RASTER_ACTIONS = ("click_at", "key_visible", "type_visible", *POINTER_ACTIONS, "hold")
 CLICK_AT_FALLBACK = "click_at_fallback:"
+_MCP_LIMITATIONS = {
+    "structure_omitted": None, "image_omitted": None, "ocr_omitted": None, "mark_labels_on_request": None,
+    "ax_tree_cut": "ax_tree_cut",
+    "ax_tree_cut_count": "ax_tree_cut", "ax_tree_cut_request": "ax_tree_cut",
+    "ocr_label_limit": "ocr_label_limit",
+}
 TEXT_RECEIVER_EFFECTS = {"single_line": "exact-text-single-line", "multiline": "exact-text-multiline"}
 CLIPBOARD_EFFECTS = {kind: f"private-clipboard-{kind}" for kind in sorted(CLIPBOARD_ACTIONS)}
 TEXT_RECEIVER_LIMITS = {"literal_tab_unsupported", "multiline_text_unsupported", "text_receiver_unproved"}
@@ -33,9 +39,7 @@ BROWSER_FIRST_PAINT_PENDING = "browser_first_paint_pending"
 # OCR and visual labels wait for a successor frame while semantic targets remain available.
 BROWSER_VISUAL_PENDING = "browser_visual_pending"
 COMPACT_TARGET_LIMIT = 24
-_COMPACT_CALCULATOR_LIMIT = 12
 _COMPACT_EDITABLE_PROGRAM_LIMIT = 12
-_CALCULATOR_KEYPAD = frozenset("0123456789+=")
 OCR_PACKAGE_HINTS = {
     "ocr_binary_unavailable": "Install Ubuntu package tesseract-ocr to read text in pictures.",
     "ocr_data_unavailable": (
@@ -155,7 +159,7 @@ class ObservationEvidence:
             return None
 
 
-def public_target(identity, role, name, bounds, *, enabled, focused, editable, source, actions, select=None):
+def public_target(identity, role, name, bounds, *, enabled, focused, editable, source, actions, select=None, covered=False):
     if role == "slider" and source == "cdp":
         # A focused slider takes its value through type. No key effect names a slider value.
         actions = [action for action in actions if action != "key"]
@@ -163,6 +167,8 @@ def public_target(identity, role, name, bounds, *, enabled, focused, editable, s
            "enabled": enabled, "focused": focused, "editable": editable, "source": source, "actions": actions}
     if select is not None:
         row["select"] = select
+    if covered:
+        row["covered"] = True
     return row
 
 
@@ -639,17 +645,16 @@ class CompactTargetPages:
         return rows, result
 
 
-def _target_order(row, calculator):
-    # Keep the basic keypad available in the calculator's smaller compact inventory.
-    calculator_button = calculator and row["source"] == "atspi" and row["role"] == "button"
-    return (not row["actions"], not (calculator_button and row["name"] in _CALCULATOR_KEYPAD),
-            not row["focused"],
-            not (calculator_button and row["name"] in _CALCULATOR_BUTTONS))
+def _target_order(row):
+    return not row["actions"], not row["focused"]
 
 
 def shows_view(include, compact):
     """Whether a look carries the picture or controls needed for input."""
-    return compact or include is None or not {"image", "targets", "choices"}.isdisjoint(include)
+    if include is None:
+        return True
+    sections = set(include)
+    return (compact and sections != {"description"}) or bool(sections & {"image", "targets", "choices"})
 
 
 def _numbered_choices(targets, submits):
@@ -682,17 +687,39 @@ def _numbered_choices(targets, submits):
     return choices, bindings, retained, max(0, len(presses) - 24)
 
 
+def mcp_observation(view):
+    """Project a reply without changing the observation retained for input."""
+    boxed = {row["id"] for rows in (view.get("targets", ()), view.get("structure", {}).get("nodes", ()))
+             for row in rows if row.get("box")}
+    limits = {}
+    for reason in view.get("limitations", ()):
+        name, _, detail = reason.partition(":")
+        if name == "click_at_fallback" and detail.rpartition(":")[0] in boxed:
+            reason = name
+        if (reason := _MCP_LIMITATIONS.get(name, reason)) is not None:
+            limits[reason] = None
+    projected = view.copy()
+    if "placement" in (frame := view.get("frame", {})):
+        projected["frame"] = {key: value for key, value in frame.items() if key != "placement"}
+    if limits or view["schema"] != TARGET_PAGE_SCHEMA:
+        projected["limitations"] = list(limits)
+    else:
+        projected.pop("limitations", None)
+    return projected
+
+
 def public_observation(context, identity, meta, frame, evidence, *, kind, modal=False, include=None,
                        targets=(), source="none", input_available=False, ocr_text=None, limitations=(),
-                       program_save=None, calculator=False, raster=False, compact=False, retained_targets=None,
+                       program_save=None, raster=False, compact=False, retained_targets=None,
                        retained_raster_actions=None,
                        click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None,
                        first_paint_pending=False, visual_pending=False, visual_lane=False,
                        untold=None, popups=(), text_receiver=None, clipboard=False, target_pages=None,
-                       retained_click_refusals=None, choice_bindings=None, submits=()):
+                       retained_click_refusals=None, choice_bindings=None, submits=(), inherited_picture=False):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
     choices_only = "choices" in include and not ({"targets", "labels"} & include)
     workable = shows_view(include, compact)
+    input_available = input_available and workable
     clipboard = clipboard and workable
     # Only the positive native witness on an owned, unmodal CDP document counts.
     # Painted-empty and unknown documents keep the ordinary visual path.
@@ -705,8 +732,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     click_omission_count = None
     clipboard_ready = clipboard and kind == "browser" and not modal and not visual_pending
     # A private screen takes mouse and keyboard input independently of its accessibility tree.
-    raster_actions = set(RASTER_ACTIONS) if raster and (
-        compact or kind in ("browser", "program") and visual_lane and workable) else set()
+    raster_actions = set(RASTER_ACTIONS) if raster and workable and (
+        compact or kind in ("browser", "program") and visual_lane) else set()
     program_raster = kind == "program" and bool(raster_actions)
     if kind == "program" and (source == "none" or program_raster):
         witness, semantic_witness, reason, ax = _read_program_witness(frame, meta)
@@ -763,7 +790,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     window_shortcuts = bool(raster_actions)
     # Visual marks belong to the compact inventory. The full form keeps its AX rows.
     scan_marks = compact and "click_at" in raster_actions and not choices_only
-    limit = _COMPACT_CALCULATOR_LIMIT if calculator else COMPACT_TARGET_LIMIT
+    limit = COMPACT_TARGET_LIMIT
     if kind == "program" and any("type" in target["actions"] for target in targets):
         # Leave room for the editor value and its focus and readiness fields.
         limit = min(limit, _COMPACT_EDITABLE_PROGRAM_LIMIT)
@@ -775,17 +802,19 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                         and not witness.get("click_budget_omitted") and not witness.get("click_inventory_changed")
                         and not {"ax_click_budget_omitted", "ax_click_inventory_changed"}.intersection(limitations))
     offered = [row for row in targets if row["actions"]]
+    picture_scan = (inherited_picture and "image" in include and program_complete and program_raster
+                    and not scan_marks and not modal and not popups)
     sent, named, places = offered, [], ()
-    if scan_marks and (browser_complete or program_complete) and not {"ocr", "description"} & include:
+    if (scan_marks or picture_scan) and (browser_complete or program_complete) and not {"ocr", "description"} & include:
         if any(row["name"].strip() for row in offered):
             # Actionable elements precede raster marks in the compact order.
-            offered.sort(key=lambda row: _target_order(row, calculator))
-            split = len(offered) if "targets" in include else limit
+            offered.sort(key=_target_order)
+            split = len(offered) if not compact or "targets" in include else limit
             sent = offered[:split]
             named = [row["box"] for row in sent if row["name"].strip()]
             places = [*(untold or ()), *(dict(zip("xywh", popup, strict=True)) for popup in popups),
                       *(row["box"] for row in offered[split:])]
-    if scan_marks:
+    if scan_marks or picture_scan:
         with _dispatch_span("marks", enabled=kind == "program"):
             semantic_boxes = [row["box"] for row in sent]
             visual, raw_limits, geometry = _visual_targets(frame, meta, semantic_boxes)
@@ -807,13 +836,38 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                 kept.append(row)
                 filterable.add(row["id"])
         visual = kept
+    choice_fields = {}
+    choice_targets = ()
+    if "choices" in include:
+        choices, bindings, choice_targets, left = _numbered_choices(targets if input_available else (), submits)
+        choice_fields["choices"] = choices
+        if left:
+            choice_fields["choices_omitted"] = left
+        if choice_bindings is not None:
+            choice_bindings.extend(bindings)
+    on_request = False
+    if inherited_picture and "image" in include and not (modal or popups or visual_pending or visual or untold):
+        shown = ()
+        if "targets" in include or not compact and "structure" in include:
+            shown = targets
+        elif compact and not choices_only:
+            shown = sorted(targets, key=_target_order)[:limit]
+        choice_names = {row["name"][:60] for row in choice_targets if row["name"].strip()}
+        named_view = (any(row["source"] in {"cdp", "atspi"} and row["name"].strip() for row in shown)
+                      or any(choice.get("name", "")[:60] in choice_names for choice in choice_fields.get("choices", ())))
+        # For a Program, keep the picture when the mark scan could not account for it.
+        on_request = named_view and (
+            browser_complete or program_complete and raw_limits is not None
+            and raw_limits["scan_complete"] and not raw_limits["omitted"] and not raw_limits["truncated"])
+    if picture_scan:
+        visual, left_out, mark_limits = [], [], None
     mark_count = len(visual)
     image_reason = None
     if "image" in include:
-        image_reason = "requested"
+        image_reason = None if on_request else "requested"
     elif compact and not choices_only and raster_actions and not visual and not any(target["actions"] for target in targets):
         image_reason = "no_actionable_target"
-    image = _image(frame, evidence) if image_reason else {"status": "omitted"}
+    image = _image(frame, evidence) if image_reason else {"status": "on_request" if on_request else "omitted"}
     if image_reason and "sha256" not in image:
         raster_actions.clear()
         visual, left_out = [], []
@@ -831,7 +885,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     if retained_click_refusals is not None:
         retained_click_refusals.update(click_refusals)
     compact_targets = targets
-    if visual:
+    # Explicit target requests keep semantic IDs for independently proved Runs.
+    if visual and "targets" not in include:
         visual_boxes = [mark["box"] for mark in visual]
         compact_targets = [
             target for target in targets
@@ -845,7 +900,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     omitted = 0
     tail = []
     if compact:
-        inventory.sort(key=lambda row: _target_order(row, calculator))
+        inventory.sort(key=_target_order)
         if "targets" not in include:
             omitted = max(0, len(inventory) - limit)
             if target_pages is not None and omitted:
@@ -865,7 +920,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     if read_ocr or read_label_blocks:
         with _dispatch_span("ocr" if read_ocr else "marks", enabled=kind == "program" and ocr_text is None):
             ocr, reason = _ocr(frame, meta, ocr_text, ocr_options)
-    if "status" in image and (not compact or image["status"] != "omitted"):
+    if not on_request and "status" in image and (not compact or image["status"] != "omitted"):
         limitations.append("image_" + image["status"])
     if ocr["status"] != "available" and (not compact or "ocr" in include):
         limitations.append("ocr_" + ocr["status"])
@@ -938,15 +993,6 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         limitations.append("structure_omitted")
     elif source == "none":
         limitations.append("structure_unavailable")
-    choice_fields = {}
-    choice_targets = ()
-    if "choices" in include:
-        choices, bindings, choice_targets, left = _numbered_choices(targets if input_available else (), submits)
-        choice_fields["choices"] = choices
-        if left:
-            choice_fields["choices_omitted"] = left
-        if choice_bindings is not None:
-            choice_bindings.extend(bindings)
     if retained_targets is not None:
         # The marks left out of the reply still resolve on this frame.
         retained_targets.extend([*inventory, *left_out])
@@ -1037,6 +1083,13 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     }
     if windows is not None:
         result["windows"] = windows
+    if raster_actions:
+        hints = {"region": "required"}
+        if "hold" in raster_actions:
+            hints["hold_drag_button"] = "left"
+        if "type_visible" in raster_actions and "type" not in actions:
+            hints["focused_text"] = "type_visible"
+        result["capabilities"]["visual_input"] = hints
     if click_omission_count is not None:
         result["ax_click_targets_omitted"] = click_omission_count
     if coverage is not None:

@@ -2,13 +2,9 @@
 
 ## Quick start
 
-```sh
-TAG=RELEASE_TAG  # Replace with a published tag that includes quick.sh.
-curl -fsSLo quick.sh "https://raw.githubusercontent.com/oguirado/Standpoint/$TAG/install/linux/quick.sh" &&
-  sh quick.sh --tag "$TAG"
-```
+Open Terminal where your MCP client runs and paste the [README command](../README.md#quick-start). Run any required Ubuntu package command it prints, then repeat the install. It saves the printed entry in `${XDG_DATA_HOME:-$HOME/.local/share}/standpoint/<tag>/mcp.json`. The desktop entry uses `--viewer desktop`. Change it to `--viewer none` for headless use.
 
-Run on the Linux machine where the client starts its local servers. If the script prints a required Ubuntu package command, run it and repeat the install. The install prints an `mcpServers` JSON object and stores it in `${XDG_DATA_HOME:-$HOME/.local/share}/standpoint/<tag>/mcp.json`. Omit `--tag` to select the latest published release. A repeat for an installed tag prints the saved entry. [Published tags](https://github.com/oguirado/Standpoint/releases)
+Add `--uninstall` after `sh "$quick"` to remove the only installed tag, or add `--uninstall --tag TAG` to select one. Remove the `standpoint` entry from your MCP client and reload it. [Published tags](https://github.com/oguirado/Standpoint/releases)
 
 - **MCP JSON file.** Merge `mcpServers.standpoint` into your client's existing `mcpServers` object and keep the other entries.
 - **Claude Code.** Use `claude mcp add --transport stdio` to register the command below and check it with `claude mcp list`. [Claude Code MCP docs](https://code.claude.com/docs/en/mcp)
@@ -179,6 +175,7 @@ The published dependency matrix retains NumPy 2.2.6 and Pillow 11.3.0 for CPytho
 | Ubuntu 26.04.1 x86_64 host, 3.12.16 | Public install guide | Published v0.0.41 with NumPy 2.2.6 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 22 s [CITED]. |
 | Ubuntu 26.04.1 x86_64 host, 3.14.4 | Public install guide | Published v0.0.42 with NumPy 2.3.2 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 26 s [CITED]. |
 | Ubuntu 26.04.1 x86_64 host, 3.12.16 | Public install guide | Published v0.0.42 with NumPy 2.2.6 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 20 s [CITED]. |
+| Ubuntu 26.04 GNOME desktop, CPython version unrecorded | Desktop session trial | v0.0.44 development cut `b2a13cc` | A person took and returned control in Chrome, LibreOffice Calc and GIMP. The sessions continued in all 10 trials and left nothing behind on close [CITED]. |
 | Linux aarch64, 3.12.3 and 3.14.6 | Native install and verify | Prior local abi3 wheel and separately pinned wheelhouses | Installed and verified on both interpreters. CPython 3.11.15 returned `python_abi_mismatch` [CITED]. |
 
 In both PYVER1 Program runs, the GTK fixture confirmed activation by writing a file. Standpoint returned `UNPROVED` with `region_change_unproved` and both sessions closed with their owned objects absent [CITED]. Installed CPython 3.13 evidence is absent on both architectures. [PYVER1 release notes](../CHANGELOG.md#0041--2026-12-23)
@@ -348,9 +345,30 @@ Call `standpoint_launch_list` with `kind: "browser"` and pass the expanded value
 
 Open the selected executable with `standpoint_session_open` using the same `pace` and `risk_ceiling` as the editor. Set `launch.kind` to `"browser"`, `executable` to that candidate, `url` to `"about:blank"` and `profile` to `{"mode":"fresh"}`. Expect `AGENT` and `profile_mode: "fresh"`. Observe the frame with `include: ["image"]`. For a page you control, use its URL at launch, choose a current click target, verify focus, then type into the focused field and read the page value independently. Use a fresh observation per action and close with the latest context.
 
-## Open an audited Program launcher
+To correct a text selection, click an empty place before dragging again because a drag that starts on selected text moves it (the release team corrected 0 of 4 selections without the click and 4 of 4 with it).
 
-Use `standpoint_launch_list` with `kind: "program"` and the installed name `gnome-terminal`, `libreoffice` or `soffice`. Look for `resolution.launch_policy: "audited_launcher"` and open with `standpoint_session_open`, using the corresponding Program argv such as `["gnome-terminal"]` or `["soffice", "--writer"]`. The GNOME Terminal chain binds `gnome-terminal.real` and `gnome-terminal-server` on a private session bus. The LibreOffice chain binds `oosplash` and `soffice.bin` and uses a private Writer profile. Both chains have fixture evidence from real applications on private displays. Admission depends on the packaged launcher and interpreter matching the audit. Observe the owned window and use its advertised actions. Close with the latest context and require `CLOSED`.
+Numbered `choices` offer no protection, and `submits: true` is the only flag that identifies a press as submitting a form.
+
+## Open an installed Program
+
+Standpoint starts what you can start yourself: a binary, a script with any interpreter, a wrapper that starts something else, or a file in `/opt`, in your home or in a build folder. `standpoint_launch_list` with `kind: "program"` offers what is on the search path. Open an entry with `standpoint_session_open` and the Program argv, such as `["gnome-terminal"]`, `["soffice", "--writer"]` or `["/opt/tool/start.sh", "--new"]`. A name is looked up in `PATH`, then in the usual folders of a login, `~/.local/bin` and `~/bin`. A path must be absolute.
+
+The file starts as it is, with its arguments, on the private display, bus and home of the session. So a program shows its first-start dialogs, because its private home is new. Standpoint adds no argument of its own. LibreOffice 24.2 can crash by itself after such a start and then shows "Document Recovery". Pass `--nologo` to start it without its logo and its tip. A program that the desktop starts through a user service, such as a snap package like Ubuntu's Firefox, is refused with its reason in `child_stderr_tail`: use Google Chrome as a Browser session, or the program's own package. Every process that it starts belongs to the session, also after the launcher has ended. The main window is the first ready window that one of these processes shows. A program that hands over to an application on the session bus finds only the private bus. A set-user-ID file runs without the rights of its owner.
+
+The launch receipt records what ran and decides nothing. `program_launcher.image.program` has the `entry` that was started, its `sha256` (`null` above 8 MiB or for a file that you cannot read) and its `interpreter`. `program_launcher.processes` lists the processes from the window up to the launcher, and `program_image` names the file of the process that owns the window. A file that was replaced since its name was resolved is refused with `executable_replaced`. `program_launcher.file_unchanged` is `false` when it was replaced after that.
+
+A program that does not open answers with the reason:
+
+| `error_detail.reason` | Meaning |
+|---|---|
+| `program_not_found` | No file has this name or path. |
+| `program_not_executable` | The file cannot run. `child_stderr_tail` has the reason of the system. |
+| `launcher_exited` | The program ended without a window. `exit_status` is its exit code, or the negative signal number. `child_stderr_tail` has the last lines that it wrote. |
+| `window_unproved` | The program still runs, or left a process behind, and no window came up in time. |
+
+Observe the window and use its advertised actions. Close with the latest context and require `CLOSED`, which proves that no process of the session is left.
+
+Before saying a visual task is done, use `standpoint_observe` with `area` to inspect the result up close.
 
 The external `x86_64` audit read the expected GNOME Terminal output while the action returned `UNPROVED`. Independent installed verification of Terminal action settlement and LibreOffice Writer readback remains open. Check both the readback and the verification result for your run. [Audit #26](https://github.com/oguirado/Standpoint/issues/26)
 

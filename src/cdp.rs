@@ -250,29 +250,31 @@ impl Timed<UnixStream> {
             parts.extend([IoSlice::new(record.as_bytes()), IoSlice::new(b"\0")]);
         }
         let mut rest = parts.as_mut_slice();
+        let mut begun = false;
         while !rest.is_empty() {
             let n = self
                 .io(rustix::event::PollFlags::OUT, |stream| {
                     stream.write_vectored(rest)
                 })
-                .map_err(|error| {
-                    transport_fault(
-                        "cdp_send_failed",
-                        if error.kind() == io::ErrorKind::TimedOut {
-                            "timeout"
-                        } else {
-                            "io"
-                        },
-                    )
+                .map_err(|error| match error.kind() {
+                    // Not one byte left, as if the time had run out before the call.
+                    io::ErrorKind::TimedOut if !begun => Fault::refuse("child_deadline"),
+                    io::ErrorKind::TimedOut => transport_fault("cdp_send_failed", "timeout"),
+                    _ => transport_fault("cdp_send_failed", "io"),
                 })?;
             if n == 0 {
                 return Err(transport_fault("cdp_send_failed", "io"));
             }
+            begun = true;
             IoSlice::advance_slices(&mut rest, n);
         }
         Ok(())
     }
 }
+
+/// The bytes kept from each end of a reply past the limit.
+const RECORD_END: usize = 128;
+const OVERSIZED: &str = "The reply is past the record limit.";
 
 enum Transport {
     Socket(Box<WebSocket<Timed<TcpStream>>>),
@@ -344,14 +346,29 @@ impl Transport {
         // An idle wait can expire in the middle of a record. The next read
         // must continue the same frame, including when an RPC is now in flight.
         let limit = if owned { 16 * 1024 * 1024 } else { 256 * 1024 };
-        let remaining = (limit + 1_usize).saturating_sub(record.len());
-        match reader.take(remaining as u64).read_until(0, record) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(None),
-            Err(_) => return Err(transport_fault("cdp_read_failed", "io")),
+        loop {
+            let remaining = (limit + 1_usize).saturating_sub(record.len());
+            match reader.take(remaining as u64).read_until(0, record) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(None),
+                Err(_) => return Err(transport_fault("cdp_read_failed", "io")),
+            }
+            if record.len() <= limit {
+                break;
+            }
+            // A page can be larger than any look. Its reply goes by, all but the
+            // ends that name it. Only an event can carry state, and is never cut.
+            if !owned || !record.starts_with(b"{\"id\":") {
+                return Err(transport_fault("invalid_cdp_frame", "limit"));
+            }
+            record.splice(RECORD_END..record.len() - RECORD_END, [0]);
+            if record.last() == Some(&0) {
+                break;
+            }
         }
-        if record.len() > limit {
-            return Err(transport_fault("invalid_cdp_frame", "limit"));
+        // Chrome writes no zero inside a record.
+        if record.len() > RECORD_END + 1 && record[RECORD_END] == 0 && record.ends_with(b"\0") {
+            return Self::oversized(&std::mem::take(record)).map(Some);
         }
         let empty = record.is_empty();
         if record.pop() != Some(0) {
@@ -364,6 +381,22 @@ impl Transport {
             String::from_utf8(std::mem::take(record))
                 .map_err(|_| transport_fault("invalid_cdp_frame", "encoding"))?,
         )))
+    }
+
+    /// What stands for a reply past the limit, from its two ends.
+    fn oversized(record: &[u8]) -> Result<Message> {
+        let ends = String::from_utf8_lossy(record);
+        let id = ends["{\"id\":".len()..].split(',').next();
+        let id = id.and_then(|id| id.parse::<u64>().ok());
+        let id = id.ok_or_else(|| transport_fault("invalid_cdp_frame", "limit"))?;
+        let mut reply = json!({"id":id,"error":{"code":-32000,"message":OVERSIZED}});
+        if let Some(session) = ends
+            .strip_suffix("\"}\0")
+            .and_then(|ends| ends.rsplit_once(",\"sessionId\":\""))
+        {
+            reply["sessionId"] = json!(session.1);
+        }
+        Ok(Message::text(reply.to_string()))
     }
 
     fn receive_idle(&mut self, until: Instant, owned: bool) -> Result<Option<Message>> {
@@ -388,6 +421,8 @@ fn transport_fault(code: &str, cause: &str) -> Fault {
 fn rejected_code(hit: bool, error: &Value) -> &'static str {
     if hit && error["code"] == -32000 && error["message"] == "No node found at given location" {
         "stale_browser_target"
+    } else if error["message"] == OVERSIZED {
+        "snapshot_limit"
     } else {
         "foreign_or_failed_reply"
     }
@@ -397,14 +432,18 @@ fn timed_out(fault: &Fault) -> bool {
     fault.code == "child_deadline" || fault.code == "cdp_read_failed" && fault.detail == "timeout"
 }
 
-// Repeatable reads and setup, including the optional network request watch.
+// Repeatable reads and setup, including the optional network request watch. An
+// attachment that nobody waited for ends with the browser.
 fn resumable(method: &str) -> bool {
     matches!(
         method,
-        "Accessibility.getFullAXTree"
+        "Accessibility.enable"
+            | "Accessibility.getFullAXTree"
             | "Accessibility.getPartialAXTree"
+            | "Accessibility.queryAXTree"
             | "Browser.getWindowForTarget"
             | "DOM.describeNode"
+            | "DOM.enable"
             | "DOM.getNodeForLocation"
             | "DOM.resolveNode"
             | "DOMSnapshot.captureSnapshot"
@@ -412,12 +451,16 @@ fn resumable(method: &str) -> bool {
             | "Network.disable"
             | "Network.enable"
             | "Page.createIsolatedWorld"
+            | "Page.enable"
             | "Page.getFrameTree"
             | "Page.getLayoutMetrics"
             | "Page.getNavigationHistory"
+            | "Page.setLifecycleEventsEnabled"
             | "Runtime.callFunctionOn"
             | "Runtime.evaluate"
             | "Runtime.releaseObjectGroup"
+            | "Target.attachToTarget"
+            | "Target.detachFromTarget"
             | "Target.getBrowserContexts"
             | "Target.getTargetInfo"
             | "Target.getTargets"
@@ -447,7 +490,6 @@ fn click_rpc(method: &str, params: &Value) -> &'static str {
         "Page.enable" => "page_enable",
         "DOM.enable" => "dom_enable",
         "Accessibility.enable" => "ax_enable",
-        "Runtime.enable" => "runtime_on",
         "Page.setLifecycleEventsEnabled" => "lifecycle",
         "Emulation.setFocusEmulationEnabled" => "focus",
         "Target.getTargets" => "targets",
@@ -463,6 +505,9 @@ fn click_rpc(method: &str, params: &Value) -> &'static str {
 }
 
 pub(crate) fn click_fault(phase: &str, mut fault: Fault) -> Fault {
+    if fault.code == "covered" && fault.detail.starts_with('{') {
+        return fault;
+    }
     if let Some(rpc) = fault.detail.strip_prefix("rpc_") {
         fault.detail = format!("{}_{phase}_{rpc}", fault.code);
     } else if !fault.detail.starts_with(&format!("{}_", fault.code)) {
@@ -633,6 +678,8 @@ const DOWNLOAD_ROOM: u64 = 2 * 1024 * 1024 * 1024;
 const DOWNLOAD_SLACK: u64 = 50;
 /// A small file is there at once. A larger one is reported as started.
 const DOWNLOAD_WAIT: Duration = Duration::from_millis(500);
+/// How long another tab has to say whether it is in front, at first.
+const TAB_WAIT: Duration = Duration::from_millis(150);
 /// How long a closed page can still answer the command that it was reading.
 const CLOSED_PAGE_GRACE: Duration = Duration::from_millis(100);
 /// The newest downloads that one observation carries.
@@ -1043,13 +1090,13 @@ struct Port {
     // cover a control or hold the focus, so input takes one more look.
     framed: bool,
     view: PageView,
-    // The `(world_revision, context)` on which a positive paint barrier was
-    // witnessed. Clearing the barrier does not prove the pixels painted.
-    paint_barrier_world: Option<(u64, i64)>,
     canvas_paint_world: Option<((u64, i64), CanvasPaint)>,
     // Replies can outlive a modal interruption or a detached batch. Only
     // the exact outstanding ID and its flattened session can be consumed.
     interrupted: HashMap<u64, Option<String>>,
+    // By target, the attachment of each other tab that is asked whether it is in
+    // front. One whose answer is late stays until it comes.
+    late: HashMap<String, String>,
     lifecycle: Option<LifecycleWatch>,
     click_trace: bool,
     click_diagnostic: Option<ClickDiagnostic>,
@@ -1083,11 +1130,10 @@ impl PageView {
     }
 }
 
-/// A loading page can send any number of these. Only the clock bounds them.
-fn network_event(message: &Value) -> bool {
-    message["method"]
-        .as_str()
-        .is_some_and(|method| method.starts_with("Network."))
+/// A page can send any number of these while nobody reads. Each one is applied or
+/// dropped as it arrives, so only the clock bounds them.
+fn event(message: &Value) -> bool {
+    message.get("id").is_none()
 }
 
 fn page_scroll(status: &Value) -> [f64; 2] {
@@ -1762,9 +1808,9 @@ impl Port {
             world_revision: 0,
             framed: false,
             view: PageView::default(),
-            paint_barrier_world: None,
             canvas_paint_world: None,
             interrupted: HashMap::new(),
+            late: HashMap::new(),
             lifecycle: None,
             click_trace: false,
             click_diagnostic: None,
@@ -1827,15 +1873,25 @@ impl Port {
         Ok(field(&reply, "/sessionId")?.to_owned())
     }
 
-    fn detach_page(&mut self, session: &str) -> Result<()> {
+    /// Detach the page of `target`. A deadline leaves that to the next look at this tab.
+    fn detach_page(&mut self, session: &str, target: Option<&str>) -> Result<()> {
+        // Nobody waits any more for what this page owes.
+        self.cut
+            .take_if(|(_, page)| page.0.as_deref() == Some(session));
         self.rpc(
             "Target.detachFromTarget",
             json!({"sessionId":session}),
             false,
         )
-        .map(|_| ())
+        .map(|_| {
+            self.interrupted
+                .retain(|_, owner| owner.as_deref() != Some(session));
+        })
         // Even a pre-send deadline leaves the attachment outstanding.
-        .inspect_err(|_| self.valid = false)
+        .inspect_err(|_| match target.filter(|_| self.owned && self.valid) {
+            Some(target) => drop(self.late.insert(target.to_owned(), session.to_owned())),
+            None => self.valid = false,
+        })
     }
 
     fn bind_target(&mut self, target: &str, root_only: bool) -> Result<()> {
@@ -1896,7 +1952,6 @@ impl Port {
 
     fn clear_owned_world(&mut self) {
         self.owned_world = None;
-        self.paint_barrier_world = None;
         self.canvas_paint_world = None;
         self.world_revision += 1;
     }
@@ -1916,7 +1971,6 @@ impl Port {
             return Ok(world.context);
         }
         let session = session.to_owned();
-        self.paint_barrier_world = None;
         self.canvas_paint_world = None;
         self.owned_world = None;
         let revision = self.world_revision;
@@ -2099,11 +2153,11 @@ impl Port {
 
     // Requests that were fully written owe only their replies. Keep the pipe,
     // but drop the world so the next sample proves the whole document again.
+    // Without a `cut`, another tab owes them and the attached page goes on.
     fn cut_read(
         &mut self,
         fault: &Fault,
-        first: u64,
-        page: PageMark,
+        cut: Option<(u64, PageMark)>,
         pending: impl Iterator<Item = (u64, Option<String>)>,
     ) {
         if self.owned
@@ -2112,49 +2166,81 @@ impl Port {
             && self.interrupted.len() < 240
         {
             self.interrupted.extend(pending);
-            self.cut = Some((first, page));
-            self.clear_owned_world();
+            if cut.is_some() {
+                self.cut = cut;
+                self.clear_owned_world();
+            }
             self.valid = true;
         }
     }
 
+    fn owes(&self, session: &str) -> bool {
+        self.interrupted
+            .values()
+            .any(|owner| owner.as_deref() == Some(session))
+    }
+
+    // Apply what the page did and throw away what cut reads still owe, until
+    // `done`. A slow renderer can still answer a later attempt.
+    fn drain(&mut self, done: impl Fn(&Self) -> bool) -> Result<()> {
+        self.valid = false;
+        let drained = (|| {
+            while !done(self) {
+                let Message::Text(message) = self.transport.receive(self.owned)? else {
+                    return Err(Fault::refuse("unexpected_cdp_frame"));
+                };
+                let reply: Value = serde_json::from_str(&message)?;
+                let interrupted = self.consume_interrupted(&reply)?;
+                if event(&reply) {
+                    self.receive_event(field(&reply, "/method")?, &reply)?;
+                } else {
+                    require(interrupted.is_some(), "foreign_or_failed_reply")?;
+                }
+            }
+            Ok(())
+        })();
+        self.valid = drained.as_ref().map_or_else(timed_out, |()| true);
+        drained.map_err(|fault| {
+            if self.valid {
+                fault
+            } else {
+                Fault::refuse("attachment_lost")
+            }
+        })
+    }
+
     // Discard exactly the replies of a cut read before sending anything else.
-    // The page it was sent under must still be the attached one.
+    // If the page moved on meanwhile, whatever was meant for it stays unsent
+    // until `catch_up` starts over. A late reply is still known by its ID.
     fn resync(&mut self) -> Result<()> {
         require(self.valid, "attachment_lost")?;
         let Some((first, page)) = self.cut.clone() else {
             return Ok(());
         };
         self.transport.live()?;
-        self.valid = false;
-        let drained = (|| {
-            let mut count = 0;
-            loop {
-                require(self.page_mark() == page, "rotated_document")?;
-                if self.interrupted.keys().all(|id| *id < first) {
-                    return Ok(());
-                }
-                require(count < 256, "cdp_event_limit")?;
-                let Message::Text(message) = self.transport.receive(self.owned)? else {
-                    return Err(Fault::refuse("unexpected_cdp_frame"));
-                };
-                let reply: Value = serde_json::from_str(&message)?;
-                let interrupted = self.consume_interrupted(&reply)?;
-                count += u32::from(
-                    !matches!(interrupted, Some(InterruptedReply::Gpu)) && !network_event(&reply),
-                );
-                if reply.get("id").is_none() {
-                    self.receive_event(field(&reply, "/method")?, &reply)?;
-                } else {
-                    require(interrupted.is_some(), "foreign_or_failed_reply")?;
-                }
-            }
-        })();
-        // A slow renderer can still answer a later attempt.
-        self.valid = drained.as_ref().map_or_else(timed_out, |()| true);
-        drained.map_err(|_| Fault::refuse("attachment_lost"))?;
+        self.drain(|port| {
+            port.page_mark() != page || port.interrupted.keys().all(|id| *id < first)
+        })?;
+        if self.page_mark() != page {
+            return Err(Fault::refuse(if self.session.is_none() {
+                "stale_target"
+            } else {
+                self.dialog_fence().unwrap_or("rotated_document")
+            }));
+        }
         self.cut = None;
         Ok(())
+    }
+
+    /// Before a new sample of the whole document, which takes the page as it is now.
+    fn catch_up(&mut self) -> Result<()> {
+        match self.resync() {
+            Err(fault) if self.valid && !timed_out(&fault) => {
+                self.cut = None;
+                Ok(())
+            }
+            caught => caught,
+        }
     }
 
     fn dialog_event(&mut self, event: &str, res: &Value) -> Result<Option<JavaScriptDialog>> {
@@ -2252,6 +2338,7 @@ impl Port {
         }
         if event == "Target.detachedFromTarget" && res.get("sessionId").is_none() {
             let id = res["params"]["sessionId"].as_str();
+            self.late.retain(|_, session| Some(session.as_str()) != id);
             if id.is_none_or(|id| Some(id) == self.session.as_deref()) {
                 self.requests = None;
                 require(self.owned && id.is_some(), "attachment_lost")?;
@@ -2296,15 +2383,7 @@ impl Port {
                 | "Page.frameAttached"
                 | "Page.frameDetached"
                 | "Page.frameStartedLoading"
-                | "Page.javascriptDialogOpening"
-                | "Runtime.executionContextsCleared" => self.clear_owned_world(),
-                "Runtime.executionContextDestroyed"
-                    if self.owned_world.as_ref().is_none_or(|world| {
-                        res["params"]["executionContextId"].as_i64() == Some(world.context)
-                    }) =>
-                {
-                    self.clear_owned_world()
-                }
+                | "Page.javascriptDialogOpening" => self.clear_owned_world(),
                 _ => {}
             }
         }
@@ -2326,7 +2405,9 @@ impl Port {
                     "/params/frameId"
                 };
                 let frame = field(res, path)?;
-                if frame != root && dialog_frame != Some(frame) {
+                // A frame that moves to its own process can say so after it opened a dialog.
+                let gone = res["params"]["reason"] != "swap";
+                if frame != root && !(gone && dialog_frame == Some(frame)) {
                     return Ok(None);
                 }
             }
@@ -2410,7 +2491,13 @@ impl Port {
         let Transport::Pipe { writer, .. } = &mut self.transport else {
             return Err(Fault::refuse("owned_browser_required"));
         };
-        writer.records(&self.gpu_suffix, records)?;
+        let sent = writer.records(&self.gpu_suffix, records);
+        if matches!(&sent, Err(fault) if fault.code == "child_deadline") {
+            // Nobody has seen these requests, and the pipe is whole.
+            self.seq -= records.len() as u64;
+            self.valid = true;
+        }
+        sent?;
         self.gpu_suffix.clear();
         Ok(())
     }
@@ -2533,7 +2620,7 @@ impl Port {
                     let pending = (0..N)
                         .filter(|&i| results[i].is_null())
                         .map(|i| (first + i as u64, page_bound[i].then(|| session.to_owned())));
-                    self.cut_read(&fault, first, page, pending);
+                    self.cut_read(&fault, Some((first, page)), pending);
                 }
                 trace_fault(fault, false)
             })?;
@@ -2545,8 +2632,8 @@ impl Port {
             if matches!(interrupted, Some(InterruptedReply::Gpu)) {
                 continue;
             }
-            count += usize::from(!network_event(&reply));
-            if reply.get("id").is_none() {
+            count += usize::from(!event(&reply));
+            if event(&reply) {
                 self.receive_event(field(&reply, "/method")?, &reply)?;
                 let interruption = if self.session.as_deref() != Some(session) {
                     Some("stale_target")
@@ -2651,8 +2738,8 @@ impl Port {
                 if matches!(interrupted, Some(InterruptedReply::Gpu)) {
                     continue;
                 }
-                count += usize::from(!network_event(&reply));
-                if reply.get("id").is_none() {
+                count += usize::from(!event(&reply));
+                if event(&reply) {
                     self.receive_event(field(&reply, "/method")?, &reply)?;
                 } else {
                     require(interrupted.is_some(), "foreign_or_failed_reply")?;
@@ -2706,10 +2793,10 @@ impl Port {
             .as_ref()
             .filter(|_| method == "Page.handleJavaScriptDialog")
             .map(|dialog| dialog.serial);
-        if self.gpu_suffix.is_empty() {
-            self.transport.send(req.to_string())?;
-        } else {
+        if matches!(self.transport, Transport::Pipe { .. }) {
             self.write_pipe_requests(&[req.to_string()])?;
+        } else {
+            self.transport.send(req.to_string())?;
         }
         self.send_gpu_probe(probe);
         let mut detached = false;
@@ -2723,9 +2810,11 @@ impl Port {
             let message = match grace {
                 Some(until) => self.transport.receive_idle(until, self.owned)?,
                 None => Some(self.transport.receive(self.owned).inspect_err(|fault| {
-                    if resumable(method) && (session.is_none() || session == page.0.as_deref()) {
+                    if resumable(method) {
                         let pending = (self.seq, session.map(str::to_owned));
-                        self.cut_read(fault, self.seq, page.clone(), std::iter::once(pending));
+                        let cut = session.is_none() || session == page.0.as_deref();
+                        let cut = cut.then(|| (self.seq, page.clone()));
+                        self.cut_read(fault, cut, std::iter::once(pending));
                     }
                 })?),
             };
@@ -2749,8 +2838,8 @@ impl Port {
             if matches!(interrupted, Some(InterruptedReply::Gpu)) {
                 continue;
             }
-            count += usize::from(!network_event(&res));
-            if res.get("id").is_none() {
+            count += usize::from(!event(&res));
+            if event(&res) {
                 let event = field(&res, "/method")?;
                 if event == "Target.detachedFromTarget" && res.get("sessionId").is_none() {
                     let id = res["params"]["sessionId"].as_str();
@@ -3729,6 +3818,11 @@ impl BrowserField {
         [(left + right) / 2, (top + bottom) / 2]
     }
 
+    fn viewport_origin(&self) -> [i64; 2] {
+        let [x, y] = self.center();
+        [x - self.point[0], y - self.point[1]]
+    }
+
     pub(crate) fn bounds(&self) -> x11::SurfaceRect {
         let b = &self.row["box"];
         let coord = |i: usize| b[i].as_i64().expect("projected field box");
@@ -4056,6 +4150,31 @@ const INSERT_ROOM: Duration = Duration::from_millis(250);
 // Page-side helpers of the field, inventory and pointer reads. They run in the
 // isolated world, where the page cannot replace them. A control can sit in an
 // open shadow root, take slotted children, or be drawn again as another node.
+// Check geometry and Chrome's hit stack in the same renderer turn.
+macro_rules! covering_node {
+    () => {
+        r#"
+        const coveringNode = (node,x,y,ww,wh,box,origin) => {
+            if (!node.isConnected || node.ownerDocument !== document) return null;
+            const view = visualViewport, dx = Math.floor((ww-innerWidth)/2), dy = wh-innerHeight-dx;
+            if (view.scale!==1 || view.offsetLeft!==0 || view.offsetTop!==0 ||
+                dx!==origin[0] || dy!==origin[1]) return null;
+            const r = node.getBoundingClientRect();
+            const l = Math.ceil(Math.max(0,r.left)+dx), t = Math.ceil(Math.max(0,r.top)+dy);
+            const live = [l,t,Math.floor(Math.min(view.width,r.right)+dx)-l,
+                Math.floor(Math.min(view.height,r.bottom)+dy)-t];
+            if (!live.every((n,i)=>n===box[i])) return null;
+            const owns = hit => {
+                for (let n=hit; n; n=up(n)) if (n===node || n instanceof HTMLLabelElement && n.control===node) return true;
+                return !!hit && slotted(node,hit,x,y);
+            };
+            const hit = at(document,x,y);
+            return hit && !owns(hit) && node.getRootNode().elementsFromPoint(x,y).some(owns) ? hit : null;
+        };
+        "#
+    };
+}
+
 macro_rules! composed {
     () => {
         r#"
@@ -5916,6 +6035,8 @@ pub(crate) struct ProfilePort {
     context: Option<String>,
     need_path: bool,
     owned_target: Option<String>,
+    /// A person used the browser, so its tabs are counted again.
+    recount: bool,
     owned_domains_ready: bool,
     lifecycle_events: bool,
     pending_doc: Option<(OwnedDocument, Option<u64>)>,
@@ -5933,6 +6054,12 @@ pub(crate) struct ProfilePort {
     deferred_c1: Option<String>,
     scope: Option<FieldScope>,
     published: Option<Published>,
+    covered_targets: Vec<String>,
+    raster_probe: Option<(String, OwnedDocument, BrowserField, [i64; 2])>,
+    raster_coverage: Option<Value>,
+    run_cover_origin: Option<(String, Vec<BrowserField>)>,
+    run_cover_answer: Option<(OwnedDocument, Value)>,
+    run_coverage: Option<Value>,
     /// Session and world where an insertion guard may still be listening.
     armed_insert: Option<(String, i64)>,
     wait: Option<page_wait::Baseline>,
@@ -6213,6 +6340,7 @@ impl ProfilePort {
             context: None,
             need_path: false,
             owned_target: None,
+            recount: false,
             owned_domains_ready: false,
             lifecycle_events: false,
             pending_doc: None,
@@ -6230,6 +6358,12 @@ impl ProfilePort {
             deferred_c1: None,
             scope: None,
             published: None,
+            covered_targets: Vec::new(),
+            raster_probe: None,
+            raster_coverage: None,
+            run_cover_origin: None,
+            run_cover_answer: None,
+            run_coverage: None,
             armed_insert: None,
             wait: None,
             frames: Value::Null,
@@ -6347,7 +6481,9 @@ impl ProfilePort {
         p.recheck()
     }
 
-    fn visible(&mut self, target: &str) -> Result<bool> {
+    /// Whether this is the tab in front. Another tab has `wait` to answer. A late one
+    /// says `None`. It keeps its attachment and is asked again once it has answered.
+    fn visible(&mut self, target: &str, wait: Duration) -> Result<Option<bool>> {
         if self.owned_target.as_deref() == Some(target)
             && self.owned_domains_ready
             && self.port.session.is_some()
@@ -6361,14 +6497,23 @@ impl ProfilePort {
             )?;
             require(self.port.generation == root.generation, "rotated_document")?;
             return match field(&evaluation, "/result/value")? {
-                "visible" => Ok(true),
-                "hidden" => Ok(false),
+                "visible" => Ok(Some(true)),
+                "hidden" => Ok(Some(false)),
                 _ => Err(Fault::refuse("window_profile_unproved")),
             };
         }
-        let session = self.port.attach_page(target)?;
-        let mut call = |method, params| self.port.session_rpc(method, params, Some(&session));
+        let session = match self.port.late.get(target) {
+            Some(session) => session.clone(),
+            None => self.port.attach_page(target)?,
+        };
+        self.port.late.insert(target.to_owned(), session.clone());
+        let end = self.port.transport.end();
+        self.port.transport.deadline(end.min(Instant::now() + wait));
         let result = (|| {
+            let gone = |port: &Port| !port.late.contains_key(target);
+            self.port.drain(|port| gone(port) || !port.owes(&session))?;
+            require(!gone(&self.port), "stale_target")?;
+            let mut call = |method, params| self.port.session_rpc(method, params, Some(&session));
             let tree = call("Page.getFrameTree", json!({}))?;
             let frame = field(&tree, "/frameTree/frame/id")?;
             let world = call(
@@ -6384,13 +6529,19 @@ impl ProfilePort {
                 "returnByValue":true,"throwOnSideEffect":true}),
             )?;
             match field(&evaluation, "/result/value")? {
-                "visible" => Ok(true),
-                "hidden" => Ok(false),
+                "visible" => Ok(Some(true)),
+                "hidden" => Ok(Some(false)),
                 _ => Err(Fault::refuse("window_profile_unproved")),
             }
         })();
+        self.port.transport.deadline(end);
+        let late = self.port.owes(&session) || result.as_ref().is_err_and(timed_out);
+        if self.port.valid && self.port.owned && late && self.port.late.contains_key(target) {
+            return Ok(None);
+        }
+        self.port.late.remove(target);
         if self.port.valid && !matches!(&result, Err(error) if error.code == "stale_target") {
-            self.port.detach_page(&session)?;
+            self.port.detach_page(&session, Some(target))?;
         }
         result
     }
@@ -6414,7 +6565,11 @@ impl ProfilePort {
         let sole = pages.len() == 1;
         for page in pages {
             require(page.get("subtype").is_none(), "window_profile_unproved")?;
-            if sole || self.visible(field(&page, "/targetId")?)? {
+            let mut wait = self.port.transport.end() - Instant::now();
+            if self.port.owned && selected.is_some() {
+                wait = TAB_WAIT.min(wait / 4);
+            }
+            if sole || self.visible(field(&page, "/targetId")?, wait)? == Some(true) {
                 require(selected.is_none(), "ambiguous_window")?;
                 selected = Some((id, page));
             }
@@ -6426,11 +6581,44 @@ impl ProfilePort {
         Ok((window, page))
     }
 
+    /// Take the tabs as a person leaves them, also those that no tab of the session opened.
+    pub(crate) fn recount_tabs(&mut self) {
+        self.recount = true;
+    }
+
+    fn adopt_tabs(&mut self, rows: &[Value]) -> Result<()> {
+        let mut found = Vec::new();
+        for row in rows {
+            let tabs = self.port.tabs.as_ref().expect("owned tab inventory");
+            if tabs.in_context(row) {
+                let id = field(row, "/targetId")?;
+                let window = self.port.read_query(ReadQuery::Window(id))?["windowId"].as_i64();
+                found.push((id.to_owned(), window));
+            }
+        }
+        let tabs = self.port.tabs.as_mut().expect("owned tab inventory");
+        let stays = found.iter().any(|(_, window)| *window == Some(tabs.window));
+        if !stays && let Some((_, Some(window))) = found.first() {
+            tabs.window = *window;
+        }
+        let ours = found.into_iter().filter(|(_, at)| *at == Some(tabs.window));
+        tabs.targets = ours
+            .map(|(id, _)| OwnedTab { id, selected: true })
+            .collect();
+        tabs.births.clear();
+        self.logical = Some(tabs.window);
+        self.recount = false;
+        Ok(())
+    }
+
     fn sample_owned_tabs(&mut self) -> Result<(i64, Value)> {
         let list = self.port.read_query(ReadQuery::Targets)?;
         let rows = list["targetInfos"]
             .as_array()
             .ok_or_else(|| Fault::refuse("invalid_target_list"))?;
+        if self.recount {
+            self.adopt_tabs(rows)?;
+        }
         self.port.framed = rows.iter().any(remote_frame);
         let tabs = self.port.tabs.as_mut().expect("owned tab inventory");
         let window = tabs.window;
@@ -6461,25 +6649,50 @@ impl ProfilePort {
                 pages.push((id, row));
             }
         }
-        let mut visibility = Vec::new();
-        for (id, row) in pages {
-            if !self.port.tabs.as_ref().unwrap().contains(&id) {
-                continue;
+        // A window shows one tab. Once the front one is known, a late answer changes
+        // nothing. Until then the late tabs are asked again while there is time.
+        let mut seen = vec![None; pages.len()];
+        let mut order: Vec<_> = (0..pages.len()).collect();
+        order.sort_by_key(|&i| self.owned_target.as_ref() != Some(&pages[i].0));
+        let mut wait = TAB_WAIT;
+        loop {
+            let mut late = false;
+            for &i in &order {
+                let id = &pages[i].0;
+                if seen[i].is_some() || !self.port.tabs.as_ref().unwrap().contains(id) {
+                    continue;
+                }
+                let mut wait = wait;
+                if seen.contains(&Some(true)) {
+                    let owes = |session: &String| self.port.owes(session);
+                    wait = if self.port.late.get(id).is_some_and(owes) {
+                        Duration::ZERO
+                    } else {
+                        wait.min((self.port.transport.end() - Instant::now()) / 4)
+                    };
+                }
+                let result = self.visible(id, wait);
+                if self.port.valid && !self.port.tabs.as_ref().unwrap().contains(id) {
+                    continue;
+                }
+                seen[i] = result?;
+                late |= seen[i].is_none();
             }
-            let result = self.visible(&id);
-            if self.port.valid && !self.port.tabs.as_ref().unwrap().contains(&id) {
-                continue;
+            if !late || seen.contains(&Some(true)) || self.port.transport.live().is_err() {
+                break;
             }
-            visibility.push((id, row, result?));
+            wait *= 2;
         }
         let tabs = self.port.tabs.as_ref().unwrap();
         let mut selected = None;
         let mut view = Vec::new();
         let mut destinations = Vec::new();
-        for (id, row, active) in visibility
+        for ((id, row), seen) in pages
             .into_iter()
-            .filter(|(id, _, _)| tabs.contains(id))
+            .zip(seen)
+            .filter(|((id, _), _)| tabs.contains(id))
         {
+            let active = seen == Some(true);
             if active {
                 require(selected.is_none(), "rotated_document")?;
                 selected = Some(row.clone());
@@ -6958,8 +7171,10 @@ impl ProfilePort {
             "stale_browser_target",
         )?;
         if let Some(root) = &self.port.root_frame {
+            // The session of this page reported the dialog. Its frame can be newer than
+            // the last look, or live in another process that no frame tree lists.
             require(
-                frame == root && dialog.url == page_url,
+                frame != root || dialog.url == page_url,
                 "stale_browser_target",
             )?;
         } else {
@@ -7048,6 +7263,7 @@ impl ProfilePort {
     ) -> Result<OwnedDocument> {
         // A pixel step takes its next frame only after it was sent.
         self.run_step = None;
+        self.port.catch_up()?;
         if self.port.dialog.is_none() {
             match self.owned_document(surface.0, surface.1, surface.2) {
                 Err(error) if error.code == "js_dialog_open" => {}
@@ -7142,18 +7358,14 @@ impl ProfilePort {
         if !check_document && !check_canvas {
             return readiness;
         }
-        let barrier = self.port.paint_barrier_world == Some(paint_world);
-        // A matching head stylesheet can block rendering while the document
-        // is already interactive. Paint Timing alone is asynchronous and
-        // its absence cannot establish that barrier. Active barriers are
-        // checked first, so a held stylesheet stays pending whatever the body
-        // holds. Once a witnessed barrier clears, its clearance precedes the
-        // first paint by a frame or more, so the document stays pending until
-        // Paint Timing reports it unless the body is positively empty.
+        // Paint Timing reports pixels independently of DOM readiness. A
+        // matching stylesheet can hold rendering even while the document is
+        // interactive, and an application shell can finish loading before it
+        // adds anything to render.
         let sample = self.port.evaluate_in(
             doc.world,
             &format!(
-                r#"((checkDocument, barrier, checkCanvas) => {{
+                r#"((checkDocument, checkCanvas) => {{
                 const documentPaint = () => {{
                     if (!PerformanceObserver.supportedEntryTypes.includes("paint"))
                         return null;
@@ -7179,13 +7391,15 @@ impl ProfilePort {
                                 return "pending";
                         }}
                     }}
-                    if (barrier && document.documentElement instanceof HTMLHtmlElement) {{
+                    if (document.documentElement instanceof HTMLHtmlElement) {{
                         const body = document.body;
                         if (!body) return "pending";
-                        const inert = ["SCRIPT", "STYLE", "TEMPLATE", "NOSCRIPT", "LINK", "META"];
+                        const inert = ["STYLE", "TEMPLATE", "NOSCRIPT", "LINK", "META"];
                         for (const node of body.childNodes) {{
                             if (node.nodeType === Node.TEXT_NODE ? node.data.trim().length > 0 :
-                                node.nodeType === Node.ELEMENT_NODE && !inert.includes(node.tagName))
+                                node.nodeType === Node.ELEMENT_NODE && !inert.includes(node.tagName) &&
+                                (node.tagName !== "SCRIPT" || !node.type ||
+                                 /^(module|(?:text|application)\/(?:java|ecma)script)$/i.test(node.type.trim())))
                                 return "pending";
                         }}
                     }}
@@ -7242,7 +7456,7 @@ impl ProfilePort {
                     try {{ canvas = canvasPaint(); }} catch {{ /* Keep the document witness. */ }}
                 }}
                 return {{document: documentState, canvas}};
-            }})({check_document}, {barrier}, {check_canvas})"#
+            }})({check_document}, {check_canvas})"#
             ),
         );
         let Ok(sample) = sample else { return readiness };
@@ -7257,14 +7471,8 @@ impl ProfilePort {
             return readiness;
         };
         match sample["document"].as_str() {
-            Some("painted") => {
-                world.first_paint_seen = true;
-                self.port.paint_barrier_world = None;
-            }
-            Some("pending") => {
-                self.port.paint_barrier_world = Some(paint_world);
-                readiness.document_pending = true;
-            }
+            Some("painted") => world.first_paint_seen = true,
+            Some("pending") => readiness.document_pending = true,
             _ => {}
         }
         let canvas = &sample["canvas"];
@@ -7575,6 +7783,7 @@ impl ProfilePort {
         w: &x11::Witness,
     ) -> Result<OwnedDocument> {
         require(!self.external, "owned_browser_required")?;
+        self.port.catch_up()?;
         self.port.require_clear_dialog()?;
         p.recheck()?;
         p.confirm(x, w, true)?;
@@ -7634,14 +7843,14 @@ impl ProfilePort {
                 // The page that opened this tab cannot be asked afterwards.
                 self.clicked();
             }
-            self.owned_target = None;
+            let left = self.owned_target.take();
             self.owned_domains_ready = false;
             self.lifecycle_events = false;
             self.port.clear_owned_world();
             if let Some(session) = self.port.session.take() {
                 self.port.root_frame = None;
                 self.port.dialog = None;
-                self.port.detach_page(&session)?;
+                self.port.detach_page(&session, left.as_deref())?;
             }
             let bound = self.port.bind_target(target, false);
             if bound.is_ok()
@@ -7656,7 +7865,6 @@ impl ProfilePort {
         if !self.owned_domains_ready {
             self.port.call("DOM.enable", json!({}))?;
             self.port.call("Accessibility.enable", json!({}))?;
-            self.port.call("Runtime.enable", json!({}))?;
             let lifecycle = self
                 .port
                 .call("Page.setLifecycleEventsEnabled", json!({"enabled":true}));
@@ -7806,6 +8014,15 @@ impl ProfilePort {
             "tab_url":offer.navigate,
             "tab_selected":doc.tab_selected,
         });
+        if doc.tab_selected && !self.covered_targets.is_empty() {
+            projection["covered_targets"] = json!(self.covered_targets);
+        }
+        if let Some(coverage) = &self.raster_coverage {
+            projection["raster_coverage"] = coverage.clone();
+        }
+        if let Some(coverage) = &self.run_coverage {
+            projection["run_coverage"] = coverage.clone();
+        }
         if doc.tab_selected && self.port.view.zoomed {
             projection["page_zoom"] = json!(true);
         }
@@ -8163,20 +8380,6 @@ impl ProfilePort {
         view
     }
 
-    pub(crate) fn chrome_content_top(
-        &mut self,
-        doc: &OwnedDocument,
-        w: &x11::Witness,
-    ) -> Result<Option<u16>> {
-        match self.owned_viewport(doc, w) {
-            Ok((_, _, _, top)) => Ok(Some(top.floor() as u16)),
-            Err(error) if matches!(error.code.as_str(), "page_zoom" | "invalid_viewport") => {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     /// Resolve a published control in a fresh projection, as `current_control`
     /// does. The fused single-textbox scope proves only its own backend node at
     /// the published point. When the page replaced that node the scope is
@@ -8193,10 +8396,11 @@ impl ProfilePort {
         let scoped = self.scope.is_some();
         let mut current = match self.owned_fields(doc, w, frame_id, sequence) {
             Err(error) if scoped && error.code == "stale_browser_target" => {
-                self.owned_fields(doc, w, frame_id, sequence)?
+                self.owned_fields(doc, w, frame_id, sequence)
             }
-            current => current?,
-        };
+            current => current,
+        }
+        .map_err(|error| self.covered_fault(doc, w, published, published.point, error))?;
         for _ in 1..REDRAWS {
             // Between two nodes of a redraw the control has none.
             require(!self.port.view.zoomed, "page_zoom")?;
@@ -8209,10 +8413,12 @@ impl ProfilePort {
             current = self.owned_fields(doc, w, frame_id, sequence)?;
         }
         require(!self.port.view.zoomed, "page_zoom")?;
-        current_control(published, &current).map(|(field, replaced)| {
-            let redrawn = self.live_node(field.node.backend) != field.node.backend;
-            (field.clone(), replaced || redrawn)
-        })
+        current_control(published, &current)
+            .map(|(field, replaced)| {
+                let redrawn = self.live_node(field.node.backend) != field.node.backend;
+                (field.clone(), replaced || redrawn)
+            })
+            .map_err(|error| self.covered_fault(doc, w, published, published.point, error))
     }
 
     /// The node that draws a published control now.
@@ -8271,11 +8477,61 @@ impl ProfilePort {
         frame_id: &str,
         sequence: u64,
     ) -> Result<Vec<BrowserField>> {
-        self.owned_field_projection(doc, w, frame_id, sequence)
+        self.field_projection(doc, w, frame_id, sequence)
             .map(|(fields, _)| fields)
     }
 
     pub(crate) fn owned_field_projection(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        frame_id: &str,
+        sequence: u64,
+    ) -> Result<(Vec<BrowserField>, bool)> {
+        self.covered_targets.clear();
+        self.raster_coverage = None;
+        self.run_coverage = self
+            .run_cover_answer
+            .take()
+            .filter(|(original, _)| original == doc)
+            .map(|(_, coverage)| coverage);
+        let probe = self.raster_probe.take();
+        let issued = probe.as_ref().and_then(|(frame, _, _, _)| {
+            self.published
+                .as_ref()
+                .filter(|at| at.frame == *frame)
+                .map(|at| at.fields.clone())
+        });
+        let (fields, truncated) = self.field_projection(doc, w, frame_id, sequence)?;
+        if let Some((frame, original, field, point)) = probe
+            && original == *doc
+            && frame != frame_id
+            && let Ok(Some(coverage)) = self.cover_at(doc, w, &field, point, issued.as_deref())
+        {
+            let [cx, cy] = field.center();
+            self.raster_coverage = Some(json!({
+                "publication":frame, "point":[point[0] + cx - field.point[0], point[1] + cy - field.point[1]],
+                "covering":coverage
+            }));
+        }
+        // Ordinary hits have one branch and need no per-node renderer reads.
+        let points: Vec<_> = fields.iter().map(|field| field.point).collect();
+        if !points.is_empty() && let Ok(overlaps) = self.port.evaluate_in(doc.world, &format!(
+            "({}).map(([x,y])=>{{const [hit,...below]=document.elementsFromPoint(x,y);return !!hit && (!!hit.shadowRoot || below.some(n=>!!n.shadowRoot || !n.contains(hit)));}})",
+            json!(points)
+        )) {
+            for (index, field) in fields.iter().enumerate() {
+                if overlaps["result"]["value"][index] == true
+                    && self.cover_at(doc, w, field, field.point, None).is_ok_and(|hit| hit.is_some())
+                {
+                    self.covered_targets.push(field.row["id"].as_str().unwrap_or_default().into());
+                }
+            }
+        }
+        Ok((fields, truncated))
+    }
+
+    fn field_projection(
         &mut self,
         doc: &OwnedDocument,
         w: &x11::Witness,
@@ -8784,14 +9040,16 @@ impl ProfilePort {
         motion: impl FnOnce() -> Result<x11::HoverMotion>,
     ) -> Result<()> {
         control.refuse_inert()?;
-        let motion = self.begin_hover(doc, w, control, None, |_| motion())?;
-        self.finish_hover(control, motion, None)
+        self.begin_hover(doc, w, control, None, |_| motion())
+            .and_then(|motion| self.finish_hover(control, motion, None))
+            .map_err(|error| self.covered_fault(doc, w, control, control.point, error))
     }
 
     // Arm the witness of the coming pointer motion. Returns its promise.
     fn arm_hover(
         &mut self,
         doc: &OwnedDocument,
+        w: &x11::Witness,
         control: &BrowserField,
         screen: [i64; 2],
         window: Option<&StepWindow<'_>>,
@@ -8813,8 +9071,10 @@ impl ProfilePort {
         let armed = self.port.call("Runtime.callFunctionOn", json!({
             "objectId":id, "objectGroup":"standpoint-owned-control",
             "arguments":[{"value":x},{"value":y},{"value":timeout},{"value":window.is_some()},
-                         {"value":screen[0]},{"value":screen[1]}],
-            "functionDeclaration":concat!("function(x, y, timeout, run, sx, sy) {", composed!(), r#"
+                         {"value":screen[0]},{"value":screen[1]},{"value":[w.width,w.height]},
+                         {"value":control.row["box"]},{"value":control.viewport_origin()}],
+            "functionDeclaration":concat!("function(x, y, timeout, run, sx, sy, [ww,wh], box, origin) {",
+                composed!(), covering_node!(), r#"
                 if (!this.isConnected || this.ownerDocument !== document) return null;
                 // A page overlay raised by the parked pointer, such as a
                 // link preview card, may cover the point until the pointer
@@ -8831,7 +9091,7 @@ impl ProfilePort {
                 let node = this;
                 let landed = false, wrongPoint = false;
                 const sample = new Promise(resolve => {
-                    let frame, previous;
+                    let frame, previous, coveredSince;
                     const finish = value => {
                         removeEventListener("pointermove", moved, true);
                         cancelAnimationFrame(frame);
@@ -8849,6 +9109,7 @@ impl ProfilePort {
                             if (clientX !== x || clientY !== y || screenX !== sx || screenY !== sy) {
                                 cancelAnimationFrame(frame);
                                 previous = null;
+                                coveredSince = null;
                                 landed = false;
                                 wrongPoint = true;
                                 return;
@@ -8856,7 +9117,8 @@ impl ProfilePort {
                             if (landed) return;
                             landed = true;
                         }
-                        const sample = () => {
+                        coveredSince = performance.now();
+                        const sample = now => {
                             if (!run && !node.isConnected) {
                                 node = heir(x, y, drawn, true) ?? node;
                                 previous = null;
@@ -8876,13 +9138,23 @@ impl ProfilePort {
                                 finish({clientX, clientY, screenX, screenY});
                                 return;
                             }
+                            // A tooltip can clear after landing. A persistent page cover
+                            // need not wait for the full hover deadline.
+                            if (!hit && coveringNode(this,x,y,ww,wh,box,origin)) {
+                                coveredSince ??= now;
+                                if (now - coveredSince >= 120) {
+                                    finish({covered:true});
+                                    return;
+                                }
+                            } else coveredSince = null;
                             previous = hit ? rect : null;
                             frame = requestAnimationFrame(sample);
                         };
                         frame = requestAnimationFrame(sample);
                     };
                     const timer = setTimeout(() => {
-                        finish(!run && !landed ? {timeout: wrongPoint ? "point" : "motion"} : null);
+                        const miss = !run && !landed ? {timeout: wrongPoint ? "point" : "motion"} : null;
+                        finish(miss ?? (coveringNode(this,x,y,ww,wh,box,origin) ? {covered:true} : null));
                     }, timeout);
                     addEventListener("pointermove", moved, true);
                 });
@@ -8932,7 +9204,7 @@ impl ProfilePort {
         let result = (|| {
             let mut redraws = 0;
             let promise = loop {
-                match self.arm_hover(doc, control, screen, window.as_deref()) {
+                match self.arm_hover(doc, w, control, screen, window.as_deref()) {
                     // Nothing moved yet. The page redrew the control after the
                     // projection, so arm on the node that draws it now.
                     Err(_)
@@ -9082,6 +9354,15 @@ impl ProfilePort {
                 "stale_browser_target",
             )
             .map_err(|fault| click_fault("pre_hover_stability", fault))?;
+            if sample["covered"] == true {
+                if self.run_cover_origin.is_some() {
+                    return Err(click_fault("pre_hover_stability", Fault::refuse("covered")));
+                }
+                return Err(Fault {
+                    detail: json!({"targets":[]}).to_string(),
+                    ..Fault::refuse("covered")
+                });
+            }
             match sample["timeout"].as_str() {
                 Some("motion") => {
                     return Err(click_fault(
@@ -10988,6 +11269,211 @@ impl ProfilePort {
             .collect())
     }
 
+    pub(crate) fn begin_run_cover(&mut self, frame: &str, issued: Vec<BrowserField>) {
+        self.run_cover_origin = Some((frame.into(), issued));
+        self.run_cover_answer = None;
+    }
+
+    pub(crate) fn end_run_cover(&mut self) {
+        self.run_cover_origin = None;
+    }
+
+    pub(crate) fn covered_at_position(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        field: &BrowserField,
+        [x, y]: [i64; 2],
+        error: Fault,
+    ) -> Fault {
+        let [cx, cy] = field.center();
+        self.covered_fault(
+            doc,
+            w,
+            field,
+            [x - cx + field.point[0], y - cy + field.point[1]],
+            error,
+        )
+    }
+
+    fn covered_fault(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        field: &BrowserField,
+        point: [i64; 2],
+        error: Fault,
+    ) -> Fault {
+        if !matches!(
+            error.code.as_str(),
+            "stale_browser_target" | "stale_region" | "covered"
+        ) {
+            return error;
+        }
+        let run = self.run_cover_origin.clone();
+        let issued = run
+            .as_ref()
+            .map(|(_, fields)| fields.clone())
+            .or_else(|| self.published.as_ref().map(|at| at.fields.clone()))
+            .unwrap_or_default();
+        let Some(original) = issued
+            .iter()
+            .find(|old| old.backend() == field.backend() && old.bounds() == field.bounds())
+        else {
+            return error;
+        };
+        let Ok(Some(covering)) = self.cover_at(doc, w, original, point, Some(&issued)) else {
+            return error;
+        };
+        if let Some((frame, _)) = run {
+            self.run_cover_answer = Some((
+                doc.clone(),
+                json!({"publication":frame, "covering":covering}),
+            ));
+            let mut covered = Fault::refuse("covered");
+            if let Some(
+                phase @ ("_pre_hover_stability" | "_pre_hover_point" | "_pre_hover_motion_timeout"),
+            ) = error.detail.strip_prefix(&error.code)
+            {
+                covered.detail = format!("covered{phase}");
+            }
+            return covered;
+        }
+        Fault {
+            detail: covering.to_string(),
+            ..Fault::refuse("covered")
+        }
+    }
+
+    /// Qualify the original node and point independently of any painted overlay.
+    fn cover_at(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        field: &BrowserField,
+        point: [i64; 2],
+        issued: Option<&[BrowserField]>,
+    ) -> Result<Option<Value>> {
+        if self.live_node(field.backend()) != field.backend()
+            || self.port.generation != doc.root.generation
+            || !self.port.valid
+        {
+            return Ok(None);
+        }
+        let group = "standpoint-owned-cover";
+        let result = (|| {
+            let id = self.resolve_control_in(doc, field.backend(), group)?;
+            let mut arguments = vec![
+                json!({"value":point}),
+                json!({"value":[w.width,w.height]}),
+                json!({"value":field.row["box"]}),
+                json!({"value":field.viewport_origin()}),
+                json!({"value":issued.is_some()}),
+            ];
+            let mut ids = Vec::new();
+            for other in issued
+                .into_iter()
+                .flatten()
+                .filter(|other| other.backend() != field.backend())
+            {
+                if let Some(target) = other.row["id"].as_str()
+                    && let Ok(object) = self.resolve_control_in(doc, other.backend(), group)
+                {
+                    arguments.push(json!({"objectId":object}));
+                    ids.push(target);
+                }
+            }
+            let reply = self.port.call("Runtime.callFunctionOn", json!({
+                "objectId":id, "objectGroup":group, "arguments":arguments,
+                "functionDeclaration":concat!("function ([x,y],[ww,wh],box,origin,detail,...controls) {",
+                    composed!(), covering_node!(), r#"
+                    const hit = coveringNode(this,x,y,ww,wh,box,origin);
+                    if (!detail) return !!hit;
+                    if (!hit) return null;
+                    const branch = node => {
+                        const path = [];
+                        for (let n=node; n; n=up(n)) path.push(n);
+                        return path;
+                    };
+                    const behind = new Set(branch(this));
+                    const ancestors = new Map();
+                    controls.forEach((control,i) => {
+                        if (!control.isConnected) return;
+                        for (const n of branch(control)) {
+                            if (behind.has(n)) break;
+                            if (!ancestors.has(n)) ancestors.set(n, []);
+                            ancestors.get(n).push(i);
+                        }
+                    });
+                    const exclusive = [];
+                    for (let n=hit; n && !behind.has(n) && n!==document.body &&
+                         n!==document.documentElement; n=up(n)) {
+                        exclusive.push(n);
+                    }
+                    exclusive.reverse();
+                    const candidates = exclusive.filter(n => n.matches(
+                        '[role], [aria-label], [aria-labelledby], dialog, header, footer, main, nav, aside, section, form, search,' +
+                        'a[href], button, input, select, textarea, summary, img, h1, h2, h3, h4, h5, h6'));
+                    const targets = [exclusive[0], ...candidates].map(n => ancestors.get(n) ?? []);
+                    return [JSON.stringify(targets), ...candidates];
+                }"#)
+            }))?;
+            if issued.is_none() {
+                return Ok((reply["result"]["value"] == true).then_some(Value::Null));
+            }
+            let Some(array) = reply["result"]["objectId"]
+                .as_str()
+                .filter(|_| reply["result"]["subtype"] == "array")
+            else {
+                return Ok(None);
+            };
+            let properties = self.port.call(
+                "Runtime.getProperties",
+                json!({"objectId":array,"ownProperties":true}),
+            )?;
+            let mut entries = list(&properties, "result")?
+                .iter()
+                .filter(|row| row["enumerable"] == true)
+                .map(|row| &row["value"]);
+            let indices = entries
+                .next()
+                .and_then(|entry| entry["value"].as_str())
+                .and_then(|targets| serde_json::from_str::<Vec<Vec<usize>>>(targets).ok())
+                .ok_or_else(invalid)?;
+            let (mut targets, enclosed) = indices.split_first().ok_or_else(invalid)?;
+            let mut covering = json!({});
+            for (entry, controls) in entries.zip(enclosed) {
+                let object = entry["objectId"].as_str().ok_or_else(invalid)?;
+                let ax = self.port.call(
+                    "Accessibility.getPartialAXTree",
+                    json!({"objectId":object,"fetchRelatives":false}),
+                )?;
+                let row = &ax["nodes"][0];
+                if row["ignored"] == false
+                    && let (Some(role), Some(name)) =
+                        (row["role"]["value"].as_str(), row["name"]["value"].as_str())
+                    && !name.trim().is_empty()
+                {
+                    covering["role"] = json!(role);
+                    covering["name"] = json!(name.chars().take(120).collect::<String>());
+                    if !controls.is_empty() {
+                        targets = controls;
+                    }
+                    break;
+                }
+            }
+            covering["targets"] = json!(
+                targets
+                    .iter()
+                    .filter_map(|&index| ids.get(index))
+                    .collect::<Vec<_>>()
+            );
+            Ok(Some(covering))
+        })();
+        let _ = self.port.release_objects(group);
+        result
+    }
+
     /// The hit at the point of a press, independent of hover paint.
     pub(crate) fn raster_hit(
         &mut self,
@@ -11003,10 +11489,30 @@ impl ProfilePort {
         if !(0.0..vw).contains(&x) || !(0.0..vh).contains(&y) {
             return Ok(None);
         }
-        let hit = self.port.read_query(ReadQuery::Hit([x as i64, y as i64]))?;
-        Ok(hit["backendNodeId"]
+        let point = [x as i64, y as i64];
+        let hit = self.port.read_query(ReadQuery::Hit(point))?;
+        let backend = hit["backendNodeId"]
             .as_i64()
-            .filter(|_| hit["frameId"] == doc.root.frame))
+            .filter(|_| hit["frameId"] == doc.root.frame);
+        self.raster_probe = None;
+        if let (Some(backend), Some(at)) = (
+            backend,
+            self.published.as_ref().filter(|at| at.document == *doc),
+        ) {
+            let mut candidates = at.fields.iter().filter(|field| {
+                let [cx, cy] = field.center();
+                field.covers(
+                    point[0] + cx - field.point[0],
+                    point[1] + cy - field.point[1],
+                )
+            });
+            if let (Some(field), None) = (candidates.next(), candidates.next())
+                && backend != self.live_node(field.backend())
+            {
+                self.raster_probe = Some((at.frame.clone(), doc.clone(), field.clone(), point));
+            }
+        }
+        Ok(backend)
     }
 
     pub(crate) fn arm_raster_press(
@@ -11457,7 +11963,7 @@ impl ProfilePort {
         FeedbackRegion::for_field(field, w, click)?;
         let published = field;
         self.service_deadline(Input::Browser.room());
-        crate::authority::timed("cdp", || {
+        let result = crate::authority::timed("cdp", || {
             self.bounded(window.deadline(), |this| {
                 if click {
                     surface.check_document(this, doc)?;
@@ -11567,6 +12073,13 @@ impl ProfilePort {
                     proof
                 }
             })
+        });
+        result.map_err(|error| {
+            if *attempted {
+                error
+            } else {
+                self.covered_fault(doc, w, published, published.point, error)
+            }
         })
     }
 
@@ -11721,6 +12234,15 @@ impl ProfilePort {
                         && self.rebind(doc, surface.witness(), field, click)? =>
                 {
                     redraws += 1;
+                }
+                Err(error) if !*delivery.attempted => {
+                    return Err(self.covered_fault(
+                        doc,
+                        surface.witness(),
+                        field,
+                        field.point,
+                        error,
+                    ));
                 }
                 result => return result,
             }
@@ -12598,7 +13120,7 @@ impl ProfilePort {
             && let Some(sid) = self.port.session.take()
         {
             self.port.root_frame = None;
-            self.port.detach_page(&sid)?;
+            self.port.detach_page(&sid, None)?;
         }
         result
     }

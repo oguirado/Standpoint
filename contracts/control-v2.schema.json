@@ -233,12 +233,23 @@
         "limitations": {"type": "array", "items": {"type": "string", "minLength": 1}}
       }
     },
+    "HumanReturn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "seconds", "message"],
+      "properties": {
+        "reason": {"enum": ["returned", "viewer_closed"]},
+        "seconds": {"type": "integer", "minimum": 0},
+        "message": {"type": "string", "minLength": 1}
+      }
+    },
     "ObservationTextPage": {
       "description": "One page of a Browser container's rendered text. Joined in order, the pages are the text that sha256 and chars describe.",
       "type": "object",
       "additionalProperties": false,
       "required": ["schema", "observation_id", "frame_id", "text", "page", "pages", "chars", "sha256", "limitations"],
       "properties": {
+        "holder": {"const": "human"},
         "schema": {"const": "standpoint.observation.text-page/v1"},
         "observation_id": {"$ref": "#/$defs/Id"},
         "frame_id": {"$ref": "#/$defs/Id"},
@@ -705,6 +716,16 @@
       "then": {"required": ["launch_reason"]},
       "else": {"properties": {"reason": {"not": {"const": "not_captured"}}}, "not": {"required": ["launch_reason"]}}
     },
+    "BrowserCovering": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "role": {"type": "string"},
+        "name": {"type": "string"},
+        "targets": {"type": "array", "minItems": 1, "items": {"type": "string"}, "uniqueItems": true}
+      },
+      "dependentRequired": {"role": ["name"], "name": ["role"]}
+    },
     "ErrorDetail": {
       "type": "object",
       "unevaluatedProperties": false,
@@ -716,7 +737,10 @@
       },
       "oneOf": [
         {
-          "properties": {"stage": {"enum": ["browser_input", "browser_observe"]}},
+          "properties": {
+            "stage": {"enum": ["browser_input", "browser_observe"]},
+            "covering": {"$ref": "#/$defs/BrowserCovering"}
+          },
           "not": {"required": ["next_action"]}
         },
         {
@@ -937,7 +961,10 @@
         },
         "result": {
           "type": "object",
-          "properties": {"chosen": {"$ref": "#/$defs/ChosenAction"}, "observation": {
+          "properties": {"chosen": {"$ref": "#/$defs/ChosenAction"}, "human_return": {"$ref": "#/$defs/HumanReturn"},
+            "ready_view": {"description": "Recovery when the default first view could not be captured.",
+                           "const": "First view unavailable. Call standpoint_observe."},
+            "observation": {
             "description": "Context-free successor view. The reply-level context binds it.",
             "oneOf": [
               {"$ref": "observation-v1.schema.json#/$defs/NestedObservation"},

@@ -6,12 +6,15 @@ Standpoint provides MCP tools for isolated Linux application sessions. This pre-
 
 ## Quick start
 
+Open Terminal on Linux and paste this command from any folder.
+
 ```sh
-TAG=RELEASE_TAG  # Replace with a published tag that includes quick.sh.
-curl -fsSLo quick.sh "https://raw.githubusercontent.com/oguirado/Standpoint/$TAG/install/linux/quick.sh" &&
-  sh quick.sh --tag "$TAG"
+(quick=$(mktemp) && trap 'rm -f -- "$quick"' EXIT &&
+  curl -q -fsSL --proto '=https' --connect-timeout 5 --max-time 120 \
+    https://raw.githubusercontent.com/oguirado/Standpoint/HEAD/install/linux/quick.sh -o "$quick" && sh "$quick")
 ```
 
+Installed programs work right away, and web sessions require packaged Google Chrome because Standpoint does not drive Ubuntu's Firefox or Chromium.
 Add the printed entry to your MCP client and paste this request.
 
 > Open a new file in gedit, write one line, save it, read it back, and close the session.
@@ -22,11 +25,11 @@ Python owns session custody, MCP recovery and observations, including live-frame
 
 ## Support
 
-Version 0.0.43 lets agents use Chrome’s own lists, act on a close-up and send shorter steps in a bounded Run. Full installed exact-pair qualification is pending. [Release notes](CHANGELOG.md#0043--2026-12-23)
+Version 0.0.44 lets people take over a session in its window and return it to the agent, starts Programs through ordinary launchers, and keeps working on busy Browser pages. Full installed exact-pair qualification is pending. [Release notes](CHANGELOG.md#0044--2026-12-23)
 
 | Surface | Evidence |
 |---|---|
-| Owned Chrome and Program | Installed checks exercised fresh Chrome field input, private clone cleanup and gedit insertion and save. Fixtures cover Chrome autocomplete, stable click geometry, tabs, dialogs, history and refusals, plus Program targets, audited Terminal and LibreOffice launchers, Calc, visual keys and trusted `/usr/games` discovery. Real-account input remains open. |
+| Owned Chrome and Program | Installed checks exercised fresh Chrome field input, private clone cleanup and gedit insertion and save. Fixtures cover Chrome autocomplete, stable click geometry, tabs, dialogs, history and refusals, plus Program targets, launch scripts of any kind, Terminal, LibreOffice, Calc and visual keys. Real-account input remains open. |
 | MCP and session lifecycle | Installed discovery, explicit close and EOF cleanup. Fixtures cover capabilities, replay, raw/MCP parity, nested and opaque close contexts, short waits and rejoin, compact observations and OCR line boxes. Spanish audit OCR accuracy remains open. |
 | Prepared and saved VM consoles | Fixtures cover graphical guests, saved VNC/SPICE binding and replay, QEMU serial poweroff and Firecracker admission. The external adapted QEMU route saw `INPUT_UNCERTAIN` on Ctrl+D. Installed native guest qualification remains open. |
 | Release and install | Native bootstrap has installed plain-client gedit save and cleanup evidence. Linux `aarch64` uses signed release assets. Linux `x86_64` follows the hosted release qualification workflow. A passing `0.0.6` hosted smoke was reported and its receipt is absent. Live end-to-end use with a real AI client remains open. The abi3 release manifest pins NumPy and Pillow for CPython 3.12, 3.13 and 3.14 on both architectures. [Release qualification](docs/RUNBOOK.md#release-qualification) · [Measured install coverage](docs/AGENT_INSTALL.md#supported-cpython) |

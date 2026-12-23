@@ -501,15 +501,15 @@ enum Mode {
 }
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum FocusProgram {
+pub(crate) enum LegacyProgramFocus {
     Dialog,
     Main,
 }
 
-fn present_focus<'de, D: Deserializer<'de>>(
+fn present_legacy_focus<'de, D: Deserializer<'de>>(
     d: D,
-) -> std::result::Result<Option<FocusProgram>, D::Error> {
-    FocusProgram::deserialize(d).map(Some)
+) -> std::result::Result<Option<LegacyProgramFocus>, D::Error> {
+    LegacyProgramFocus::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -522,12 +522,13 @@ pub struct Proposal {
     pub frame: String,
     pub target: String,
     pub decision: Decision,
+    // Historical request bodies are still decoded and hashed for journal lookup.
     #[serde(
         default,
-        deserialize_with = "present_focus",
+        deserialize_with = "present_legacy_focus",
         skip_serializing_if = "Option::is_none"
     )]
-    pub(crate) focus_program: Option<FocusProgram>,
+    pub(crate) focus_program: Option<LegacyProgramFocus>,
 }
 pub fn mono_ns() -> u64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);

@@ -38,8 +38,8 @@ from standpoint.computer_use import (
 )
 from standpoint.control import LAUNCH_LIST, Outcome, PROPOSE, SESSION_OPEN
 from standpoint.coordinator import (
-    SerialVmActor, Settlement, _EVIDENCE_NAME, _TRANSPORT_DATABASE, _TRANSPORT_DB_FILES, _TRANSPORT_NAME,
-    _TRANSPORT_OWNER, _TRANSPORT_SHUTDOWN, _TransportJournal,
+    SerialVmActor, Settlement, TransportCoordinator, _EVIDENCE_NAME, _TRANSPORT_DATABASE, _TRANSPORT_DB_FILES,
+    _TRANSPORT_NAME, _TRANSPORT_OWNER, _TRANSPORT_SHUTDOWN, _TransportJournal,
 )
 from standpoint.effects import box_in_bounds, delivery_evidence
 from standpoint.goal_readback import ReadbackUnavailable
@@ -1279,6 +1279,26 @@ class _SessionViewer:
             raise first_error
 
 
+_WINDOW_REFUSALS = {
+    'runtime: {"errno":2,"kind":"not_found"}': "there is no such DISPLAY, or no file at XAUTHORITY",
+    "display_peer_mismatch": "another user's process serves this DISPLAY",
+    "invalid_authority": "XAUTHORITY is not a private file of yours with an entry for this DISPLAY",
+    "standpoint_display": "Standpoint made this DISPLAY for a session",
+}
+
+
+def _window_line(session, reason=None):
+    """Tell a person in one line where the window of a session is, or why there is none and what helps."""
+    command = f"`standpoint view {session[:6]}`"
+    if reason is None:
+        return f"This session is open in a window on the desktop. {command} opens it again."
+    reason, code = " ".join(reason.split()), reason.partition(":")[0]
+    if words := _WINDOW_REFUSALS.get(reason, _WINDOW_REFUSALS.get(code)):
+        reason = f"{words} ({code})"
+    return (f"No window: {reason.rstrip('.')}. Run {command} in a terminal of your desktop, "
+            "where DISPLAY and XAUTHORITY are its own.")
+
+
 class _DesktopWindow:
     """Show a session in a live window on the display of whoever started this command."""
 
@@ -1365,8 +1385,14 @@ def _view(wanted):
             return OK
     else:
         sessions = [row for row in sessions if row.id.startswith(wanted)]
-        require(len(sessions) == 1, f"{len(sessions)} live sessions match {wanted}")
-    _DesktopWindow().start(sessions[0], "front")
+        require(len(sessions) == 1, f"{len(sessions)} live sessions match {wanted}. "
+                "`standpoint view` lists the live sessions and their IDs.")
+    session, = sessions
+    try:
+        _DesktopWindow().start(session, "front")
+    except OPERATION_ERRORS as error:
+        raise WireError(_window_line(session.id, str(error))) from error
+    print(_window_line(session.id), file=sys.stderr)
     return OK
 
 
@@ -3206,7 +3232,7 @@ class _DynamicAllocation:
         self.runs, self.launch = runs, launch
         self.selected_release = selected_release
         self.show_viewer, self.viewer = show_viewer, None
-        self.desktop = desktop
+        self.desktop, self.window_line = desktop, None
         suffix = b64encode(uuid4().bytes, altchars=b"-_").decode("ascii").rstrip("=")
         self.run_id = f"s{suffix}"
         self.run = runs / self.run_id
@@ -3337,13 +3363,15 @@ class _DynamicAllocation:
         receipt = {"backend": "x11", "native_wayland": "wayland_unsupported"}
         try:
             receipt.update(self.viewer.start(self))
-        except OPERATION_ERRORS as error:
-            reason = str(error) if self.desktop else "viewer_startup_unproved"
+        except Exception as error:  # The session goes on without its viewer, whatever went wrong.
+            reason = str(error) or type(error).__name__ if self.desktop else "viewer_startup_unproved"
             receipt.update(status="unavailable", reason=getattr(error, "code", None) or reason)
             try:
                 self._close_viewer()
             except OPERATION_ERRORS:
                 self.receipt["viewer_removed"] = False
+        if self.desktop:
+            self.window_line = _window_line(self.binding["session"], receipt.get("reason"))
         self.resources["viewer"] = receipt
         _publish_output(self.run / "viewer.json", receipt, self.run_fd, self.receipt, "viewer_output_error")
 
@@ -3960,11 +3988,11 @@ class _PreparedVmAllocation(_DynamicAllocation):
 
 
 class _PreparedVmActor(SerialVmActor):
-    def _observe(self, request, retained=None):
+    def _observe(self, request, retained=None, *, human=False):
         if self._serial() is not None:
-            return super()._observe(request, retained)
+            return super()._observe(request, retained, human=human)
         try:
-            result = super()._observe(request, retained)
+            result = super()._observe(request, retained, human=human)
         except OPERATION_ERRORS as error:
             reason = getattr(error, "code", "guest_frame_unproved")
             code = "VM_IDENTITY_UNPROVED" if reason == "vm_identity_unproved" else "VIEWER_NOT_READY"
@@ -3983,7 +4011,7 @@ class _PreparedVmActor(SerialVmActor):
             refused = _PreparedVmOpenError("VM_IDENTITY_UNPROVED", "vm_observe", "guest_identity_mismatch")
             return Outcome(False, refused.code, error_detail=refused.error_detail)
         include = request["args"].get("include")
-        if not self.input_fenced and (include is None or "targets" in include):
+        if not human and not self.input_fenced and (include is None or "targets" in include):
             targets = [public_target(target, "guest", "Guest viewport", (0, 0, metadata["width"], metadata["height"]),
                                      enabled=True, focused=False, editable=False, source="guest_viewer",
                                      actions=["guest_click"])]
@@ -4078,9 +4106,18 @@ def _vm_control_contract(coordinator):
     operations[PROPOSE] = replace(proposal, args=args)
 
 
+class _WindowCoordinator(TransportCoordinator):
+    """Tell whoever opened a session where its window is."""
+
+    def _record(self, request, sha, outcome):
+        allocation = getattr(self.flights.get(request["request_id"]), "allocation", None)
+        if request["op"] == SESSION_OPEN and outcome.ok and (line := getattr(allocation, "window_line", None)):
+            outcome = replace(outcome, result=outcome.result | {"viewer": line})
+        return super()._record(request, sha, outcome)
+
+
 def _serve_control(args, runs, *, selected_release=None):
     from standpoint.control import serve_cli
-    from standpoint.coordinator import TransportCoordinator
     from standpoint.mcp import serve as serve_mcp
 
     serve = serve_mcp if args.command == "mcp" else serve_cli
@@ -4103,7 +4140,7 @@ def _serve_control(args, runs, *, selected_release=None):
     with cancel.signals():
         for name, reason in _reclaim_transports(runs).items():
             print(f"standpoint: retained transport {name} ({reason})", file=sys.stderr)
-        coordinator = TransportCoordinator(
+        coordinator = _WindowCoordinator(
             runs, allocate=allocate, vm_actor=_PreparedVmActor, vm_registry=PreparedVmRegistry)
         _vm_control_contract(coordinator)
         status = OK

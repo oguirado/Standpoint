@@ -53,7 +53,7 @@ use std::{
 const HEADER: usize = 16 * 1024;
 fn request_kind(op: Option<&str>) -> Kind {
     match op {
-        Some("open_owned_browser") => Kind::OwnedOpen,
+        Some("open_owned_browser" | "open_program") => Kind::OwnedOpen,
         Some("close" | "detach") => Kind::Teardown,
         _ => Kind::Ordinary,
     }
@@ -1915,6 +1915,7 @@ fn terminal_error(error: Fault) -> Fault {
                 | "stale_target"
                 | "stale_focus"
                 | "stale_geometry"
+                | "display_ended"
                 | "retired_session"
                 | "unsupported_target"
                 | "session_busy"
@@ -3818,16 +3819,25 @@ fn handle_queued<'a>(
             owner.yield_page_wait();
         }
         drop(guard);
-        let (lease, epoch) = match reservation.and_then(|lease| lease.acquire(geometry, epoch)) {
-            Ok(pair) => pair,
-            Err(error) => return respond(&mut s, Err(error)),
-        };
+        let viewer = viewer_window(p.pid());
+        let (lease, epoch) =
+            match reservation.and_then(|lease| lease.acquire(geometry, epoch, viewer.is_some())) {
+                Ok(pair) => pair,
+                Err(error) => return respond(&mut s, Err(error)),
+            };
         send_reply(
             &mut s,
             Ok((json!({"holder":"human","control_epoch":epoch}), vec![])),
         )?;
         loop {
-            wait_message(&s, stop)?;
+            wait_message(&s, stop, || {
+                if viewer.as_ref().is_some_and(|viewer| {
+                    let mut fds = [PollFd::new(viewer, PollFlags::IN)];
+                    poll(&mut fds, Some(&rustix::event::Timespec::default())).is_ok_and(|n| n != 0)
+                }) {
+                    lease.window_gone();
+                }
+            })?;
             let began_ns = crate::action::mono_ns();
             let began = Instant::now();
             let mut budget =
@@ -4101,12 +4111,44 @@ fn attach_native_timing(info: &mut Value) {
         info.insert("_native_timing".into(), timing);
     }
 }
-fn wait_message(s: &UnixStream, stop: &AtomicBool) -> Result<()> {
+// Only the viewer's own keeper has a window process to monitor.
+fn viewer_window(pid: i32) -> Option<std::os::fd::OwnedFd> {
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let binary = fs::read_link(proc.join("exe")).ok()?;
+    if binary.file_name()? != "standpoint-viewer"
+        || !fs::read(proc.join("cmdline"))
+            .ok()?
+            .split(|b| *b == 0)
+            .any(|arg| arg == b"--hold")
+    {
+        return None;
+    }
+    let parent = || -> Option<i32> {
+        fs::read_to_string(proc.join("stat"))
+            .ok()?
+            .rsplit_once(") ")?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    };
+    let pid = parent()?;
+    let fd = rustix::process::pidfd_open(
+        rustix::process::Pid::from_raw(pid)?,
+        rustix::process::PidfdFlags::empty(),
+    )
+    .ok()?;
+    (parent()? == pid && fs::read_link(format!("/proc/{pid}/exe")).ok()? == binary).then_some(fd)
+}
+
+fn wait_message(s: &UnixStream, stop: &AtomicBool, check: impl Fn()) -> Result<()> {
     let mut marker = [0u8; 1];
     use rustix::net::{RecvFlags, recv};
     // Held views have no idle expiry. A partial release is subject to the wire deadline.
     s.set_read_timeout(Some(Duration::from_millis(250)))?;
     while !stop.load(Ordering::Acquire) {
+        check();
         match recv(s, &mut marker[..], RecvFlags::PEEK) {
             Ok((0, _)) => return Err(Fault::refuse("stream_disconnected")),
             Ok(_) => break,
@@ -4127,7 +4169,7 @@ fn settle_lease(
 ) -> Result<()> {
     let released = (|| {
         sent?;
-        wait_message(s, stop)?;
+        wait_message(s, stop, || {})?;
         let r: Request = header(s, Instant::now() + Duration::from_secs(2))?;
         require(
             r.request_id == id
@@ -4663,7 +4705,7 @@ mod budget_tests {
             let operation = request["op"].as_str().unwrap().to_owned();
             let kind = request_kind(Some(&operation));
             let (cap, age, rollback_seconds) = match case {
-                StartupCase::AfterProgramSpawn => (13, 7, 2),
+                StartupCase::AfterProgramSpawn => (16, 7, 5),
                 StartupCase::AfterBrowserReady => (18, 6, 5),
                 StartupCase::BeforeClone => (18, 11, 5),
                 _ if kind == Kind::Ordinary => (13, 8, 2),

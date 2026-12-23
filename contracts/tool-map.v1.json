@@ -184,7 +184,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/2", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/launch-v1.schema.json#/$defs/PreparedVm", "contracts/launch-v1.schema.json#/$defs/Receiver"],
           "handler": "standpoint.coordinator:SessionActor.open",
           "guards": ["transport principal", "approved launch or task", "owned binding or operator-linked receiver and lease publication"],
-          "live_offers": ["Use receiver with the operator-selected id for an existing linked selection. Only key Up and Down are supported.", "Open an owned session and request a ready view with ready_include and optional ocr_languages. ready_include takes the words of include on observe.", "Open a Browser with profile mode persistent and a name to keep its sign-ins for later sessions, one live session at a time.", "A prepared aarch64 or x86_64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
+          "live_offers": ["Use receiver with the operator-selected id for an existing linked selection. Only key Up and Down are supported.", "Open an owned Browser or Program for its first view and action context. Use ready_include to select sections of the compact view.", "Open a Browser with profile mode persistent and a name to keep its sign-ins for later sessions, one live session at a time.", "A prepared aarch64 or x86_64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
           "proof": [
             {
               "level": "custody_verified",
@@ -393,7 +393,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/5", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/observation-v1.schema.json", "contracts/control-v2.schema.json#/$defs/ObservationTargetsPage", "contracts/control-v2.schema.json#/$defs/ObservationTextPage", "contracts/control-v2.schema.json#/$defs/ReceiverObservation"],
           "handler": "standpoint.coordinator:SessionActor.observe",
           "guards": ["transport principal", "owned session", "current frame and inventory"],
-          "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "Pass next_cursor as cursor with the same session binding to continue the compact targets and labels on their issuing frame.", "Pass include [\"text\"] with a target ID as container to read the exact visible text of the Browser pane around it, page by page. The current view stays live. Next to other sections, text adds page 1 of the whole page to a fresh view.", "Set ocr_languages to order Tesseract language IDs for OCR and visual mark labels. Omit it to use the installed defaults.", "A serial VM returns text_screen with the projected prompt, echo and fixture readback, channel generation and sequence."],
+          "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "Pass next_cursor as cursor with the same session binding to continue the compact targets and labels on their issuing frame.", "Pass include [\"text\"] with a target ID as container to read the exact visible text of the Browser pane around it, page by page. A whole-page read of page 1 captures a view only when the current one is stale or missing. Next to other sections, text adds page 1 of the whole page to a fresh view.", "Set ocr_languages to order Tesseract language IDs for OCR and visual mark labels. Omit it to use the installed defaults.", "A serial VM returns text_screen with the projected prompt, echo and fixture readback, channel generation and sequence."],
           "grant_spent": "A fresh capture retires the superseded frame. Paging and close-ups retain the issuing frame.",
           "proof": [
             {
@@ -403,11 +403,11 @@
             }
           ],
           "remedies": ["-32602", "NO_LEASE", "STALE_FRAME", "VM_IDENTITY_UNPROVED"],
-          "recovery": "Recapture after frame replacement or a lost image. After text_changed, read page 1 again.",
+          "recovery": "Recapture after frame replacement or a lost image. After a stale text page, send include [\"text\"] alone and page 1. After text_changed, read page 1 again.",
           "limits": ["ocr_languages accepts one to four distinct language IDs.", "Browser text is an observation and proves no effect. It ends with text_changed when the text differs from the one page 1 had, with sensitive_text when the pane has masked text, a credential editor or an invisible one with content, and with text_too_large above 4 million characters."],
           "cost": "One MCP call per capture or page, with optional OCR. A fresh capture can include PNG.",
           "refusal_tests": ["foreign_observation", "replaced_window", "stale_observation_cursor", "changed_page_text"],
-          "description": "Observe the sole session or send its binding fields. Use the reply's top-level context to act. Image alone supports positional input. same_picture reuses the last picture. Use area to enlarge part of the current picture with its own pixel context, or areas with two parts for a read-only comparison. In a Browser, text in include adds page 1. Send include [\"text\"] alone to read the current view, with page or with a target ID as container. Send next_cursor as cursor without include, ocr_languages, container or page. Include choices for experimental numbered actions.",
+          "description": "Observe the sole session or send its binding fields. Use the reply's top-level context to act. Image alone supports positional input. same_picture reuses the last picture. Use area to enlarge part of the current picture with its own pixel context, or areas with two parts for a read-only comparison. In a Browser, text in include adds page 1. Send include [\"text\"] alone to read page 1 of the whole Browser page, refreshing the view if needed. Later pages and container IDs require a current view. Send next_cursor as cursor without include, ocr_languages, container or page. Include choices for experimental numbered actions.",
           "input_sha256": "5e35f80672de5de5fd72a7010aa10991f435a625fc1d0f19e29a4de8f3f13a60"
         },
         {
@@ -466,7 +466,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/6", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:SessionActor.propose",
           "guards": ["transport principal", "normalize decision", "lease and epochs", "fresh frame and target", "claim once", "recheck owned receiver", "select_window requires an owned Program window index from the current observation"],
-          "live_offers": ["Submit an action for the current observation and get a successor view with the sections of the last look. successor_include takes the words of include on observe and changes them for one call.", "Visual text offers exact-text-single-line or exact-text-multiline in the current observation when a focused editable receiver supports readback.", "In a Browser view, type enters accents and line breaks exactly in the focused field or rich editor, and moves a focused slider to a number. Disabled controls have enabled false and no actions.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter (Return), Ctrl+C and Ctrl+D.", "A focused owned Browser or Program text receiver offers private-clipboard-copy and private-clipboard-paste."],
+          "live_offers": ["Submit an action for the current observation and get a successor view with the sections of the last look. A successor can report image.status on_request when the named elements cover the view. Include image in successor_include to get the picture in that call.", "Visual text offers exact-text-single-line or exact-text-multiline in the current observation when a focused editable receiver supports readback.", "In a Browser view, type enters accents and line breaks exactly in the focused field or rich editor, and moves a focused slider to a number. Disabled controls have enabled false and no actions.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter (Return), Ctrl+C and Ctrl+D.", "A focused owned Browser or Program text receiver offers private-clipboard-copy and private-clipboard-paste."],
           "grant_spent": "one observation grant before dispatch",
           "proof": [
             {
@@ -480,7 +480,7 @@
           "limits": ["Generic Browser launch may lack owned input.", "key and key_visible take any key of the session's keymap with any of Ctrl, Alt, Shift and Super. key without a semantic readback is proved on the whole frame. A Browser refuses chords that close its window, open another window or open developer tools. Caps Lock and Num Lock are refused.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery", "stale_window", "unsupported_chord", "clipboard_source_unproved"],
-          "description": "Act on a fresh observation. Use the reply's top-level context and a kind from capabilities.actions, or choose with n from choices and text or keysym when requested. type takes ASCII, and accents and line breaks too in a Browser field. type_visible takes other text. key and key_visible take any key or chord, like ctrl+x, and copy, cut and paste by keys. hold sustains input or rests the pointer at x and y for ms. A region is where the change should show. With a close-up context, use enlarged pixels. Its full area is the default region. The reply brings a new view with the sections of your last look, unless successor_include names others for this call.",
+          "description": "Act on a fresh observation. Use the reply's top-level context and a kind from capabilities.actions, or choose with n from choices and text or keysym when requested. type takes ASCII, and accents and line breaks too in a Browser field. type_visible takes other text. key and key_visible take any key or chord, like ctrl+x, and copy, cut and paste by keys. hold sustains input or rests the pointer at x and y for ms. A region is where the change should show. Every action at a position needs region. Only with a close-up's own context may region be left out, and positions are then pixels of the close-up. The reply brings a new view with the sections of your last look, unless successor_include names others for this call. image.status on_request means the picture is available on request. Include image in successor_include to get it in this reply.",
           "input_sha256": "58b756449d06b09e437b98bab570eb5c74bb524fc3d5232b008aa6f87570b420",
           "branches": {
             "action": ["click", "key", "type", "select_window", "click_at", "type_visible", "key_visible", "guest_click", "scroll", "drag", "double_click", "right_click", "hold", "copy", "paste", "choose"]
@@ -2222,9 +2222,9 @@
       "retryable": true,
       "next_action": "Refresh discovery and select an available executable."
     },
-    "AMBIGUOUS_EXECUTABLE": {
+    "program_not_executable": {
       "retryable": true,
-      "next_action": "Select the intended executable by listed identity or qualified path."
+      "next_action": "Restore the execute permission, the interpreter or the format of the file. When the start itself failed, child_stderr_tail has the reason of the system."
     },
     "EXECUTABLE_REPLACED": {
       "retryable": true,
@@ -2232,11 +2232,7 @@
     },
     "LAUNCHER_EXITED": {
       "retryable": true,
-      "next_action": "Inspect launch details and select a process that keeps an owned window."
-    },
-    "UNSUPPORTED_HANDOFF": {
-      "retryable": false,
-      "next_action": "Use a launch route with an owned process and window."
+      "next_action": "Read exit_status and the last lines of the program in child_stderr_tail, then start it with what it needs."
     },
     "AMBIGUOUS_WINDOW": {
       "retryable": true,
@@ -2244,7 +2240,7 @@
     },
     "WINDOW_UNPROVED": {
       "retryable": false,
-      "next_action": "Reestablish the private window identity before requesting action."
+      "next_action": "No window of the session came up in time. Check the arguments and child_stderr_tail before a new launch."
     },
     "LAUNCH_FAILED": {
       "retryable": true,
@@ -2265,6 +2261,10 @@
     "UNPROVED": {
       "retryable": false,
       "next_action": "Check independent application state and recover any missing effect proof."
+    },
+    "covered": {
+      "retryable": false,
+      "next_action": "Close or use the covering element first, since another look alone leaves the point covered."
     },
     "input_arrived": {
       "retryable": false,

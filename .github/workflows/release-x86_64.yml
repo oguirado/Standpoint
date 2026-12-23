@@ -46,6 +46,9 @@ jobs:
           git -c core.hooksPath=/dev/null checkout --detach "$revision"
           printf 'revision=%s\ntag_object=%s\n' "$revision" "$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: Verify the generated code map offline
+        run: /usr/bin/python3 -IB tools/code_map.py --check
+
       - name: Provision build and graphical dependencies
         shell: bash
         run: |

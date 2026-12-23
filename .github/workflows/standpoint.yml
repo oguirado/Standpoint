@@ -39,6 +39,7 @@ jobs:
       - name: Verify the source map and generated documentation offline
         shell: bash
         run: |
+          /usr/bin/python3 -IB tools/code_map.py --check
           /usr/bin/python3 -IB tools/tool_map.py --check
           /usr/bin/python3 -IB -c 'import runpy; raise SystemExit(runpy.run_path(".github/standpoint_smoke.py")["gate_self_test"]("test_docs"))'
 

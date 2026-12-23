@@ -23,11 +23,13 @@ use std::{
     io,
     os::fd::{AsFd, OwnedFd},
 };
+#[cfg(test)]
+use x11rb::protocol::xinput;
 use x11rb::{
-    connection::{Connection, RequestConnection, SequenceNumber},
+    connection::{Connection, DiscardMode, RequestConnection, RequestKind, SequenceNumber},
     cookie::{Cookie, VoidCookie},
     errors::{ConnectionError, ReplyError},
-    protocol::{Event, res, xinput, xproto::*, xtest},
+    protocol::{Event, res, xproto::*, xtest},
     rust_connection::{DefaultStream, RustConnection},
 };
 use x11rb::{
@@ -43,28 +45,52 @@ pub fn deadline(end: Instant) {
     END.set(Some(end));
 }
 impl TimedStream {
-    fn remaining(&self) -> io::Result<std::time::Duration> {
+    fn remaining(&self) -> io::Result<Duration> {
         END.get()
             .and_then(|end| end.checked_duration_since(Instant::now()))
             .ok_or_else(|| io::ErrorKind::TimedOut.into())
     }
+    /// How long a request may wait to leave. x11rb has numbered it by now. Holding it back would
+    /// give every later answer to the wrong request, so a spent deadline ends only the wait.
+    fn leaving(&self) -> io::Result<Duration> {
+        let end = END.get().ok_or(io::ErrorKind::TimedOut)?;
+        Ok(end.saturating_duration_since(Instant::now()))
+    }
+    fn cut(&self) {
+        self.1.store(true, Ordering::Relaxed);
+        let _ = rustix::net::shutdown(self.0.as_fd(), rustix::net::Shutdown::Both);
+    }
+    /// A display that closed the connection has ended it for good.
+    fn kept(&self, moved: io::Result<usize>) -> io::Result<usize> {
+        use io::ErrorKind::{Interrupted, WouldBlock};
+        match &moved {
+            Ok(1..) => {}
+            Err(e) if matches!(e.kind(), Interrupted | WouldBlock) => {}
+            _ => self.cut(),
+        }
+        moved
+    }
 }
 impl Stream for TimedStream {
     fn poll(&self, mode: PollMode) -> io::Result<()> {
-        let mut flags = PollFlags::empty();
-        if mode.readable() {
-            flags |= PollFlags::IN;
-        }
-        if mode.writable() {
-            flags |= PollFlags::OUT;
-        }
-        let mut fds = [PollFd::from_borrowed_fd(self.0.as_fd(), flags)];
         loop {
-            match poll(
-                &mut fds,
-                Some(&self.remaining()?.try_into().map_err(io::Error::other)?),
-            ) {
-                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+            let (left, mut flags) = if mode.writable() {
+                (self.leaving()?, PollFlags::OUT)
+            } else {
+                (self.remaining()?, PollFlags::IN)
+            };
+            // With no time left, something to read is no room to write.
+            if mode.readable() && !left.is_zero() {
+                flags |= PollFlags::IN;
+            }
+            let mut fds = [PollFd::from_borrowed_fd(self.0.as_fd(), flags)];
+            match poll(&mut fds, Some(&left.try_into().map_err(io::Error::other)?)) {
+                Ok(0) => {
+                    if mode.writable() {
+                        self.cut();
+                    }
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 Ok(_) => return Ok(()),
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(e) => return Err(e.into()),
@@ -73,19 +99,19 @@ impl Stream for TimedStream {
     }
     fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
         self.remaining()?;
-        self.0.read(buf, fds)
+        self.kept(self.0.read(buf, fds))
     }
     fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-        self.remaining()?;
-        self.0.write(buf, fds)
+        self.leaving()?;
+        self.kept(self.0.write(buf, fds))
     }
     fn write_vectored(
         &self,
         buf: &[io::IoSlice<'_>],
         fds: &mut Vec<RawFdContainer>,
     ) -> io::Result<usize> {
-        self.remaining()?;
-        self.0.write_vectored(buf, fds)
+        self.leaving()?;
+        self.kept(self.0.write_vectored(buf, fds))
     }
 }
 impl From<x11rb::errors::ConnectionError> for Fault {
@@ -350,6 +376,8 @@ pub fn write_auth(path: &Path, n: u16, cookie: &[u8]) -> Result<()> {
     }
     result
 }
+/// The secret of the first entry that fits display `n` here, chosen as the X library does: an
+/// entry of any host or of this one, and an empty number fits every display.
 pub fn cookie(path: &Path, n: u16) -> Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -370,6 +398,7 @@ pub fn cookie(path: &Path, n: u16) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     f.take(65537).read_to_end(&mut bytes)?;
     require(bytes.len() <= 65536, "invalid_authority")?;
+    let (host, number) = (fs::read("/proc/sys/kernel/hostname")?, n.to_string());
     let mut s = &bytes[..];
     fn take<'a>(s: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
         let (p, q) = s
@@ -385,8 +414,8 @@ pub fn cookie(path: &Path, n: u16) -> Result<Vec<u8>> {
             let size = u16::from_be_bytes(take(&mut s, 2)?.try_into().unwrap());
             fields.push(take(&mut s, size.into())?);
         }
-        if (family == [1, 0] || family == [255, 255])
-            && fields[1] == n.to_string().as_bytes()
+        if (family == [255, 255] || family == [1, 0] && fields[0] == host.trim_ascii())
+            && (fields[1].is_empty() || fields[1] == number.as_bytes())
             && fields[2] == AUTH
             && fields[3].len() == 16
         {
@@ -395,22 +424,31 @@ pub fn cookie(path: &Path, n: u16) -> Result<Vec<u8>> {
     }
     Err(Fault::refuse("invalid_authority"))
 }
+/// Connect to a display where the AI may act. Its peer must be `server`, or an X server by name.
 pub fn connect(n: u16, auth: &[u8], server: Option<u32>) -> Result<X> {
+    connect_to(n, auth, |peer| {
+        if let Some(pid) = server {
+            return Ok(peer == pid);
+        }
+        let exe = fs::read_link(format!("/proc/{peer}/exe"))?;
+        Ok(["/usr/bin/Xvfb", "/usr/bin/Xwayland", "/usr/lib/xorg/Xorg"]
+            .iter()
+            .any(|p| Path::new(p) == exe))
+    })
+}
+/// Connect the window of a person to their own display. Any process of this user may hold that X
+/// socket and start the server on demand, because only the window depends on it, while a private
+/// display carries what the AI sees and does, so there `connect` asks for the X server itself.
+pub fn connect_desktop(n: u16, auth: &[u8]) -> Result<X> {
+    connect_to(n, auth, |_| Ok(true))
+}
+fn connect_to(n: u16, auth: &[u8], admits: impl FnOnce(u32) -> Result<bool>) -> Result<X> {
     let stream = crate::ipc::connect_local(&xsocket(n))?;
     let cred = socket_peercred(&stream).map_err(Fault::runtime)?;
     require(
-        cred.uid == getuid() && server.is_none_or(|pid| cred.pid.as_raw_pid() as u32 == pid),
+        cred.uid == getuid() && admits(cred.pid.as_raw_pid() as u32)?,
         "display_peer_mismatch",
     )?;
-    if server.is_none() {
-        let exe = fs::read_link(format!("/proc/{}/exe", cred.pid.as_raw_pid()))?;
-        require(
-            ["/usr/bin/Xvfb", "/usr/bin/Xwayland", "/usr/lib/xorg/Xorg"]
-                .iter()
-                .any(|p| Path::new(p) == exe),
-            "display_peer_mismatch",
-        )?;
-    }
     let (stream, _) = DefaultStream::from_unix_stream(stream)?;
     let stream = TimedStream(stream, AtomicBool::new(false));
     let x = X::connect_to_stream_with_auth_info(stream, 0, AUTH.into(), auth.into())
@@ -501,12 +539,7 @@ pub(crate) fn drawable(
     class: bool,
     program: bool,
 ) -> Result<Witness> {
-    window_witness(x, id, owner, class, program, true)
-}
-/// Witness a Program root child that may still be unmapped. It proves identity
-/// only. Capture and input require `drawable`.
-pub(crate) fn structural(x: &X, id: u32, owner: (u32, u64, PathBuf)) -> Result<Witness> {
-    window_witness(x, id, owner, false, true, false)
+    window_witness(x, id, owner, class, program)
 }
 fn window_witness(
     x: &X,
@@ -514,16 +547,13 @@ fn window_witness(
     (pid, since, executable): (u32, u64, PathBuf),
     class: bool,
     program: bool,
-    mapped: bool,
 ) -> Result<Witness> {
     let a = x
         .get_window_attributes(id)?
         .reply()
         .map_err(|e| target_error(id, e))?;
     require(
-        (!mapped || a.map_state == MapState::VIEWABLE)
-            && a.class == WindowClass::INPUT_OUTPUT
-            && (!program || !a.override_redirect),
+        a.map_state == MapState::VIEWABLE && a.class == WindowClass::INPUT_OUTPUT,
         "window_not_viewable",
     )?;
     require(client_pid(x, id)? == Some(pid), "target_mismatch")?;
@@ -590,6 +620,11 @@ pub(crate) fn transient_parent(x: &X, id: u32) -> Result<Option<u32>> {
     Ok(parent)
 }
 
+/// A group hint naming the root has no concrete parent on a Program screen.
+pub(crate) fn program_transient(x: &X, id: u32) -> Result<Option<u32>> {
+    Ok(transient_parent(x, id)?.filter(|&parent| parent != root(x)))
+}
+
 pub(crate) fn transient(x: &X, id: u32) -> Result<Option<u32>> {
     let parent = transient_parent(x, id)?;
     // SDL can mark a normal root child transient for the window group.
@@ -624,49 +659,10 @@ fn window_type(x: &X, id: u32, name: &[u8]) -> Result<Option<bool>> {
     ))
 }
 
-/// A primary top-level has no concrete transient parent and is untyped or typed normal.
-pub(crate) fn primary(x: &X, id: u32) -> Result<bool> {
-    Ok(transient(x, id)?.is_none() && window_type_normal(x, id)?.unwrap_or(true))
-}
 /// Whether a live window is mapped along with its ancestors.
 pub(crate) fn viewable(x: &X, id: u32) -> Result<bool> {
     let attributes = sibling_reply(id, x.get_window_attributes(id)?.reply())?;
     Ok(attributes.is_some_and(|a| a.map_state == MapState::VIEWABLE))
-}
-/// A window typed as a dialog. An untyped window is never one.
-pub(crate) fn dialog(x: &X, id: u32) -> Result<bool> {
-    Ok(window_type(x, id, b"_NET_WM_WINDOW_TYPE_DIALOG")? == Some(true))
-}
-/// Follow a typed dialog's concrete WM_TRANSIENT_FOR links to the primary behind it, which
-/// may be unmapped. `link` proves that a window belongs to the program. The path starts at
-/// the dialog and ends at its primary. A dialog without a parent is its own startup anchor.
-pub(crate) fn startup_chain(
-    x: &X,
-    mut id: u32,
-    mut link: impl FnMut(u32) -> Result<Option<Witness>>,
-) -> Result<Vec<Witness>> {
-    let mut path: Vec<Witness> = vec![];
-    loop {
-        let window = link(id)?.ok_or_else(|| Fault::refuse("foreign_transient"))?;
-        path.push(window);
-        let Some(parent) = transient(x, id)? else {
-            let root = if path.len() == 1 {
-                dialog(x, id)?
-            } else {
-                primary(x, id)?
-            };
-            require(root, "foreign_transient")?;
-            return Ok(path);
-        };
-        require(
-            dialog(x, id)?
-                && path.len() < 8
-                && parent != root(x)
-                && path.iter().all(|window| window.xid != parent),
-            "foreign_transient",
-        )?;
-        id = parent;
-    }
 }
 /// The window title: UTF-8 `_NET_WM_NAME`, else `WM_NAME`, bounded to 1 KiB.
 pub(crate) fn title(x: &X, id: u32) -> Result<String> {
@@ -745,7 +741,7 @@ pub(crate) fn owned_focus(x: &X, main: u32, owned: impl Fn(u32) -> bool) -> Resu
         let Some(pid) = client_pid(x, id)?.filter(|&pid| owned(pid)) else {
             return Ok((false, None));
         };
-        let parent = transient(x, id)?;
+        let parent = program_transient(x, id)?;
         proof.push((id, pid, parent));
         Ok((true, parent))
     })?;
@@ -786,7 +782,14 @@ pub(crate) fn modal_above(
 ) -> Result<bool> {
     let path = match modal_path(x, main, id, |id| {
         let owned = client_pid(x, id)?.is_some_and(&owned);
-        Ok((owned, if owned { transient(x, id)? } else { None }))
+        Ok((
+            owned,
+            if owned {
+                program_transient(x, id)?
+            } else {
+                None
+            },
+        ))
     }) {
         Ok(path) => path,
         Err(e) if ["focus_mismatch", "foreign_transient"].contains(&e.code.as_str()) => {
@@ -803,6 +806,7 @@ pub(crate) fn owned_modal(x: &X, main: u32, owned: impl Fn(u32) -> bool) -> Resu
 }
 
 /// The explicit transfer has a single direct, owned dialog endpoint.
+#[cfg(test)]
 pub(crate) fn direct_modal(x: &X, main: u32, owned: impl Fn(u32) -> bool) -> Result<Option<u32>> {
     let id = modal(x, main, owned, true)?;
     Ok((id != main).then_some(id))
@@ -824,7 +828,7 @@ fn modal(x: &X, main: u32, owned: impl Fn(u32) -> bool, direct: bool) -> Result<
         hint: Hint,
     }
 
-    let read_hint = |id, pid: Option<u32>, member: bool| match transient(x, id) {
+    let read_hint = |id, pid: Option<u32>, member: bool| match program_transient(x, id) {
         Ok(Some(parent)) => Ok(Hint::Parent(parent)),
         Ok(None) => Ok(Hint::Absent),
         // A proven foreign window cannot belong to an owned modal chain.
@@ -1023,17 +1027,23 @@ fn capture_image(
 ) -> Result<DrawableImage> {
     frame::extent(width, height)?;
     let now = Instant::now();
-    let image = x
-        .get_image(
-            ImageFormat::Z_PIXMAP,
-            drawable,
-            left,
-            top,
-            width,
-            height,
-            u32::MAX,
-        )?
+    let image = x.get_image(
+        ImageFormat::Z_PIXMAP,
+        drawable,
+        left,
+        top,
+        width,
+        height,
+        u32::MAX,
+    )?;
+    let asked = image.sequence_number();
+    let image = image
         .reply()
+        // x11rb would hold a picture that comes too late for as long as the session lives.
+        .inspect_err(|_| {
+            let (kind, mode) = (RequestKind::HasResponse, DiscardMode::DiscardReplyAndError);
+            x.discard_reply(asked, kind, mode);
+        })
         .map_err(|e| image_error_with(w.xid, e, || probe_image_match(x, w)))?;
     let capture = frame::ns(now);
     require(
@@ -1215,28 +1225,42 @@ impl HoverBaseline {
     }
 }
 pub(crate) fn disconnect(x: &X) {
-    x.stream().1.store(true, Ordering::Relaxed);
-    let _ = rustix::net::shutdown(x.stream().0.as_fd(), rustix::net::Shutdown::Both);
+    x.stream().cut();
 }
 
 pub(crate) fn disconnected(x: &X) -> bool {
     x.stream().1.load(Ordering::Relaxed)
 }
 
+/// Why a connection that is cut has ended: the display is gone, or only the way to it.
+pub(crate) fn lost(x: &X) -> Fault {
+    let wait = rustix::event::Timespec {
+        tv_sec: 0,
+        tv_nsec: 100_000_000,
+    };
+    let runs = socket_peercred(&x.stream().0)
+        .and_then(|peer| pidfd_open(peer.pid, PidfdFlags::empty()))
+        .and_then(|server| poll(&mut [PollFd::new(&server, PollFlags::IN)], Some(&wait)))
+        == Ok(0);
+    if runs {
+        Fault {
+            detail: "display_connection_lost".into(),
+            ..Fault::refuse("retired_session")
+        }
+    } else {
+        Fault::refuse("display_ended")
+    }
+}
+
 struct ServerGrab<'a>(Option<&'a X>);
 impl ServerGrab<'_> {
+    /// The display serves our requests in order. Once this one has left, nobody waits for the
+    /// grab any more, also when the deadline has passed and no answer is awaited.
     fn release(&mut self) -> Result<()> {
-        let Some(x) = self.0.take() else {
-            return Ok(());
-        };
-        let result = (|| -> Result<()> {
+        if let Some(x) = self.0.take() {
             x.ungrab_server()?.check()?;
-            Ok(())
-        })();
-        if result.is_err() {
-            disconnect(x);
         }
-        result
+        Ok(())
     }
 }
 impl Drop for ServerGrab<'_> {
@@ -1246,11 +1270,7 @@ impl Drop for ServerGrab<'_> {
 }
 pub fn grabbed<T>(x: &X, work: impl FnOnce() -> Result<T>) -> Result<T> {
     let mut grab = ServerGrab(Some(x));
-    (|| -> Result<()> {
-        x.grab_server()?.check()?;
-        Ok(())
-    })()
-    .inspect_err(|_| disconnect(x))?;
+    x.grab_server()?.check()?;
     let result = work();
     grab.release()?;
     result
@@ -1272,14 +1292,15 @@ fn pointer_idle(x: &X, id: u32) -> Result<[u16; 2]> {
 
 /// The requests of one probe, and whether another client holds the device.
 fn grab_probe(
-    x: &X,
-    status: GrabStatus,
+    status: std::result::Result<GrabStatus, ReplyError>,
     grab: u16,
     release: VoidCookie<'_, X>,
 ) -> Result<([u16; 2], bool)> {
-    // It releases nothing of another client.
+    // It releases nothing of another client. It leaves also when the status came too late.
     let ungrab = release.sequence_number() as u16;
-    release.check().inspect_err(|_| disconnect(x))?;
+    let released = release.check();
+    let status = status?;
+    released?;
     require(
         matches!(status, GrabStatus::SUCCESS | GrabStatus::ALREADY_GRABBED),
         "stale_focus",
@@ -1291,14 +1312,16 @@ fn keyboard_probe(x: &X, id: u32) -> Result<([u16; 2], bool)> {
     let (mode, time) = (GrabMode::ASYNC, x11rb::CURRENT_TIME);
     let k = x.grab_keyboard(false, id, time, mode, mode)?;
     let grab = k.sequence_number() as u16;
-    grab_probe(x, k.reply()?.status, grab, x.ungrab_keyboard(time)?)
+    let status = k.reply().map(|reply| reply.status);
+    grab_probe(status, grab, x.ungrab_keyboard(time)?)
 }
 
 fn pointer_probe(x: &X, id: u32) -> Result<([u16; 2], bool)> {
     let (mode, time) = (GrabMode::ASYNC, x11rb::CURRENT_TIME);
     let p = x.grab_pointer(false, id, EventMask::NO_EVENT, mode, mode, 0u32, 0u32, time)?;
     let grab = p.sequence_number() as u16;
-    grab_probe(x, p.reply()?.status, grab, x.ungrab_pointer(time)?)
+    let status = p.reply().map(|reply| reply.status);
+    grab_probe(status, grab, x.ungrab_pointer(time)?)
 }
 pub struct Stroke {
     codes: Vec<u8>,
@@ -1430,8 +1453,14 @@ pub fn chord(x: &X, keysyms: &[u32]) -> Result<Stroke> {
     Ok(Stroke { codes })
 }
 pub(crate) fn inject(x: &X, ty: u8, detail: u8, pos: (i16, i16)) -> Result<()> {
-    xtest::fake_input(x, ty, detail, 0, root(x), pos.0, pos.1, 0)?.check()?;
+    fake(x, ty, detail, pos)?.check()?;
     Ok(())
+}
+/// No press and no motion begins after the deadline. What is down can always come up.
+fn fake(x: &X, ty: u8, detail: u8, (px, py): (i16, i16)) -> Result<VoidCookie<'_, X>> {
+    let up = matches!(ty, KEY_RELEASE_EVENT | BUTTON_RELEASE_EVENT);
+    require(up || cleanup_room(), "deadline")?;
+    Ok(xtest::fake_input(x, ty, detail, 0, root(x), px, py, 0)?)
 }
 pub(crate) fn hit(
     x: &X,
@@ -1581,7 +1610,7 @@ impl<'a> HoverDamage<'a> {
     }
 
     pub(crate) fn move_pointer(&mut self, (x, y): (i16, i16)) -> Result<()> {
-        let motion = xtest::fake_input(self.x, MOTION_NOTIFY_EVENT, 0, 0, root(self.x), x, y, 0)?;
+        let motion = fake(self.x, MOTION_NOTIFY_EVENT, 0, (x, y))?;
         self.motion = motion.sequence_number();
         motion.check()?;
         Ok(())
@@ -3517,6 +3546,7 @@ pub(crate) fn click_at(x: &X, pos: (i16, i16)) -> Result<()> {
 
 fn button(x: &X, detail: u8, held: impl FnOnce() -> Result<()>) -> Result<()> {
     let result = inject(x, BUTTON_PRESS_EVENT, detail, (0, 0)).and_then(|_| held());
+    let _deadline = XDeadline::release();
     result.and(inject(x, BUTTON_RELEASE_EVENT, detail, (0, 0)))
 }
 
@@ -3748,11 +3778,18 @@ impl PointerInput {
                 std::thread::sleep(Duration::from_millis(25));
             }
             button(x, detail, || {
+                if self.path.is_empty() {
+                    return Ok(());
+                }
+                // The press is qualified. Let the receiver use X while the button is down.
+                x.ungrab_server()?.check()?;
                 for &point in &self.path {
+                    std::thread::sleep(millis(HOLD_STEP_MS));
                     #[cfg(test)]
                     require(!tests::FAIL_DRAG_MOVE.replace(false), "delivery_uncertain")?;
                     inject(x, MOTION_NOTIFY_EVENT, 0, point)?;
                 }
+                std::thread::sleep(millis(HOLD_STEP_MS));
                 Ok(())
             })?;
         }
@@ -4184,26 +4221,30 @@ impl HoldInput {
 }
 
 pub fn deliver(x: &X, strokes: &[Stroke]) -> Result<()> {
-    let send = |kind, key| -> Result<()> {
-        xtest::fake_input(x, kind, key, 0, root(x), 0, 0, 0)?.check()?;
-        Ok(())
-    };
+    let mut previous = None;
     for stroke in strokes {
+        let key = stroke.codes.last().copied();
+        if key.is_some() && key == previous {
+            // X11 clients can read a same-time release and press as auto-repeat.
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let mut held = Vec::new();
         let result = (|| {
             for &key in &stroke.codes {
                 held.push(key);
-                send(KEY_PRESS_EVENT, key)?;
+                inject(x, KEY_PRESS_EVENT, key, (0, 0))?;
             }
             Ok(())
         })();
+        let _deadline = XDeadline::release();
         let mut released = Ok(());
         for key in held.into_iter().rev() {
-            if let Err(e) = send(KEY_RELEASE_EVENT, key) {
+            if let Err(e) = inject(x, KEY_RELEASE_EVENT, key, (0, 0)) {
                 released = Err(e);
             }
         }
         result.and(released)?;
+        previous = key;
     }
     Ok(())
 }
@@ -4446,26 +4487,32 @@ impl Selection {
     }
 }
 
+#[cfg(test)]
 const RECORD_SEQUENCE: u8 = 4;
+#[cfg(test)]
 const RECORD_FROM_SERVER: u8 = 0;
 const RECORD_FROM_CLIENT: u8 = 1;
 const RECORD_START: u8 = 4;
 const RECORD_END: u8 = 5;
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 const MAX_RECORD_REPLIES: usize = 256;
+#[cfg(test)]
 const MAX_RAW_NOTIFICATIONS: usize = 8;
 // The observer also needs one poll to prove that no unmatched raw event remains.
+#[cfg(test)]
 const MAX_RECORDED_INPUT_EVENTS: usize = MAX_RECORD_REPLIES - MAX_RAW_NOTIFICATIONS - 1;
+#[cfg(test)]
 const XVFB_HEADER_ONLY_RELEASE: u32 = 12_101_011;
 
-struct XDeadline(Option<Instant>);
+pub(crate) struct XDeadline(Option<Instant>);
 impl XDeadline {
+    #[cfg(test)]
     fn limit() -> Self {
         Self::cap(Instant::now() + Duration::from_secs(1))
     }
 
-    /// Room for the last releases of a hold, also after the deadline of its operation.
-    fn release() -> Self {
+    /// Room for the last releases of an input, also after the deadline of its operation.
+    pub(crate) fn release() -> Self {
         let until = Instant::now() + Duration::from_millis(500);
         Self(END.with(|end| end.replace(Some(end.get().map_or(until, |limit| limit.max(until))))))
     }
@@ -4743,9 +4790,8 @@ fn ping_receiver_live(event: &Event, xid: u32) -> Result<()> {
     require(!changed, "stale_geometry")
 }
 
-/// Whether an X request can still leave. A send that fails on the deadline
-/// consumes a sequence number the server never sees.
-fn cleanup_room() -> bool {
+/// Whether the answer to an X request can still be awaited.
+pub(crate) fn cleanup_room() -> bool {
     END.get().is_none_or(|end| Instant::now() < end)
 }
 
@@ -4948,9 +4994,8 @@ impl<'a> PingRecord<'a> {
         let _ = self.control(x, 7);
     }
 
-    /// Release or free the context. A send on a spent deadline fails on the
-    /// stream and only spends a sequence number the server never sees, so
-    /// it is refused before it reaches the connection.
+    /// Release or free the context. Nothing would await the answer to a
+    /// request on a spent deadline, so none is sent.
     fn control(&self, x: &X, request: u8) -> Result<()> {
         if !cleanup_room() {
             return Err(Fault::refuse("deadline"));
@@ -5020,6 +5065,7 @@ impl<'a> PingRecord<'a> {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct InputRecord {
     observer: X,
     opcode: u8,
@@ -5033,6 +5079,7 @@ pub(crate) struct InputRecord {
     motionless: bool,
 }
 
+#[cfg(test)]
 impl InputRecord {
     pub(crate) fn start(connect: impl FnOnce() -> Result<X>) -> Result<Self> {
         Self::open(connect, false)
@@ -5173,6 +5220,7 @@ impl InputRecord {
     }
 }
 
+#[cfg(test)]
 impl Drop for InputRecord {
     fn drop(&mut self) {
         // The data connection owns the context, including on partial or failed capture.
@@ -5180,6 +5228,7 @@ impl Drop for InputRecord {
     }
 }
 
+#[cfg(test)]
 fn xtest_device(x: &X, mouse: bool) -> Result<(u16, u16)> {
     use xinput::DeviceType;
     let devices = xinput::xi_query_device(x, xinput::Device::ALL)?
@@ -5225,6 +5274,7 @@ fn xtest_device(x: &X, mouse: bool) -> Result<(u16, u16)> {
     Ok((master.deviceid, slave.deviceid))
 }
 
+#[cfg(test)]
 fn record_marker(x: &X) -> Result<u32> {
     let request = x.no_operation()?;
     let sequence = request.sequence_number() as u32;
@@ -5232,6 +5282,7 @@ fn record_marker(x: &X) -> Result<u32> {
     Ok(sequence)
 }
 
+#[cfg(test)]
 pub(crate) struct RecordedInput {
     record: InputRecord,
     host: u32,
@@ -5244,6 +5295,7 @@ pub(crate) struct RecordedInput {
     expected: Vec<(u8, u8)>,
 }
 
+#[cfg(test)]
 impl RecordedInput {
     pub(crate) fn end(mut self, x: &X) -> Result<Self> {
         if let Some(point) = self.point {
@@ -5618,22 +5670,38 @@ pub(crate) fn browser_windows(x: &X, w: &Witness) -> Result<Vec<(u32, SurfaceRec
             row.resource_base == owner.resource_base && row.resource_mask == owner.resource_mask
         }) && client_pid(x, id)? == Some(w.pid))
     };
-    let mut popups = Vec::new();
+    let (mut popups, mut dialogs) = (Vec::new(), Vec::new());
     intersections(x, w, |id, rect| {
         let attrs = x
             .get_window_attributes(id)?
             .reply()
             .map_err(|e| target_error(id, e))?;
-        if !attrs.override_redirect || !same_client(id)? {
-            return Ok(false);
+        let popup = attrs.override_redirect;
+        if popup && same_client(id)? {
+            checked_pixels(x, id, same_client).map_err(cover_fault)?;
+        } else {
+            // A file dialog of the browser, with its menus and tips, has its own connection in the
+            // same process.
+            let ours = |id| Ok(client_pid(x, id)? == Some(w.pid));
+            let dialog = if popup {
+                !dialogs.is_empty()
+            } else {
+                transient_parent(x, id)?.is_some()
+            };
+            if !dialog || !ours(id)? {
+                return Ok(false);
+            }
+            checked_pixels(x, id, ours).map_err(cover_fault)?;
+            dialogs.extend((!popup).then_some(id));
         }
-        checked_pixels(x, id, same_client).map_err(cover_fault)?;
         popups.push((id, rect));
         Ok(true)
     })?;
     checked_pixels(x, w.xid, same_client).map_err(cover_fault)?;
     require(start(w.pid)? == w.start_time, "stale_process")?;
-    focus(x, w.xid)?;
+    if dialogs.is_empty() || !keyboard(x)?.is_some_and(|id| dialogs.contains(&id)) {
+        focus(x, w.xid)?;
+    }
     Ok(popups)
 }
 

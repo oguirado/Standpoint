@@ -28,13 +28,18 @@ def _program_match_rank(name, query):
     return None
 
 
+def _entry(image):
+    """The file a person names. It can lead to one that serves several names, such as a snap."""
+    return image.get("program", {}).get("entry", image["path"])
+
+
 class ProgramInventory:
     def __init__(self):
         self._cursor_key = token_bytes(32)
         self._witnesses = {}
 
     def witness(self, image):
-        self._witnesses[image["path"]] = image
+        self._witnesses[_entry(image)] = image
 
     def _cursor(self, query, name):
         return mac(self._cursor_key, json_bytes([query, name]), "sha256").hex()
@@ -62,16 +67,11 @@ class ProgramInventory:
             except HostError as error:
                 executable = None
                 resolution = {"status": "unsupported", "reason": error.code}
-                detail = getattr(error, "detail", error.code)
-                if error.code == "unsupported_launch_policy" and detail != error.code:
-                    resolution["error_detail"] = detail
                 status = "unsupported"
                 limitations.append(error.code)
             else:
-                executable = image["path"]
+                executable = _entry(image)
                 resolution = {"status": "resolved", "image": image}
-                if "launcher" in image:
-                    resolution["launch_policy"] = "audited_launcher"
                 if self._witnesses.get(executable) == image:
                     status = "previously_witnessed"
                     capabilities.append("observe")
@@ -93,17 +93,13 @@ _BROWSER_REFUSALS = {
     "not_found", "outside_roots", "launcher_identity_mismatch",
     "sandbox_or_userns_unavailable", "wrong_owner_or_mode",
 }
-_PROGRAM_REFUSALS = {
-    "program_not_found": "not_found",
-    "unaudited_target_outside_program_roots": "outside_roots",
-}
 
 
 def _browser_refusal(error):
     detail = getattr(error, "detail", error.code)
     if detail in _BROWSER_REFUSALS:
         return detail
-    return _PROGRAM_REFUSALS.get(detail, "launcher_identity_mismatch")
+    return "not_found" if detail == "program_not_found" else "launcher_identity_mismatch"
 
 
 def _sysctl_zero(path):
@@ -191,7 +187,7 @@ class BrowserInventory:
             if key not in candidates or (chrome and not candidates[key]["capabilities"]):
                 candidates[key] = {
                     "candidate_id": digest(json_bytes(image)), "name": name,
-                    "executable": name if chrome else image["path"],
+                    "executable": name if chrome else _entry(image),
                     "resolution": {"status": "resolved", "image": image},
                     "graphical_status": "unverified",
                     "capabilities": ["observe", "click", "type", "key"] if chrome else [],

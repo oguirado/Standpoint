@@ -820,6 +820,24 @@ pub(crate) fn drain_directory(dir: &File) -> Result<()> {
     Ok(())
 }
 
+/// Let the owner empty a folder that a program left read-only, as `go mod download` does. The mode
+/// goes to the pinned inode, so a replaced name cannot send it elsewhere.
+fn unlock_directory(parent: impl AsFd, name: &CStr, inode: (u64, u64)) -> Result<()> {
+    use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let pinned = fd::openat2(parent, name, flags, Mode::empty(), DESCEND)?;
+    let entry = fd::fstat(&pinned)?;
+    require(
+        stat_id(&entry) == inode && entry.st_uid == rustix::process::getuid().as_raw(),
+        "staging_replaced",
+    )?;
+    let path = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+    Ok(fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(0o700),
+    )?)
+}
+
 /// Remove every entry but the top-level `keep`.
 fn drain_entries(dir: &File, keep: Option<&CStr>) -> Result<()> {
     // Legacy rollback can outlive the request that triggered it.
@@ -838,6 +856,9 @@ fn drain_entries(dir: &File, keep: Option<&CStr>) -> Result<()> {
             let m = lstat(parent, name)?;
             let inode = stat_id(&m);
             if kind(&m) == FileType::Directory {
+                if m.st_mode & 0o700 != 0o700 {
+                    unlock_directory(parent, name, inode)?;
+                }
                 let child = open_child(parent, name)?;
                 require(stat_id(&fd::fstat(&child)?) == inode, "staging_replaced")?;
                 walk.push((Dir::new(child)?, Some((name.to_owned(), inode))));

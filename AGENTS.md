@@ -4,6 +4,7 @@ Use the [quick start](docs/AGENT_INSTALL.md#quick-start) to install a release, c
 
 ## Contributing
 
+Use the [code map](docs/CODE_MAP.md) when changing Standpoint’s source. It is optional when using Standpoint.
 Start with [MAP.md](MAP.md). Trace the public entry point to the code that owns the effect. Keep the CLI and MCP on their shared Rust-backed control path. Declare the files you own before editing, and check `SOURCE_FILES` and `SOURCE_ONLY` in `install/linux/wheel_backend.py` when adding or moving a tracked file.
 
 Use live `tools/list` and `standpoint_capabilities`. On dynamic MCP Profile D, read `result.run.request`, route budgets, `result.run.cdp_steps` and `result.run.serial_sessions`. Bind minimal proposals to the observation's opaque `context` and current action offers. Recover crowded-out marks through `standpoint_observe` and follow `next_cursor` within the live view. Check the terminal, verified prefix and successor authority before sending more input. Recover interrupted proposals through `standpoint_wait_verify` with `original_request_id`. Lab's `LAB_MAP.md` locates runners, fixtures and Rust tests supplied by `tests/rust-unit/overlays.json`. Lab's `docs/LOG.md` identifies the release receipt and the Lab revision pinned by `lab.lock`. [Bounded runs over MCP](MAP.md#bounded-runs-over-mcp) · [Public route ownership](MAP.md#promises)
@@ -15,7 +16,7 @@ Use live `tools/list` and `standpoint_capabilities`. On dynamic MCP Profile D, r
 - Run a refusal or no-op case and independently verify that the affected resource stayed unchanged. Record the observed dispatch count where the surface exposes it.
 - Read the effect through a channel independent of the action reply, such as saved bytes, page state or guest state. Record the revision, commands, case IDs, terminal statuses and relevant digests.
 
-Apply `GENERATION_WIRE_BOUND` before dispatch. Bind each proposal to its fresh observation and verify its effect before choosing the next input. Fence further input when delivery remains uncertain. Preserve passive viewer focus and retain custody until teardown is independently proved.
+Apply `GENERATION_WIRE_BOUND` before dispatch. Bind each proposal to its fresh observation and verify its effect before choosing the next input. Fence further input when delivery remains uncertain. Preserve passive viewer focus and retain custody until teardown is independently proved. During a human turn, observe without an action context. Renew authority by observing after a proved return.
 
 ## Own the session
 

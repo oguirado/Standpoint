@@ -1135,6 +1135,9 @@ pub(super) struct Grounding<'b> {
 
 impl Drop for Grounding<'_> {
     fn drop(&mut self) {
+        if let Some(browser) = &mut self.binding.owned_browser {
+            browser.port.end_run_cover();
+        }
         self.binding.dead.search.take();
         #[cfg(test)]
         overlap::Lane::disarm(self.binding);
@@ -1288,6 +1291,17 @@ impl<'b> Grounding<'b> {
         let targets = Targets::issued(binding, id)?;
         window.check()?;
         let (sequence, control) = (f.sequence, f.control_epoch);
+        if let Some(browser) = &mut binding.owned_browser {
+            browser.port.begin_run_cover(
+                id,
+                targets
+                    .issued
+                    .iter()
+                    .filter_map(Row::browser_field)
+                    .cloned()
+                    .collect(),
+            );
+        }
         Ok(Self {
             binding,
             last: (id.to_owned(), sequence),
@@ -1373,15 +1387,43 @@ impl<'b> Grounding<'b> {
             }
             _ => return Err(Fault::refuse("unsupported_target")),
         };
+        let original = self.reference()?;
         let current = self.visual_live()?;
-        let (cell, anchor) = visual_cells(
-            self.reference()?,
-            current,
-            &self.visual_effects,
-            step,
-            point,
-            region,
-        )?;
+        let same_control_epoch = current.0.control_epoch == original.0.control_epoch;
+        let (cell, anchor) =
+            visual_cells(original, current, &self.visual_effects, step, point, region).map_err(
+                |error| {
+                    if error.code != "stale_region"
+                        || !matches!(step.action, RunAction::ClickAt {})
+                        || !same_control_epoch
+                    {
+                        return error;
+                    }
+                    let [x, y] = [i64::from(point.0), i64::from(point.1)];
+                    let mut candidates = self
+                        .targets
+                        .expected()
+                        .iter()
+                        .filter_map(Row::browser_field)
+                        .filter(|field| x11::covers(field.bounds(), [x, y]));
+                    if let (Some(field), None, Some((doc, _)), Some(browser)) = (
+                        candidates.next(),
+                        candidates.next(),
+                        &self.scope.document,
+                        &mut self.binding.owned_browser,
+                    ) {
+                        return browser.port.covered_at_position(
+                            doc,
+                            &self.binding.w,
+                            field,
+                            [x, y],
+                            error,
+                        );
+                    }
+                    error
+                },
+            )?;
+        let current = self.visual_live()?;
         let pin = Pin::new(&current.0, step, window)?;
         if self.binding.owned_browser.is_some() {
             self.binding.browser_observe(&pin.frame)?;

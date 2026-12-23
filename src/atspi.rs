@@ -37,6 +37,8 @@ use zbus::{
 const DB: &str = "org.freedesktop.DBus";
 const DB_PATH: &str = "/org/freedesktop/DBus";
 const ACC: &str = "org.a11y.atspi.Accessible";
+#[cfg(test)]
+#[allow(dead_code)]
 const APP: &str = "org.a11y.atspi.Application";
 const ACT: &str = "org.a11y.atspi.Action";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -1071,11 +1073,7 @@ impl ProgramReader {
                         .editable
                         .as_ref()
                         .ok()
-                        .filter(|_| {
-                            w.executable
-                                .file_name()
-                                .is_some_and(|name| name == "gnome-calculator")
-                        })
+                        .filter(|_| target.native_role == Role::Button as u32)
                         .map(|edit| edit.object.as_str());
                     // Optional setup is bounded independently of the fall-back probe interval.
                     let events = if let Some(retained) = connection.as_mut() {
@@ -1308,16 +1306,6 @@ fn click_role(role: u32) -> Option<&'static str> {
     }
 }
 
-async fn gtk4_app(bus: &Connection, app: &str) -> bool {
-    let text = |name| async move {
-        String::try_from(property(bus, app, ROOT, APP, name).await?).map_err(Fault::runtime)
-    };
-    text("ToolkitName").await.is_ok_and(|name| name == "GTK")
-        && text("Version")
-            .await
-            .is_ok_and(|version| version.starts_with("4."))
-}
-
 async fn click_receiver(bus: &Connection, target: &ClickTarget) -> Result<()> {
     const CHANGED: &str = "ax_target_changed";
     let app = target.application.as_str();
@@ -1430,7 +1418,6 @@ async fn program_window(
     end: Instant,
 ) -> Result<ProgramWindow> {
     let windows = children(bus, app, ROOT).await?;
-    let gtk4 = gtk4_app(bus, app).await;
     let drawable = (w.x.into(), w.y.into(), w.width.into(), w.height.into());
     let surface = (0, 0, drawable.2, drawable.3);
     let mut matched = None;
@@ -1452,11 +1439,10 @@ async fn program_window(
             continue;
         }
         let screen = extents(bus, app, path).await?;
-        // GTK4 can report the window-local origin even when queried for
+        // A provider can report the window-local origin even when queried for
         // screen coordinates. In that case require the active AX window.
         if screen == drawable
-            || gtk4
-                && screen == surface
+            || screen == surface
                 && states.contains(State::Active)
                 && component_extents(bus, app, path, CoordType::Window).await? == surface
         {
@@ -1481,12 +1467,21 @@ async fn program_window(
         .saturating_duration_since(now)
         .saturating_sub(PROGRAM_POLL_INTERVAL)
         .min(tree_end.saturating_duration_since(now));
-    // The walk stops at three quarters of its budget and names what it left
-    // out. The rest reads the chosen editable and the cut subtree labels.
+    // Keep time for the focus spine even when inventory hits its wall-clock
+    // cut. The remaining time names the cut and samples the editable.
     let walk_end = now + tree_budget * 3 / 4;
+    let focus_end = now + tree_budget * 7 / 8;
     match timeout(
         tree_budget,
-        program_tree(bus, app, window, surface, editable_window, gtk4, walk_end),
+        program_tree(
+            bus,
+            app,
+            window,
+            surface,
+            editable_window,
+            walk_end,
+            focus_end,
+        ),
     )
     .await
     {
@@ -1707,6 +1702,34 @@ fn owned_path(node: &ObjectRefOwned, app: &str, path: &str) -> bool {
     !node.is_null() && node.name_as_str() == Some(app) && node.path_as_str() == path
 }
 
+/// Poll two independent bus reads together, preserving their reply order.
+async fn read_pair<A, B>(
+    first: impl Future<Output = A>,
+    second: impl Future<Output = B>,
+) -> (A, B) {
+    use std::{pin::pin, task::Poll};
+    let (mut first, mut second) = (pin!(first), pin!(second));
+    let (mut a, mut b) = (None, None);
+    poll_fn(|cx| {
+        if a.is_none()
+            && let Poll::Ready(value) = first.as_mut().poll(cx)
+        {
+            a = Some(value);
+        }
+        if b.is_none()
+            && let Poll::Ready(value) = second.as_mut().poll(cx)
+        {
+            b = Some(value);
+        }
+        if a.is_some() && b.is_some() {
+            Poll::Ready((a.take().unwrap(), b.take().unwrap()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
 /// Read each node's state, then the role and child count of each live node,
 /// in pipelined batches. A large child list is known before it is listed, and
 /// a sensitive clickable role's extents and name are read in the same batch.
@@ -1724,11 +1747,18 @@ async fn probe_nodes(bus: &Connection, app: &str, nodes: &[ObjectRefOwned]) -> R
     let rows: Vec<(u32, Option<i32>, Option<ClickRead>)> =
         run_ax::pipelined(live.iter().map(|&i| async move {
             let path = nodes[i].path_as_str();
-            let role: u32 = call(bus, app, path, ACC, "GetRole", &()).await?;
-            let children = child_count(bus, app, path).await.ok();
+            let (role, children) = read_pair(
+                call::<u32, _>(bus, app, path, ACC, "GetRole", &()),
+                child_count(bus, app, path),
+            )
+            .await;
+            let role = role?;
             let click = if click_role(role).is_some() && states[i].contains(State::Sensitive) {
-                let bounds = component_extents(bus, app, path, CoordType::Window).await;
-                let name = property(bus, app, path, ACC, "Name").await;
+                let (bounds, name) = read_pair(
+                    component_extents(bus, app, path, CoordType::Window),
+                    property(bus, app, path, ACC, "Name"),
+                )
+                .await;
                 match (bounds, name.map(String::try_from)) {
                     (Ok(bounds), Ok(Ok(name))) => Some((bounds, name)),
                     _ => None,
@@ -1736,7 +1766,7 @@ async fn probe_nodes(bus: &Connection, app: &str, nodes: &[ObjectRefOwned]) -> R
             } else {
                 None
             };
-            Ok((role, children, click))
+            Ok((role, children.ok(), click))
         }))
         .await?;
     let mut probed: Vec<_> = states
@@ -1826,7 +1856,6 @@ struct WalkScope<'a> {
     app: &'a str,
     window: &'a ObjectRefOwned,
     surface: Rect,
-    gtk4: bool,
     walk_end: Instant,
     window_children: Option<i32>,
 }
@@ -1934,7 +1963,6 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
         app,
         window,
         surface,
-        gtk4,
         walk_end,
         window_children,
     } = scope;
@@ -2119,11 +2147,9 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
             {
                 candidates.push((node.clone(), states, viewport, role));
             }
-            // GTK4 reports the effective enabled state as Sensitive alone.
             if spreadsheet.is_none()
                 && let Some(public_role) = click_role(role)
                 && states.contains(State::Sensitive)
-                && (gtk4 || states.contains(State::Enabled))
                 && let Some((bounds, name)) = click.clone()
                 && contains(viewport, bounds)
             {
@@ -2292,31 +2318,32 @@ async fn program_tree(
     window: &ObjectRefOwned,
     surface: Rect,
     editable_window: std::result::Result<Rect, &str>,
-    gtk4: bool,
     walk_end: Instant,
+    focus_end: Instant,
 ) -> Result<ProgramWindow> {
+    let had_walk_time = Instant::now() < walk_end;
     let path = window.path_as_str();
     let window_children = child_count(bus, app, path).await.ok();
-    let scope = WalkScope {
+    let mut scope = WalkScope {
         bus,
         app,
         window,
         surface,
-        gtk4,
         walk_end,
         window_children,
     };
     let mut walk = walk_window(&scope, &FocusHint::default(), false).await?;
     let mut focus_first = false;
-    if !walk.cut.is_empty()
+    if had_walk_time
+        && !walk.cut.is_empty()
         && walk.spreadsheet.is_none()
         && !walk.unbounded
-        && Instant::now() < walk_end
-        && !walk.cut.iter().any(|(_, reason)| *reason == CUT_DEADLINE)
+        && Instant::now() < focus_end
     {
-        let hint = focus_hint(bus, app, path, walk_end).await;
+        scope.walk_end = focus_end;
+        let hint = focus_hint(bus, app, path, focus_end).await;
         focus_first = hint.answered;
-        if Instant::now() < walk_end && hint.spine.values().any(|child| !walk.seen.contains(child))
+        if Instant::now() < focus_end && hint.spine.values().any(|child| !walk.seen.contains(child))
         {
             let spine = walk_window(&scope, &hint, true).await?;
             walk.join_spine(spine)?;
@@ -2340,10 +2367,11 @@ async fn program_tree(
             clicks.offer(menu)?;
         }
     }
-    let mut subtrees = Vec::new();
-    for entry in cut.iter().take(PROGRAM_CUT_VIEWS) {
-        subtrees.push(cut_view(&scope, entry).await);
-    }
+    let subtrees = run_ax::pipelined(cut.iter().take(PROGRAM_CUT_VIEWS).map(|entry| {
+        let scope = &scope;
+        async move { Ok(cut_view(scope, entry).await) }
+    }))
+    .await?;
     let mut cut = TreeCut {
         count: cut.len(),
         reasons: cut.iter().map(|(_, reason)| *reason).collect(),
@@ -2377,7 +2405,7 @@ async fn program_tree(
             app,
             path,
             node.path_as_str(),
-            (*states, *role, gtk4),
+            (*states, *role),
             (drawable, *viewport),
         )
         .await
@@ -2405,16 +2433,13 @@ async fn read_editable(
     app: &str,
     window: &str,
     object: &str,
-    (states, role, gtk4): (StateSet, u32, bool),
+    (states, role): (StateSet, u32),
     (drawable, viewport): (Rect, Rect),
 ) -> Result<Editable> {
     let interfaces: Vec<String> = call(bus, app, object, ACC, "GetInterfaces", &()).await?;
-    // GTK4 reports the effective enabled state as Sensitive alone, and office
-    // document paragraphs (LibreOffice) report Enabled without Sensitive. The
-    // Text interface still carries the readback that proves an insertion.
+    // The Text interface carries the readback that proves an insertion.
     require(
-        (states.contains(State::Enabled) || gtk4)
-            && editable_sensitive(states, role)
+        editable_sensitive(states, role)
             && states.contains(State::Focusable)
             && interfaces.iter().any(|i| i == TEXT),
         EDITABLE_UNAVAILABLE,

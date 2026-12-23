@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.0.43 — 2026-12-23
+
+### What you will notice
+
+- Choose from lists Chrome draws, including suggestions and drop-downs.
+- Enlarge part of a picture and click using the close-up’s coordinates.
+- Send a Run with short click, type and key steps.
+- Leave out session IDs when observing or closing your only open session.
+- Start with a published build and verify a saved file through MCP.
+
+### Browser
+
+- **LAW4** Use position clicks or keys on Chrome’s native lists, with popup locations in the observation and a recovery hint when a popup blocks a page control (Product `3eeec95`, Lab `c3035a2`). The release team solved all 20 attempts on `3c992dd` in at most 10 turns, with five tries per task across four web tasks, after earlier v0.0.41 and v0.0.42 trials where two tasks had 9 of 10 successes with one attempt trapped for up to 30 turns, one had 0 successes in 8 passes and one had 1 in 3.
+
+### Programs
+
+- **HERE3** A Program click that moves focus to the clicked field can report `changed_at_point`, and Browser position presses recheck the receiver after hover (Product `8a634d1`, Lab `cbd7519`). The release team's Tk check reported the clicked place on all 6 focus transfers, and a second Browser press during a changing hover colour can still return `stale_region`.
+
+### Runs
+
+- **PLAN1** Put ordinary actions directly in `steps`, and let a short Browser `type` focus its named field before typing, with separate focus receipts (Product `76deb65`, Lab `1e79e21`). The turn and token measurements below include both PLAN1 and ONE1.
+
+### Replies
+
+- **ONE1** Leave out `capsule_id` and `incarnation` for operations that can select the sole session, and use the binding in the reply when the server asks you to choose among several sessions (Product `5491ad8`, Lab `3c227db`). Its effect on written tokens was measured together with PLAN1.
+- **LENS1** Request `area` for a close-up with its own action coordinates or `areas` for a read-only comparison (Product `26aa964`, Lab `271f6ae`). The release team solved 6 of 20 hard visual tasks in one pass with a similar client-side close-up on v0.0.42, up from 4 of 20 in each of three earlier versions, a difference that may be chance (built-in close-up not measured).
+
+### Installation
+
+- **QUICK1** The public quick start uses a published release to reach the first saved and re-read text through MCP (Product `80241fa`, Lab `db3aef7`). On one x86_64 host, the release team measured 3 min 7 s from an empty Ubuntu 24.04 container, compared with 5 min 54 s using the old guide (aarch64, attestation and registration in an AI application were not checked live). [Quick start](docs/AGENT_INSTALL.md#quick-start)
+
+### For agents that already use 0.0.42
+
+On the same MCP connection with one open session, omit the binding for `standpoint_observe`, `standpoint_session_close` and `standpoint_session_resume`. Keep the original `observation_id` when verifying by `proposal_id`. If a call returns `NO_LEASE` with `session_binding_required`, select a binding from `result.sessions`. Proposals still use the opaque context of the issuing view.
+
+In `standpoint_run`, use short forms such as `{"kind":"click","target":"<issued ID>"}`, `{"kind":"type","target":"<issued field ID>","text":"Ada"}` and `{"kind":"key","keysym":"End"}`. Read `result.focus_receipts` for a focus click inserted before typing and `result.receipts` for your submitted steps. The extended form remains available for explicit targets, proofs and waits. [Run examples](docs/RUNBOOK.md#run-a-bounded-plan)
+
+For `standpoint_observe`, give `area` in whole-picture pixels and use the returned `context` for positions in the enlarged image. Give two `areas` for a read-only comparison. When `browser_popups` shows a Chrome list, use `click_at` or `key_visible` with that view. If `browser_popup_open` asks you to close the popup, send Escape with `key_visible` before pressing the page control. [Close-ups](docs/RUNBOOK.md#look-closely-at-part-of-a-picture) · [Native popups](docs/RUNBOOK.md#use-a-native-browser-popup)
+
+### Known issues
+
+- Chrome’s native-list trap in v0.0.42 is repaired by LAW4 for ordinary lists. Recognized permission, password and payment prompts still require human control.
+- The field-to-field `changed_elsewhere` mislabel is repaired by HERE3 in the Tk check. A position click whose effect lands elsewhere can still return `UNPROVED`. Read `result.changed` when present.
+- A second press on a Browser button whose hover colour is still changing can still be refused with `stale_region`. Look again before retrying an unsent press. A blinking caret can still cause `stale_region` in a Browser Run.
+- Input aimed at a frame can still be refused. A frame that takes the point or focus between the last check and dispatch can leave the step `UNPROVED`.
+- The prior visual-editor comparison solved 4 of 20 tasks with either client method. The solve rate with the built-in close-up was not measured.
+- The release team measured a Chrome click by target at 228 ms on v0.0.41 and 251 ms on v0.0.42 in one window, about 23 ms slower. The result is unconfirmed and timing on v0.0.43 was not measured.
+- If the viewer closes while a person has control, reopen it with `standpoint view ID` and press Stop while the repair is under way. After the person returns control, call `standpoint_session_resume`.
+
+### Release evidence
+
+In one plain pass per build with one small local model on one machine, the release team solved 95 of 95 web tasks on `3c992dd` before LENS1, HERE3 and QUICK1, with no false “done”, 545 model turns and about 195 written tokens per turn. Published v0.0.42 solved 91 of 95 tasks in 635 turns with about 254 written tokens per turn. Another pass may lose one or two tasks.
+
+On one x86_64 machine the release team also ran 139 recordings without a model on `3c992dd` and the v0.0.42 cut. Both solved the same 130 tasks, with no new failure. The `3c992dd` commit removed a tracked Python bytecode file from the source tree.
+
+The Product integration range after REL42 is `6ab345d..8a634d1`, with ONE1 at `5491ad8` also included here. `lab.lock` matches Lab revision `0d81bbfa315d16b65fef87fc291c41d211dbc45c` and satisfies the exact-pair revision rule. Full installed exact-pair qualification is pending. [Release qualification](docs/RUNBOOK.md#release-qualification)
+
 ## 0.0.42 — 2026-12-23
 
 ### What you will notice

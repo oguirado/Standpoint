@@ -26,7 +26,7 @@ from standpoint.control import (
     decode_message, project_reply_remedy, stdio_lines,
 )
 from standpoint.effects import delivery_evidence
-from standpoint.observation import PNG, SCHEMA as OBSERVATION_SCHEMA
+from standpoint.observation import LENS_SCHEMA, PNG, SCHEMA as OBSERVATION_SCHEMA
 from standpoint.program import _dispatch_trace
 from standpoint.protocol import RUN, RUN_TOOL, endpoint_tools, mcp_input_schema, refusal_message, validate
 from standpoint.session import digest, json_bytes
@@ -739,6 +739,8 @@ def _dispatch_bound_call(dispatcher, tool, params, identity, call):
         with dispatcher._contexts_lock:
             scope = dispatcher._context_scope
             entry = dispatcher._contexts.get(token)
+            if entry is None and action is not None and dispatcher.authority is None:
+                entry = dispatcher._lens_context(token)
             if entry is None and action is None and dispatcher.authority is None:
                 entry = dispatcher._opaque_cleanup_grant(scope, token, principal)
             if entry is None:
@@ -896,8 +898,11 @@ def _run_wait_view(dispatcher, dispatch, arguments, identity, call, reply):
     if not isinstance(lease, dict) or not reply["ok"] or arguments.get("mode", "execute") != "execute":
         return reply
     step = arguments["steps"][-1]
-    wait = step.get("wait_until", {})
-    if step["action"]["kind"] != "wait" or wait.get("kind") not in {"appears", "text_stable"}:
+    if not isinstance(step, dict):
+        return reply
+    action, wait = step.get("action"), step.get("wait_until")
+    if (not isinstance(action, dict) or action.get("kind") != "wait"
+            or not isinstance(wait, dict) or wait.get("kind") not in {"appears", "text_stable"}):
         return reply
     compact = arguments.get("return") == "compact"
     unmet = result["status"] == "STOPPED" and result["stop_index"] == len(arguments["steps"]) - 1 \
@@ -1221,6 +1226,8 @@ def _observation_content(reply, dispatcher, identity):
     reader = getattr(dispatcher, "observation_image", None)
     data = reader(reference, identity) if callable(reader) else None
     if data is None or observed["image"]["sha256"] != reference["sha256"]:
+        if observed.get("schema") == LENS_SCHEMA:
+            return reply | {"result": observed | {"image": {"status": "failed"}}}, None
         public = observed | {"image": {"status": "failed"},
                              "capabilities": observed["capabilities"] | {"image": False},
                              "limitations": [*observed["limitations"], "image_evidence_unavailable"]}

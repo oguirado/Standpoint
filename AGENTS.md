@@ -1,6 +1,6 @@
 # Working on Standpoint
 
-Use the [standalone guide](docs/AGENT_INSTALL.md) to install Standpoint, connect an MCP client and verify a saved document.
+Use the [quick start](docs/AGENT_INSTALL.md#quick-start) to install a release, connect an MCP client and verify a saved document. The same guide covers source builds.
 
 ## Contributing
 

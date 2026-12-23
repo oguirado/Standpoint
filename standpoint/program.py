@@ -477,7 +477,9 @@ class ProgramControls:
                    if (name, box) == (target["name"], bounds)]
         return matched[0] if len(matched) == 1 else None
 
-    def click_refusal(self, target, *, calculator):
+    def click_refusal(self, target, *, calculator=None):
+        if calculator is None:
+            calculator = bool(self.values)
         if calculator:
             if target["role"] != "button" or target["name"] not in _CALCULATOR_BUTTONS or len(self.values) != 1:
                 return "calculator_value_unavailable"
@@ -499,13 +501,9 @@ def _process_stat(pid, birth):
 class ProgramReadback:
     """Read live controls from the private bus of a resident-owned Program."""
 
-    def __init__(self, allocation, session, argv):
+    def __init__(self, allocation, session, _argv=None):
         self.allocation, self.session = allocation, session
         self.binding = allocation.binding
-        executable = Path(self.binding["binding"]["executable"]).name
-        self.calculator = executable == "gnome-calculator"
-        self.editor = executable == "gedit"
-        self.question = executable == "zenity" and argv[1:] == ["--question"]
 
     def window(self, meta):
         return program_window(self.session, self.binding["binding"], meta)
@@ -543,9 +541,7 @@ class ProgramReadback:
             return None
 
         kind = "controls"
-        if self.question:
-            kind = "question"
-        elif self.editor and _save_as_window(window):
+        if getattr(self.allocation, "program_documents", None) is not None and _save_as_window(window):
             kind = "save_as"
         request = dict(drawable=window.drawable, main=window.main, title=window.title,
                        root_origin=window.root_origin, size=window.size, parent=window.parent,
@@ -593,7 +589,7 @@ class ProgramReadback:
         """Join a retained child exit status to disappearance on its owned display."""
         _, pid, birth = window.drawable
         app = self.binding["app"]
-        if not self.question or window.main != window.drawable[0] or (app["pid"], app["start_time"]) != (pid, birth):
+        if window.main != window.drawable[0] or (app["pid"], app["start_time"]) != (pid, birth):
             return None
         try:
             proc = _process_stat(pid, birth)
@@ -657,7 +653,7 @@ def _interaction_witness(observed, action, readback):
                        and "click" in row["actions"] and row["source"] == "atspi"), None)
         if target is None:
             raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", "click_target_not_issued")
-        if reason := controls.click_refusal(target, calculator=readback.calculator):
+        if reason := controls.click_refusal(target):
             raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", reason)
     elif action["element_id"] is not None or controls.focus is None or key != "tab" and not controls.dialog:
         raise ProgramActionRefused("UNSUPPORTED_CAPABILITY", "key_effect_unavailable")
@@ -1163,7 +1159,7 @@ def open_program(allocation, argv):
             except OSError:
                 pass
     allocation.program_document = document
-    readback = ProgramReadback(allocation, session, argv) if "bus" in binding else None
+    readback = ProgramReadback(allocation, session) if "bus" in binding else None
     allocation.program_readback = readback
     save_as = None
     if editor and readback is not None:

@@ -1,6 +1,6 @@
 # Standpoint truth map
 
-REL42 `lab.lock` pins `072d328efc1352152dd6909f604e50c99ee6a209` [MEASURED]. Full installed exact-pair qualification is absent. Lab receipt `d3d4fcf` records the historical REL37 aarch64 wheel, RECORD and extracted-wheel MCP at Product `e8b622d` with Lab pinned to `7d4272136b1bbc48014d7096161c6229fd7d84c4` [CITED]. [Release](CHANGELOG.md#0042--2026-12-23) · [Release qualification](docs/RUNBOOK.md#release-qualification)
+REL43 `lab.lock` pins `0d81bbfa315d16b65fef87fc291c41d211dbc45c` [MEASURED]. Full installed exact-pair qualification is absent. Lab receipt `d3d4fcf` records the historical REL37 aarch64 wheel, RECORD and extracted-wheel MCP at Product `e8b622d` with Lab pinned to `7d4272136b1bbc48014d7096161c6229fd7d84c4` [CITED]. [Release](CHANGELOG.md#0043--2026-12-23) · [Release qualification](docs/RUNBOOK.md#release-qualification)
 
 ## Promises
 

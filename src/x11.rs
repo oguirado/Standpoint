@@ -574,7 +574,7 @@ pub fn focus(x: &X, id: u32) -> Result<u32> {
     Err(Fault::refuse("focus_mismatch"))
 }
 /// The concrete WM_TRANSIENT_FOR parent, if any.
-pub(crate) fn transient(x: &X, id: u32) -> Result<Option<u32>> {
+pub(crate) fn transient_parent(x: &X, id: u32) -> Result<Option<u32>> {
     let (parent_atom, window) = (AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW);
     let property = x.get_property(false, id, parent_atom, window, 0, 1)?;
     let v = property.reply().map_err(|e| target_error(id, e))?;
@@ -587,6 +587,11 @@ pub(crate) fn transient(x: &X, id: u32) -> Result<Option<u32>> {
         .filter(|&id| id != 0);
     let valid = v.type_ == u32::from(window) && v.value_len == 1 && v.bytes_after == 0;
     require(valid && parent.is_some(), "invalid_transient")?;
+    Ok(parent)
+}
+
+pub(crate) fn transient(x: &X, id: u32) -> Result<Option<u32>> {
+    let parent = transient_parent(x, id)?;
     // SDL can mark a normal root child transient for the window group.
     // The root sentinel is never a concrete dialog parent or proof of ownership.
     if parent == Some(root(x)) && window_type_normal(x, id)? == Some(true) && top(x, id)? == id {
@@ -5590,6 +5595,13 @@ fn grabbed_input(x: &X) -> Result<bool> {
 /// Validate the browser rectangle under a server grab. Resource ownership comes from
 /// XRes, including for popups and their viewable children.
 pub(crate) fn browser_surface(x: &X, w: &Witness) -> Result<Vec<SurfaceRect>> {
+    Ok(browser_windows(x, w)?
+        .into_iter()
+        .map(|(_, rect)| rect)
+        .collect())
+}
+
+pub(crate) fn browser_windows(x: &X, w: &Witness) -> Result<Vec<(u32, SurfaceRect)>> {
     require(w.parent == root(x), "stale_geometry")?;
     require(start(w.pid)? == w.start_time, "stale_process")?;
     live(x, w, false)?;
@@ -5616,7 +5628,7 @@ pub(crate) fn browser_surface(x: &X, w: &Witness) -> Result<Vec<SurfaceRect>> {
             return Ok(false);
         }
         checked_pixels(x, id, same_client).map_err(cover_fault)?;
-        popups.push(rect);
+        popups.push((id, rect));
         Ok(true)
     })?;
     checked_pixels(x, w.xid, same_client).map_err(cover_fault)?;
@@ -5682,6 +5694,19 @@ pub(crate) fn browser_tooltips(
         }
         Ok(true)
     })
+}
+
+/// A named page press cannot operate the browser's own menu or chooser.
+pub(crate) fn require_browser_page(x: &X, w: &Witness) -> Result<()> {
+    if browser_windows(x, w)?.is_empty() {
+        return Ok(());
+    }
+    match browser_tooltips(x, w, None, |_, _| {}) {
+        Err(error) if error.code == "unproved_browser_popup" => {
+            Err(Fault::refuse("browser_popup_open"))
+        }
+        result => result,
+    }
 }
 
 /// Called under the same grab as browser_surface and browser_tooltips, only
@@ -5887,6 +5912,17 @@ pub(crate) fn keyboard(x: &X) -> Result<Option<u32>> {
         return Ok(None);
     }
     top(x, focus).map(Some)
+}
+
+/// A mapped toplevel can decline keyboard input through ICCCM's input hint.
+pub(crate) fn accepts_keyboard(x: &X, id: u32) -> Result<bool> {
+    let hints = x
+        .get_property(false, id, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, 0, 2)?
+        .reply()?;
+    let mut words = hints.value32().into_iter().flatten();
+    Ok(words
+        .next()
+        .is_none_or(|flags| flags & 1 == 0 || words.next() == Some(1)))
 }
 
 /// The screen where `w` is, with the popups above it.

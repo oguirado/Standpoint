@@ -1,6 +1,7 @@
 """Public observation projections and owner-private evidence."""
 
 import json
+from io import BytesIO
 import os
 import re
 import stat
@@ -8,13 +9,14 @@ import time
 from uuid import uuid4
 
 from standpoint.program import _CALCULATOR_BUTTONS, _dispatch_span
-from standpoint.protocol import CLIPBOARD_ACTIONS, program_ax_state
+from standpoint.protocol import CLIPBOARD_ACTIONS, InvalidRequest, program_ax_state
 from standpoint.session import digest, json_bytes, require
 
 
 SCHEMA = "standpoint.observation/v1"
 TARGET_PAGE_SCHEMA = "standpoint.observation.targets-page/v1"
 TEXT_PAGE_SCHEMA = "standpoint.observation.text-page/v1"
+LENS_SCHEMA = "standpoint.observation.lens/v1"
 PNG = "image/png"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 # The native RGB extent is bounded independently. Allow encoder overhead at that limit.
@@ -327,6 +329,66 @@ def _image(frame, evidence):
         return {"mime_type": PNG, "sha256": ref["sha256"], "evidence": ref}
     except (OSError, ValueError):
         return {"status": "failed"}
+
+
+def picture_lens(frame, evidence, areas):
+    from PIL import Image
+
+    panels, parts, offset = [], [], 0
+    for area in areas:
+        x, y, w, h = (area[key] for key in "xywh")
+        factor = max(1, min(12, round(1000 / max(w, h))))
+        with Image.open(BytesIO(frame.encode_png((x, y, w, h)))) as crop:
+            require(crop.size == (w, h), "invalid observation crop")
+            panel = crop.convert("RGB").resize((w * factor, h * factor), Image.Resampling.NEAREST)
+        parts.append({"area": area, "factor": factor, "x": offset})
+        panels.append(panel)
+        offset += panel.width
+    image = panels[0]
+    fields = {key: parts[0][key] for key in ("area", "factor")}
+    if len(panels) == 2:
+        image = Image.new("RGB", (offset, max(panel.height for panel in panels)), "white")
+        for panel, part in zip(panels, parts, strict=True):
+            image.paste(panel, (part["x"], 0))
+        fields = {"areas": parts}
+    out = BytesIO()
+    image.save(out, "PNG")
+    ref = evidence.publish(out.getvalue(), "png", IMAGE_LIMIT)
+    return fields | {"width": image.width, "height": image.height,
+                     "image": {"mime_type": PNG, "sha256": ref["sha256"], "evidence": ref}}
+
+
+def lens_action(action, area, factor):
+    """Translate the enlarged pixel grid to the same retained whole-picture grid."""
+    def point(raw, path):
+        mapped = {}
+        for axis, extent in (("x", "w"), ("y", "h")):
+            value = raw[axis]
+            if not 0 <= value < area[extent] * factor:
+                raise InvalidRequest(-32602, f"{path}/{axis}", "out_of_bounds", "coordinate inside the close-up")
+            mapped[axis] = area[axis] + value // factor
+        return raw | mapped
+
+    mapped = action.copy()
+    if "x" in action and "y" in action:
+        mapped = point(action, "/action")
+    if action["kind"] == "drag":
+        for end in ("from", "to"):
+            mapped[end] = point(action[end], f"/action/{end}")
+    if "path" in action:
+        mapped["path"] = [point(place, f"/action/path/{index}") for index, place in enumerate(action["path"])]
+    if "by" in action:
+        by = action["by"]
+        mapped["by"] = by | {axis: round(by[axis] / factor) for axis in ("dx", "dy")}
+    region = action.get("region")
+    if region is None:
+        mapped["region"] = area
+    else:
+        start = point({axis: region[axis] for axis in "xy"}, "/action/region")
+        end = point({"x": region["x"] + region["w"] - 1, "y": region["y"] + region["h"] - 1},
+                    "/action/region")
+        mapped["region"] = start | {"w": end["x"] - start["x"] + 1, "h": end["y"] - start["y"] + 1}
+    return mapped
 
 
 def _ocr_package_limitations(reasons):
@@ -807,12 +869,6 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         limitations.append("image_" + image["status"])
     if ocr["status"] != "available" and (not compact or "ocr" in include):
         limitations.append("ocr_" + ocr["status"])
-    if kind == "browser":
-        limitations.extend(
-            f"unproved_browser_popup:{target['id']}"
-            for target in inventory
-            if target["source"] == "cdp" and target["id"].startswith("datalist-")
-        )
     ocr_reasons = set()
     if label_marks:
         confidence = dict.fromkeys(filterable) if filterable else None
@@ -985,8 +1041,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         result["ax_click_targets_omitted"] = click_omission_count
     if coverage is not None:
         result["ax_coverage"] = coverage
-    if popups and kind == "program":
-        result["program_popups"] = [dict(zip("xywh", box, strict=True)) for box in popups]
+    if popups and kind in ("program", "browser"):
+        result[f"{kind}_popups"] = [dict(zip("xywh", box, strict=True)) for box in popups]
     if compact:
         if image_reason:
             result["image_reason"] = image_reason

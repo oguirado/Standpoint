@@ -77,6 +77,12 @@
       }
     },
     "Empty": {"type": "object", "additionalProperties": false, "required": [], "properties": {}},
+    "ObservationReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observation_id"],
+      "properties": {"observation_id": {"$ref": "#/$defs/Id"}}
+    },
     "Pace": {
       "type": "object",
       "additionalProperties": false,
@@ -160,9 +166,16 @@
       "type": "object",
       "additionalProperties": false,
       "required": [],
-      "not": {"required": ["cursor", "include"]},
+      "not": {"anyOf": [
+        {"required": ["cursor", "include"]},
+        {"required": ["cursor", "area"]},
+        {"required": ["cursor", "areas"]},
+        {"required": ["area", "areas"]}
+      ]},
       "properties": {
         "cursor": {"$ref": "#/$defs/ObservationCursor"},
+        "area": {"$ref": "decision-v1.schema.json#/$defs/Region", "description": "Enlarge a part of the current picture. Act in the returned context's pixel coordinates."},
+        "areas": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "decision-v1.schema.json#/$defs/Region"}, "description": "Compare two parts of the current picture side by side."},
         "include": {
           "type": "array",
           "description": "Use labels for a compact observation with OCR labels on retained visual marks, as targets gives by itself when no element of the view has a name. In a compact observation, ocr also requests those labels.",
@@ -172,6 +185,37 @@
           "uniqueItems": true
         }
       }
+    },
+    "ObservationLens": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "session_id", "observation_id", "frame_id", "width", "height", "image"],
+      "properties": {
+        "schema": {"const": "standpoint.observation.lens/v1"},
+        "session_id": {"$ref": "#/$defs/Id"},
+        "observation_id": {"$ref": "#/$defs/Id"},
+        "frame_id": {"$ref": "#/$defs/Id"},
+        "width": {"type": "integer", "minimum": 1},
+        "height": {"type": "integer", "minimum": 1},
+        "area": {"$ref": "decision-v1.schema.json#/$defs/Region"},
+        "factor": {"type": "integer", "minimum": 1, "maximum": 12},
+        "areas": {
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["area", "factor", "x"],
+            "properties": {
+              "area": {"$ref": "decision-v1.schema.json#/$defs/Region"},
+              "factor": {"type": "integer", "minimum": 1, "maximum": 12},
+              "x": {"type": "integer", "minimum": 0}
+            }
+          }
+        },
+        "image": {"$ref": "observation-v1.schema.json#/$defs/Image"}
+      },
+      "oneOf": [
+        {"required": ["area", "factor"]},
+        {"required": ["areas"], "not": {"anyOf": [{"required": ["area"]}, {"required": ["factor"]}]}}
+      ]
     },
     "ObservationTargetsPage": {
       "type": "object",
@@ -403,7 +447,7 @@
           "description": "Close the bound session.",
           "properties": {
             "op": {"const": "standpoint.session.close"},
-            "context": {"$ref": "#/$defs/Session"},
+            "context": {"oneOf": [{"$ref": "#/$defs/Session"}, {"$ref": "#/$defs/Empty"}]},
             "args": {"$ref": "#/$defs/Empty"}
           }
         },
@@ -411,7 +455,7 @@
           "description": "Observe the bound session.",
           "properties": {
             "op": {"const": "standpoint.observe"},
-            "context": {"$ref": "#/$defs/Session"},
+            "context": {"oneOf": [{"$ref": "#/$defs/Session"}, {"$ref": "#/$defs/Empty"}]},
             "args": {"$ref": "#/$defs/Observe"}
           }
         },
@@ -427,7 +471,7 @@
           "description": "Wait for verification of the identified proposal.",
           "properties": {
             "op": {"enum": ["standpoint.wait_verify", "standpoint.wait.verify"]},
-            "context": {"$ref": "#/$defs/Target"},
+            "context": {"oneOf": [{"$ref": "#/$defs/Target"}, {"$ref": "#/$defs/ObservationReference"}]},
             "args": {"$ref": "#/$defs/WaitVerify"}
           }
         },
@@ -435,7 +479,7 @@
           "description": "Resume after the native viewer returns control.",
           "properties": {
             "op": {"const": "standpoint.session.resume"},
-            "context": {"$ref": "#/$defs/Session"},
+            "context": {"oneOf": [{"$ref": "#/$defs/Session"}, {"$ref": "#/$defs/Empty"}]},
             "args": {"$ref": "#/$defs/Empty"}
           }
         }
@@ -810,6 +854,18 @@
         "retry_after_ms": {"type": "integer", "minimum": 0},
         "next_action": {"$ref": "#/$defs/DiagnosticText"},
         "next_context": {"$ref": "#/$defs/Session"},
+        "sessions": {
+          "description": "Session choices on the requesting connection when its binding is required.",
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["session_id", "state"],
+            "properties": {
+              "session_id": {"$ref": "#/$defs/Id"},
+              "state": {"type": "string"},
+              "context": {"$ref": "#/$defs/Session"}
+            }
+          }
+        },
         "observation": true,
         "changed": {
           "description": "Window or page areas that changed after a click or a pointer gesture. No proof that it caused them. repeats: the area also moves by itself.",
@@ -909,6 +965,17 @@
             "ok": {"const": true},
             "op": {"enum": ["standpoint.session.open", "standpoint.observe", "standpoint.propose"]}
           }}
+        },
+        {
+          "if": {"properties": {"result": {
+            "required": ["schema"],
+            "properties": {"schema": {"const": "standpoint.observation.lens/v1"}}
+          }}},
+          "then": {"properties": {
+            "ok": {"const": true},
+            "op": {"const": "standpoint.observe"},
+            "result": {"$ref": "#/$defs/ObservationLens"}
+          }, "not": {"required": ["context"], "properties": {"result": {"required": ["areas"]}}}}
         },
         {
           "if": {"properties": {"result": {

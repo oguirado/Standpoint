@@ -27,7 +27,7 @@ use crate::{
     budget::{Kind, RequestBudget},
     cdp::{
         Browser, BrowserField, BrowserInput, BrowserRasterReadback, JavaScriptDialog,
-        OwnedDocument, PaintReadiness, ProfilePort, Registration, click_fault,
+        NativePopupField, OwnedDocument, PaintReadiness, ProfilePort, Registration, click_fault,
     },
     effect::Document,
     environment::{self, Owned},
@@ -3956,44 +3956,47 @@ impl Binding {
             })
     }
 
-    /// The window that an input opened, if it is to take the keyboard, as with any window manager.
-    /// It is not if the program has already given the keyboard to another one.
-    fn opened(
-        &self,
-        input: &Opening,
-        windows: &[x11::Shown],
-        keyboard: Option<u32>,
-    ) -> Option<u32> {
-        let new = |window: &&x11::Shown| {
-            window.ours && !window.popup && !input.shown.contains(&window.id)
+    /// Give an input's newly mapped, related window the keyboard during its answer.
+    fn focus_opened(&mut self, input: &Opening) -> Result<bool> {
+        let (Some(parent), Some(program)) = (input.keyboard, &self.program) else {
+            return Ok(false);
         };
-        let window = windows.iter().rev().find(new)?;
-        ((keyboard.is_none() || keyboard == input.keyboard) && self.agent_kept())
-            .then_some(window.id)
-    }
-
-    fn give_keyboard(&mut self, id: u32) -> Result<()> {
-        self.opening = None;
-        x11::grabbed(&self.x, || x11::give_keyboard(&self.x, id))?;
-        self.dead.chosen(id);
-        Ok(())
-    }
-
-    /// The same at the next look, for a window that opened after the answer to its click.
-    fn give_late(&mut self) -> Result<()> {
-        let (Some(input), Some(p)) = (&self.opening, &self.program) else {
-            return Ok(());
-        };
-        let x = &self.x;
-        let (windows, keyboard) = x11::grabbed(x, || {
-            let windows = x11::shown(x, |id| p.ours(x, id))?;
-            Ok((windows, x11::keyboard(x).unwrap_or(None)))
-        })?;
-        if let Some(id) = self.opened(input, &windows, keyboard) {
-            self.give_keyboard(id)?;
-            self.refresh()?;
+        if !self.agent_kept() {
+            return Ok(false);
         }
-        Ok(())
+        let x = &self.x;
+        let target = x11::grabbed(x, || {
+            let keyboard = x11::keyboard(x)?;
+            if keyboard.is_some_and(|id| id != parent) {
+                return Ok(None);
+            }
+            let windows = x11::shown(x, |id| program.ours(x, id))?;
+            let Some(window) = windows
+                .iter()
+                .rev()
+                .find(|window| !window.popup)
+                .filter(|window| window.ours && !input.shown.contains(&window.id))
+            else {
+                return Ok(None);
+            };
+            // A passive window without a proved parent could be a splash or a notice.
+            // It can take focus itself or receive it from the next click.
+            let Ok(Some(transient_for)) = x11::transient_parent(x, window.id) else {
+                return Ok(None);
+            };
+            if !input.shown.contains(&transient_for)
+                || !program.ours(x, transient_for)?
+                || !x11::accepts_keyboard(x, window.id)?
+            {
+                return Ok(None);
+            }
+            x11::give_keyboard(x, window.id)?;
+            Ok(Some(window.id))
+        })?;
+        if let Some(id) = target {
+            self.dead.chosen(id);
+        }
+        Ok(target.is_some())
     }
 
     /// Prove the window that the last checked input left active in this Program. Nothing is sent.
@@ -4439,14 +4442,15 @@ impl Binding {
                             "clipboard_receiver_unproved",
                         );
                     }
-                    require(
-                        input.kind() != "click"
-                            || !at
-                                .popups
-                                .iter()
-                                .any(|&rect| x11::covers(rect, field.center())),
-                        "stale_browser_target",
-                    )?;
+                    if click
+                        && at
+                            .popups
+                            .iter()
+                            .any(|&rect| x11::covers(rect, field.center()))
+                    {
+                        x11::grabbed(&self.x, || x11::require_browser_page(&self.x, &self.w))?;
+                        return Err(Fault::refuse("stale_browser_target"));
+                    }
                     require(
                         browser_actions(can_click, can_type, can_key, field)
                             .contains(&input.kind()),
@@ -4474,10 +4478,10 @@ impl Binding {
                 if click {
                     x11::grabbed(&self.x, || {
                         let popups = x11::browser_surface(&self.x, &self.w)?;
-                        require(
-                            !popups.iter().any(|&rect| x11::covers(rect, field.center())),
-                            "stale_browser_target",
-                        )?;
+                        if popups.iter().any(|&rect| x11::covers(rect, field.center())) {
+                            x11::require_browser_page(&self.x, &self.w)?;
+                            return Err(Fault::refuse("stale_browser_target"));
+                        }
                         if press.is_none() {
                             feedback = crate::cdp::ClickFeedback::for_field(
                                 &self.x, &self.w, field, &popups,
@@ -4780,7 +4784,10 @@ impl Binding {
             if fault.rc == 2
                 && matches!(
                     fault.code.as_str(),
-                    "unproved_browser_popup" | "browser_tooltip_overlap" | "js_dialog_open"
+                    "unproved_browser_popup"
+                        | "browser_popup_open"
+                        | "browser_tooltip_overlap"
+                        | "js_dialog_open"
                 )
             {
                 fault.detail = format!("{}_pre_input", fault.code);
@@ -4996,9 +5003,6 @@ impl Binding {
         }
         if self.activation.is_none() {
             self.refresh()?;
-            if !passive {
-                self.give_late()?;
-            }
             #[cfg(test)]
             tests::interpose(&tests::AFTER_CAPTURE_REFRESH);
         }
@@ -5161,7 +5165,10 @@ impl Binding {
                     };
                     let mut paint = (false, false);
                     let result = timed("observe_capture", || {
-                        x11::capture_browser(&self.x, &w, &mut browser_popups)
+                        x11::grabbed(&self.x, || {
+                            browser_popups = x11::browser_windows(&self.x, &w)?;
+                            x11::captured_screen(&self.x, &w)
+                        })
                     })?;
                     #[cfg(test)]
                     if tests::ROTATE_BROWSER_AFTER_PIXELS.replace(false) {
@@ -5196,7 +5203,7 @@ impl Binding {
                     Ok(result)
                 }
                 Some(_) => timed("observe_capture", || {
-                    x11::capture_browser(&self.x, &w, &mut browser_popups)
+                    x11::capture_browser(&self.x, &w, &mut Vec::new())
                 }),
                 _ => timed("observe_capture", pixels),
             },
@@ -5398,7 +5405,8 @@ impl Binding {
                 world_revision,
                 first_paint_pending,
                 paint_pending,
-                popups: browser_popups,
+                popups: browser_popups.iter().map(|&(_, rect)| rect).collect(),
+                popup_windows: browser_popups,
                 fields: None,
                 tab_offer: None,
             });
@@ -5557,6 +5565,16 @@ impl Binding {
         }
         self.holds(issued)?;
         require(issued.1 != u64::MAX, "epoch_exhausted")?;
+        let browser_click = match *g {
+            Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y)))
+                if focus.is_none() && run_hover.is_none() =>
+            {
+                Some((x, y))
+            }
+            _ => None,
+        };
+        let mut browser_hit = None;
+        let mut native_popup = None;
         if let (Some(browser), Some(proof)) = (&mut self.owned_browser, raster) {
             require(
                 match g {
@@ -5576,8 +5594,15 @@ impl Binding {
                 .as_ref()
                 .filter(|at| at.frame == frame)
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
-            if !matches!(g, Gesture::VisualText(_)) {
-                check_browser_raster_surface(&at.popups, g, proof.region)?;
+            let popup_input = !proof.native_popups.is_empty();
+            if !popup_input
+                && !matches!(g, Gesture::VisualText(_))
+                && let Err(error) = check_browser_raster_surface(&at.popups, g, proof.region)
+            {
+                if self.dead.surface == Surface::Screen {
+                    x11::grabbed(&self.x, || x11::require_browser_page(&self.x, &self.w))?;
+                }
+                return Err(error);
             }
             let owned = self.owned.as_mut().expect("owned browser");
             owned.check_profile_roots()?;
@@ -5589,14 +5614,35 @@ impl Binding {
                 .port
                 .check_owned_document(&browser.profile, &self.x, &self.w, &at.document)?;
             require(at.document.tab_selected, "unsupported_capability")?;
-            let readback = browser
+            let fields = browser
                 .port
-                .owned_fields(&at.document, &self.w, frame, self.sequence)
-                .and_then(|fields| {
-                    if let (Some(press), &Gesture::Click(x, y)) = (&mut browser_press, g) {
-                        press.control = run_grounding::clicked_control(&fields, (x, y));
-                    }
-                    browser.port.prepare_raster_readback(
+                .owned_fields(&at.document, &self.w, frame, self.sequence)?;
+            let readback = if popup_input {
+                let field = browser
+                    .port
+                    .focused_popup_field(&at.document, &self.w, &fields)?;
+                for sample in &proof.native_popups {
+                    sample.protected(field)?;
+                }
+                let checked = aims(g).first().and_then(|&(px, py)| {
+                    proof
+                        .native_popups
+                        .iter()
+                        .rev()
+                        .find(|sample| x11::covers(sample.rect, [px.into(), py.into()]))
+                        .map(|sample| sample.id)
+                });
+                native_popup = Some((checked, at.popup_windows.clone()));
+                None
+            } else {
+                if let Some(point) = browser_click
+                    && let Some(hit) = browser.port.raster_hit(&at.document, &self.w, point)?
+                {
+                    browser_hit = Some((point, hit));
+                }
+                browser
+                    .port
+                    .prepare_raster_readback(
                         &at.document,
                         &self.w,
                         &fields,
@@ -5604,11 +5650,15 @@ impl Binding {
                         g,
                         proof.region,
                     )
-                });
+                    .inspect(|_| {
+                        if let (Some(press), &Gesture::Click(x, y)) = (&mut browser_press, g) {
+                            press.control = run_grounding::clicked_control(&fields, (x, y));
+                        }
+                    })?
+            };
             browser
                 .port
                 .check_owned_document(&browser.profile, &self.x, &self.w, &at.document)?;
-            let readback = readback?;
             if matches!(g, Gesture::VisualText(_)) {
                 if let Some(field) = readback
                     .as_ref()
@@ -5884,6 +5934,7 @@ impl Binding {
         let mut attempted = false;
         // The last release of this input has its reply. No later event takes that back.
         let mut acknowledged = false;
+        let mut opening = None;
         // The server of a Browser drag whose release is not proved.
         let mut held = None;
         let mut pointer_events = None;
@@ -5916,8 +5967,19 @@ impl Binding {
         let press_readback = RefCell::new(None);
         let browser_drag = staged_browser_point.is_some()
             && matches!(g, Gesture::Pointer(PointerAction::Drag(..)));
-        let stage_click = focus.is_none() && (staged_point.is_some() || unbound_raster_click);
+        let stage_click = focus.is_none()
+            && native_popup.is_none()
+            && (staged_point.is_some() || unbound_raster_click);
         let measure_hover = self.owned_browser.is_some() && run_hover.is_none();
+        let open_program = self.on_screen()
+            && run_hover.is_none()
+            && focus.is_none()
+            && matches!(
+                g,
+                Gesture::Click(..)
+                    | Gesture::Chord(_)
+                    | Gesture::Pointer(PointerAction::DoubleClick(_))
+            );
         let mut pointed = None;
         let mut pending = Vec::new();
         let mut hover_events = Some(&mut pending);
@@ -5973,6 +6035,14 @@ impl Binding {
                 if let Some(proof) = raster {
                     proof.hide(&popups);
                 }
+            } else if let (Some((_, windows)), Some(proof)) = (&native_popup, raster) {
+                require(
+                    x11::browser_windows(&self.x, &self.w)? == *windows,
+                    "stale_browser_target",
+                )?;
+                for popup in &proof.native_popups {
+                    require(raster_pixels(popup.region)? == popup.rgb, "stale_region")?;
+                }
             } else if let (Some(_), Some(proof)) = (browser, raster) {
                 let popups = x11::browser_surface(&self.x, &self.w)?;
                 require(guard.is_none() || popups.is_empty(), "stale_browser_target")?;
@@ -5999,6 +6069,9 @@ impl Binding {
             let owned_hit = click_point
                 .map(|(px, py)| x11::program_hit(&self.x, picture, px, py, owned))
                 .transpose()?;
+            if let (Some((Some(id), _)), Some(hit)) = (&native_popup, &owned_hit) {
+                require(hit.top(&self.x) == Some(*id), "stale_browser_target")?;
+            }
             if raster.is_none()
                 && self.program.is_some()
                 && let Some(hit) = &owned_hit
@@ -6024,7 +6097,7 @@ impl Binding {
             if let Some(proof) = raster {
                 drain(&self.x, main, geometry, control, dead)?;
                 // A program may hold its own grab on our screen. The input passes through it.
-                let focused = if self.program.is_some() {
+                let focused = if self.program.is_some() || native_popup.is_some() {
                     let focused = self.x.get_input_focus()?.reply()?.focus;
                     if let Some(hold) = &mut hold {
                         let probe = hold.place(&self.x, picture, focused, owned)?;
@@ -6208,7 +6281,15 @@ impl Binding {
                     proof.positioned_program_click.set(positioned_click);
                 } else {
                     require(
-                        proof.aim.holds(&self.x, picture, &self.moving)?,
+                        proof.aim.holds(
+                            &self.x,
+                            picture,
+                            if native_popup.is_some() {
+                                &[]
+                            } else {
+                                &self.moving
+                            },
+                        )?,
                         "stale_region",
                     )?;
                     if proof.differs(&proof.before_rgb, &pixels) {
@@ -6662,6 +6743,15 @@ impl Binding {
                     x11::give_keyboard(&self.x, id)?;
                     dead.chosen(id);
                 }
+                if open_program {
+                    opening = Some(Opening {
+                        shown: x11::shown(&self.x, |_| Ok(true))?
+                            .into_iter()
+                            .map(|w| w.id)
+                            .collect(),
+                        keyboard: x11::keyboard(&self.x)?,
+                    });
+                }
             }
             #[cfg(test)]
             tests::interpose(&tests::BEFORE_FIRST_BYTE);
@@ -6795,18 +6885,30 @@ impl Binding {
                         &self.w,
                         &at.document,
                     )?;
+                    // The pixels after our approach are the press baseline. A
+                    // different DOM receiver cannot inherit that baseline.
+                    if let Some((point, hit)) = browser_hit {
+                        require(
+                            browser.port.raster_hit(&at.document, &self.w, point)? == Some(hit),
+                            "stale_browser_target",
+                        )?;
+                    }
                     let press = match *g {
                         Gesture::Click(x, y) if browser_path.is_some() && run_hover.is_none() => {
                             Some(((x, y), "watch_press"))
                         }
-                        Gesture::Pointer(PointerAction::DoubleClick(point)) => Some((
-                            point,
-                            if run_hover.is_none() {
-                                "watch_press_double"
-                            } else {
-                                "watch_canvas_double"
-                            },
-                        )),
+                        Gesture::Pointer(PointerAction::DoubleClick(point))
+                            if browser_path.is_some() =>
+                        {
+                            Some((
+                                point,
+                                if run_hover.is_none() {
+                                    "watch_press_double"
+                                } else {
+                                    "watch_canvas_double"
+                                },
+                            ))
+                        }
                         _ => None,
                     };
                     let readback = match *g {
@@ -6898,7 +7000,8 @@ impl Binding {
                 )
             })
         };
-        // Look again until the place is as in the picture. Nothing has been sent yet.
+        // Look again until the place is as in the picture. A live DOM hit only
+        // witnesses the approach, since the observation has no hit at this point.
         let again = Instant::now() + AIM_WAIT;
         let aimed = loop {
             match dispatch(None) {
@@ -7074,6 +7177,7 @@ impl Binding {
             None => (delivery, None),
         };
         self.control = issued.1 + 1;
+        self.opening = opening;
         if let Some(feedback) = self.click_feedback.as_mut() {
             feedback.acknowledged();
         }
@@ -8173,6 +8277,7 @@ impl Service {
                             identity: id.clone(),
                             serial: 0,
                             current_document: None,
+                            prompt_pixels: None,
                         },
                     )),
                     Err(e) => {
@@ -9915,6 +10020,7 @@ struct OwnedBrowser {
     identity: String,
     serial: u64,
     current_document: Option<OwnedDocument>,
+    prompt_pixels: Option<(String, Option<&'static str>)>,
 }
 
 fn owned_cdp_deadline(port: &mut ProfilePort) -> Result<()> {
@@ -9924,6 +10030,80 @@ fn owned_cdp_deadline(port: &mut ProfilePort) -> Result<()> {
 }
 
 impl OwnedBrowser {
+    fn check_prompt(
+        &mut self,
+        x: &X,
+        window: &Witness,
+        frame: &Frame,
+        pixels: &[u8],
+    ) -> Result<()> {
+        let Some(at) = self
+            .publication
+            .as_ref()
+            .filter(|at| at.frame == frame.frame_id)
+        else {
+            return Ok(());
+        };
+        // A permission bubble can share the main X window with the page. Only analyze
+        // the browser chrome above the live renderer viewport, below the tab titles.
+        owned_cdp_deadline(&mut self.port)?;
+        let Some(bottom) = self.port.chrome_content_top(&at.document, window)? else {
+            return Ok(());
+        };
+        let height = 50;
+        let Some(top) = bottom.checked_sub(height).filter(|top| *top >= 80) else {
+            return Ok(());
+        };
+        let seen = x11::grabbed(x, || {
+            // A suggestion or menu may itself cover the chrome. Its text can originate
+            // in the renderer and does not identify a prompt in the main window.
+            if x11::browser_surface(x, window)?
+                .iter()
+                .any(|&[_, t, _, b]| t < i64::from(bottom) && b > i64::from(top))
+            {
+                return Ok(None);
+            }
+            x11::captured_region(x, &x11::on_root(x, window), (0, top, frame.width, height))
+                .map(Some)
+        })?;
+        let Some(seen) = seen else {
+            return Ok(());
+        };
+        let digest = frame::digest(&seen);
+        if self
+            .prompt_pixels
+            .as_ref()
+            .is_none_or(|(held, _)| *held != digest)
+        {
+            let stride = usize::from(frame.width) * 3;
+            let start = usize::from(top) * stride;
+            let mut current = std::borrow::Cow::Borrowed(pixels);
+            if pixels[start..start + seen.len()] != seen {
+                current.to_mut()[start..start + seen.len()].copy_from_slice(&seen);
+            }
+            let raster = crate::vision::Raster::new(frame, &current)?;
+            let crop = raster.crop(Some((0, top.into(), frame.width.into(), height.into())))?;
+            let budget = crate::vision::OcrBudget::current(Some(
+                crate::action::mono_ns().saturating_add(450_000_000),
+            ));
+            // Unreadable native chrome supplies no prompt identity. Retry on the next action.
+            self.prompt_pixels = crop.ocr_blocks_bounded(None, budget).ok().map(|(text, _)| {
+                let text = text
+                    .to_lowercase()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (digest.clone(), browser_prompt(&text))
+            });
+        }
+        if let Some((held, Some(reason))) = &self.prompt_pixels
+            && *held == digest
+        {
+            return Err(Fault::refuse(reason));
+        }
+        Ok(())
+    }
+
     fn proves_raster(
         &mut self,
         x: &X,
@@ -9967,8 +10147,87 @@ struct BrowserPublication {
     // Held before or after the pixel capture.
     paint_pending: bool,
     popups: Vec<x11::SurfaceRect>,
+    popup_windows: Vec<(u32, x11::SurfaceRect)>,
     fields: Option<Vec<BrowserField>>,
     tab_offer: Option<crate::cdp::TabOffer>,
+}
+
+fn browser_prompt(text: &str) -> Option<&'static str> {
+    if text.contains("wants to") {
+        Some("browser_permission_prompt")
+    } else if ["save card", "save payment", "pay with"]
+        .iter()
+        .any(|label| text.contains(label))
+    {
+        Some("browser_payment_prompt")
+    } else if ["save password", "update password", "use a passkey"]
+        .iter()
+        .any(|label| text.contains(label))
+    {
+        Some("browser_password_prompt")
+    } else {
+        None
+    }
+}
+
+struct BrowserPopupSample {
+    id: u32,
+    rect: x11::SurfaceRect,
+    region: RasterBox,
+    rgb: Vec<u8>,
+}
+
+impl BrowserPopupSample {
+    fn read(
+        at: &BrowserPublication,
+        gesture: &Gesture,
+        frame: &Frame,
+        rgb: &[u8],
+    ) -> Result<Vec<Self>> {
+        let points = aims(gesture);
+        let aimed = |rect| {
+            matches!(gesture, Gesture::Chord(_))
+                || points
+                    .iter()
+                    .any(|&(x, y)| x11::covers(rect, [x.into(), y.into()]))
+        };
+        let mut samples = Vec::new();
+        for &(id, rect @ [l, t, r, b]) in &at.popup_windows {
+            if !aimed(rect) {
+                continue;
+            }
+            let [l, r] = [l, r].map(|x| x.clamp(0, frame.width.into()) as u16);
+            let [t, b] = [t, b].map(|y| y.clamp(0, frame.height.into()) as u16);
+            if l < r && t < b {
+                let region = (l, t, r - l, b - t);
+                samples.push(Self {
+                    id,
+                    rect,
+                    region,
+                    rgb: RasterProof::crop(frame, rgb, region)?,
+                });
+            }
+        }
+        Ok(samples)
+    }
+
+    fn protected(&self, field: Option<(x11::SurfaceRect, NativePopupField)>) -> Result<()> {
+        let Some(([left, top, right, bottom], kind)) = field else {
+            return Ok(());
+        };
+        let [l, t, r, b] = self.rect;
+        if l < right
+            && r > left
+            && ((0..=4).contains(&(t - bottom)) || (0..=4).contains(&(top - b)))
+        {
+            return match kind {
+                NativePopupField::Payment => Err(Fault::refuse("browser_payment_prompt")),
+                NativePopupField::Password => Err(Fault::refuse("browser_password_prompt")),
+                NativePopupField::Picker | NativePopupField::Suggestion => Ok(()),
+            };
+        }
+        Ok(())
+    }
 }
 
 impl BrowserPublication {
@@ -14025,6 +14284,7 @@ struct RasterProof {
     successor_basis: std::cell::RefCell<Option<SuccessorBasis>>,
     ax_fallback: std::cell::Cell<Option<&'static str>>,
     browser_readback: std::cell::RefCell<Option<BrowserRasterReadback>>,
+    native_popups: Vec<BrowserPopupSample>,
     #[cfg(test)]
     canvas_probe: std::cell::RefCell<Option<crate::cdp::CanvasProbe>>,
 }
@@ -14240,6 +14500,7 @@ impl RasterProof {
             successor_basis: std::cell::RefCell::new(None),
             ax_fallback: std::cell::Cell::new(None),
             browser_readback: std::cell::RefCell::new(None),
+            native_popups: Vec::new(),
             #[cfg(test)]
             canvas_probe: std::cell::RefCell::new(None),
         })
@@ -14997,7 +15258,7 @@ impl Visual {
             "stale_target",
         )?;
         p.check_extent(before.width, before.height)?;
-        let raster = a
+        let mut raster = a
             .raster()
             .then(|| RasterProof::new(p, before, pixels, b.label_origin()))
             .transpose()?;
@@ -15021,10 +15282,7 @@ impl Visual {
         let (source, revision) = (b.w.clone(), b.program.as_ref().map(|p| p.focus.0));
         let screen = b.on_screen();
         let aimed_at = b.seen.picture.clone();
-        let opening = Opening {
-            shown: b.seen.windows.iter().map(|window| window.id).collect(),
-            keyboard: b.seen.keyboard,
-        };
+        let shown = b.seen.windows.iter().map(|window| window.id).collect();
         record["before"] = json!(before);
         let save = focus.is_none() && a.kind == "key" && a.keysym.as_deref() == Some("ctrl+s");
         require(
@@ -15168,6 +15426,24 @@ impl Visual {
                 }
             }
         }
+        if b.surface() == Surface::Screen
+            && hover.is_none()
+            && guard.is_none()
+            && let Some(proof) = &mut raster
+            && let Some(browser) = &mut b.owned_browser
+        {
+            browser.check_prompt(&b.x, &b.w, before, pixels)?;
+            if let Some(at) = browser
+                .publication
+                .as_ref()
+                .filter(|at| at.frame == before.frame_id)
+            {
+                proof.native_popups = BrowserPopupSample::read(at, &gesture, before, pixels)?;
+            }
+            if !proof.native_popups.is_empty() {
+                proof.popups.borrow_mut().clear();
+            }
+        }
         let dispatch = Instant::now();
         let program_target = click
             .as_ref()
@@ -15211,7 +15487,7 @@ impl Visual {
         } else {
             None
         };
-        let gedit_insert = a.kind == "type" && ProgramEdit::expects_editor(&source, b.main());
+        let retained_insert = a.kind == "type" && semantic_edit.is_some();
         let x = Arc::clone(&b.x);
         let mut wake = RasterWake {
             run_motion: false,
@@ -15302,6 +15578,7 @@ impl Visual {
             browser.port.end_requests();
         }
         record["ack"] = ack?.0;
+        let opening = b.opening.take();
         // A Program input can open or close a window. A Run proves its own steps, and a save has
         // its own readback. The window set still dates from the last refresh before the input.
         if focus.is_none()
@@ -15336,6 +15613,13 @@ impl Visual {
             return Ok(());
         }
         if click.is_some() && raster.is_none() {
+            if let Some(input) = &opening {
+                let until = child_deadline(1.0, Duration::from_millis(150));
+                while b.agent_kept()
+                    && matches!(b.focus_opened(input), Ok(false))
+                    && retry_poll(until)
+                {}
+            }
             if let Some(facts) = feedback
                 .as_ref()
                 .and_then(crate::cdp::ClickFeedback::evidence)
@@ -15384,14 +15668,20 @@ impl Visual {
         let positioned_click = raster
             .as_ref()
             .is_some_and(|proof| proof.positioned_program_click.get().is_some());
+        let native_popup = raster
+            .as_ref()
+            .is_some_and(|proof| !proof.native_popups.is_empty());
         let context_menu_point = match gesture {
-            Gesture::Pointer(PointerAction::RightClick(point)) if before_document.is_some() => {
+            Gesture::Pointer(PointerAction::RightClick(point))
+                if !native_popup && before_document.is_some() =>
+            {
                 Some(point)
             }
             _ => None,
         };
         let mut native_menu = None;
-        let unbound_browser_pointer = before_document.is_some()
+        let unbound_browser_pointer = !native_popup
+            && before_document.is_some()
             && raster
                 .as_ref()
                 .is_some_and(|proof| proof.unbound_pointer_path(&gesture).is_some());
@@ -15415,7 +15705,6 @@ impl Visual {
         };
         // Whether the last poll found a modal window of this Program above the receiver.
         let covered = Cell::new(false);
-        // Whether the answer comes before a window that the click may still open.
         let early = Cell::new(false);
         let (mut given, mut left) = (false, 0);
         let mut dwell = RasterDwell::new(
@@ -15690,10 +15979,8 @@ impl Visual {
                     i32::from(aimed_at.y) - i32::from(b.seen.picture.y),
                 );
                 if screen {
-                    if !given && let Some(id) = b.opened(&opening, &b.seen.windows, b.seen.keyboard)
-                    {
-                        given = true;
-                        b.give_keyboard(id)?;
+                    if !given && let Some(input) = &opening {
+                        given = b.focus_opened(input)?;
                     }
                     left = if same_drawable { 0 } else { left + 1 };
                     if joined && left > 1 && dwell.first.is_none() {
@@ -15708,7 +15995,9 @@ impl Visual {
                     }
                 }
                 if let Some(proof) = &raster {
-                    proof.hide(&b.over(&aimed_at, &opening.shown));
+                    if !native_popup {
+                        proof.hide(&b.over(&aimed_at, &shown));
+                    }
                     require(
                         joined
                             && (record["ack"]["native"] == "checked_xtest"
@@ -15779,7 +16068,7 @@ impl Visual {
                                     continue;
                                 }
                             }
-                        } else {
+                        } else if !native_popup {
                             if let Some(point) = context_menu_point {
                                 current_menu = browser_context_menu(
                                     &b.x,
@@ -16131,7 +16420,7 @@ impl Visual {
                     }
                     continue;
                 }
-                popups.extend(b.over(&aimed_at, &opening.shown));
+                popups.extend(b.over(&aimed_at, &shown));
                 // A place that has left the picture was not compared, so it proves nothing.
                 let changed = same_drawable
                     && shifted(region, shift, (f.width, f.height)).is_some_and(|place| {
@@ -16195,7 +16484,7 @@ impl Visual {
                     let epochs = (f.geometry_epoch, f.control_epoch);
                     let mut proved = false;
                     let mut insert_receiver = None;
-                    if gedit_insert {
+                    if retained_insert {
                         let title = x11::title(&b.x, b.w.xid)?;
                         let readback = match (
                             b.program_edit
@@ -16248,7 +16537,7 @@ impl Visual {
                             Ok(sample) => {
                                 if let Some(after) = sample.insert_candidate(issued)?
                                     && issued.check_insert(after, text)?
-                                    && (!gedit_insert || proved)
+                                    && (!retained_insert || proved)
                                 {
                                     record["effect"]["editable"] = after.view(&f.frame_id);
                                     edit.history = semantic_edit.as_ref().and_then(|prior| {
@@ -16322,9 +16611,6 @@ impl Visual {
             }
         });
         b.dead.raster = None;
-        if early.get() && screen {
-            b.opening = Some(opening);
-        }
         if let Some(browser) = &mut b.owned_browser
             && raster.is_some()
         {
@@ -16443,8 +16729,10 @@ impl Visual {
                 && changes
                     .areas
                     .iter()
-                    .min_by_key(|([x, y, right, bottom], _, moves)| {
-                        (*moves, (right - x) * (bottom - y))
+                    .min_by_key(|(area @ [x, y, right, bottom], _, moves)| {
+                        let beside = b.program.is_some()
+                            && point.is_some_and(|point| !x11::covers(*area, point));
+                        (*moves, beside, (right - x) * (bottom - y))
                     })
                     .zip(point)
                     .is_some_and(|((area, ..), point)| x11::covers(*area, point));

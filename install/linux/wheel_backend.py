@@ -93,6 +93,7 @@ SOURCE_ONLY = {
     "docs/RUNBOOK.md",
     "docs/WHY.md",
     "install/linux/install.sh",
+    "install/linux/quick.sh",
     "install/linux/release.py",
     "src/action.rs",
     "src/atspi.rs",

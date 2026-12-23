@@ -5058,6 +5058,27 @@ impl Delivery<'_, '_> {
             Some(Expect::Delivery {}) => navigation,
             _ => !navigation || form || script_state,
         };
+        // A correction is possible only for a simple first press. The
+        // proposed proof must also have room on this live writer.
+        let correctable = self.r.index == 0
+            && matches!(input, BrowserInput::Click { .. })
+            && !select
+            && step.precondition.is_none()
+            && step.wait_until.is_none();
+        if !supported && correctable {
+            let correction = if field.navigates() {
+                Some((Input::Navigation, "unsupported_expectation_use_document"))
+            } else if field.script_activation() {
+                Some((Input::Browser, "unsupported_expectation_use_delivery"))
+            } else {
+                None
+            };
+            if let Some((route, reason)) = correction
+                && self.window.prepare_input(route).is_ok()
+            {
+                return Err(Fault::refuse(reason));
+            }
+        }
         require(supported, "unsupported_expectation")?;
         let kind = if navigation && !requested && !script_state {
             Input::Navigation
@@ -5116,7 +5137,21 @@ impl Delivery<'_, '_> {
             None
         } else if script_state {
             owned_cdp_deadline(&mut browser.port)?;
-            Some(browser.port.arm_run_state(&at.document, field)?)
+            Some(
+                browser
+                    .port
+                    .arm_run_state(&at.document, field)
+                    .map_err(|error| {
+                        if correctable
+                            && error.code == "unsupported_expectation"
+                            && self.window.prepare_input(Input::Browser).is_ok()
+                        {
+                            Fault::refuse("unsupported_expectation_use_delivery")
+                        } else {
+                            error
+                        }
+                    })?,
+            )
         } else {
             let fields = at
                 .fields

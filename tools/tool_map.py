@@ -197,6 +197,9 @@ def run_input_schema():
                 collect(value)
 
     request = definitions["Request"]
+    # The short action is an MCP spelling. Native still receives ordinary
+    # Run steps, so its request schema and journal remain unchanged.
+    definitions["Step"] = {"oneOf": [*definitions["Step"]["oneOf"], {"$ref": "#/$defs/ShortStep"}]}
     collect(request)
     # MCP supplies omitted fields before encoding the strict native request.
     for kind, defaults in (

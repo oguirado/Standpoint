@@ -7,7 +7,7 @@
 //! Signals and the liveness round trip only wake or order a read. Proof comes from the read.
 
 use super::{
-    ACC, APP, APP_UNREGISTERED, AX_DEADLINE, COMPONENT, CONTROL_SUBSCRIBE_BUDGET, ClickTarget,
+    ACC, APP_UNREGISTERED, AX_DEADLINE, COMPONENT, CONTROL_SUBSCRIBE_BUDGET, ClickTarget,
     ControlEvents, ControlRegistration, DB, DB_PATH, PROGRAM_POLL_INTERVAL, PROGRAM_TREE_DEPTH,
     ProgramAccess, REGISTRY, REGISTRY_PATH, ROOT, TEXT, TREE_INCOMPLETE, WINDOW_MISMATCH,
     ax_socket_identity, check_program_bus, contains, embedded_pane, program_bus_connect_error,
@@ -153,15 +153,6 @@ fn pending(code: &str) -> bool {
 pub struct Scope {
     pub witness: Witness,
     pub title: String,
-}
-
-impl Scope {
-    fn calculator(&self) -> bool {
-        self.witness
-            .executable
-            .file_name()
-            .is_some_and(|name| name == "gnome-calculator")
-    }
 }
 
 /// An issued control. A read joins it by unique name and box over the whole inventory.
@@ -402,7 +393,6 @@ struct Row {
     pane: Option<(Bounds, Bounds)>,
     pointer_clip: Option<Bounds>,
     geometry_withheld: bool,
-    text: Option<String>,
     /// A bounded Controls readback left this node's children out.
     cut: bool,
 }
@@ -649,26 +639,6 @@ impl Session<'_> {
         String::try_from(value).map_err(Fault::runtime)
     }
 
-    async fn gtk4_app(self, app: &str) -> Result<bool> {
-        let text = |name| async move {
-            match self
-                .request(app, ROOT, PROPERTIES, "Get", &(APP, name))
-                .await?
-            {
-                Ok(reply) => {
-                    let value: OwnedValue = reply.body().deserialize().map_err(Fault::runtime)?;
-                    String::try_from(value).map(Some).map_err(Fault::runtime)
-                }
-                Err(zbus::Error::MethodError(_, _, _)) => Ok(None),
-                Err(error) => Err(Fault::runtime(error)),
-            }
-        };
-        Ok(text("ToolkitName").await?.as_deref() == Some("GTK")
-            && text("Version")
-                .await?
-                .is_some_and(|version| version.starts_with("4.")))
-    }
-
     async fn extents(self, app: &str, path: &str, coords: CoordType) -> Result<Bounds> {
         self.call(app, path, COMPONENT, "GetExtents", &(coords as u32))
             .await
@@ -795,17 +765,12 @@ impl Session<'_> {
             })
         }))
         .await?;
-        // GTK4 can report the window-local origin for screen coordinates.
-        let local =
-            program_readback || (candidates.contains(&Join::Local) && self.gtk4_app(app).await?);
         let mut matched = None;
         for (path, candidate) in rows.into_iter().zip(candidates) {
             let joined = match candidate {
                 Join::None => false,
                 Join::Screen => true,
-                Join::Local => {
-                    local && self.extents(app, &path, CoordType::Window).await? == surface
-                }
+                Join::Local => self.extents(app, &path, CoordType::Window).await? == surface,
             };
             if joined {
                 require(matched.is_none(), "ax_ambiguous_window")?;
@@ -826,7 +791,6 @@ impl Session<'_> {
         self,
         app: &str,
         (path, parent): (&str, &str),
-        calculator: bool,
         readback: Option<ReadbackKind>,
         (surface, parent_row): (Bounds, Option<&Row>),
     ) -> Result<Row> {
@@ -834,12 +798,11 @@ impl Session<'_> {
         if has(states, &[State::Defunct]) || !has(states, &[State::Showing, State::Visible]) {
             return Ok(Row::default());
         }
-        let role: u32 =
-            if readback == Some(ReadbackKind::Question) || (readback.is_some() && calculator) {
-                0
-            } else {
-                self.call(app, path, ACC, "GetRole", &()).await?
-            };
+        let role: u32 = if readback == Some(ReadbackKind::Question) {
+            0
+        } else {
+            self.call(app, path, ACC, "GetRole", &()).await?
+        };
         let mut geometry_withheld = parent_row.is_some_and(|row| row.geometry_withheld);
         let mut pointer_clip = parent_row.and_then(|row| row.pointer_clip);
         let mut pane = None;
@@ -866,18 +829,11 @@ impl Session<'_> {
                 .filter(|bounds| contains(clip, *bounds));
             geometry_withheld = pointer_clip.is_none();
         }
-        let mut text = None;
-        if calculator && has(states, &[State::Editable]) {
-            let interfaces: Vec<String> = self.call(app, path, ACC, "GetInterfaces", &()).await?;
-            if interfaces.iter().any(|name| name == TEXT) {
-                text = Some(self.text(app, path).await?);
-            }
-        }
         let listed = if !geometry_withheld
             && has(states, &[State::Sensitive])
             && match readback {
                 None => listed(role),
-                Some(ReadbackKind::Controls) => stateful(role),
+                Some(ReadbackKind::Controls) => stateful(role) || role == Role::Button as u32,
                 _ => false,
             } {
             let name = self.name(app, path).await?;
@@ -894,7 +850,7 @@ impl Session<'_> {
         // AXP1: the Controls readback of a large window reads a long child
         // list's count before the list and cuts it instead of failing. A node
         // without a readable count is listed under the ordinary limits.
-        let (children, cut) = if readback == Some(ReadbackKind::Controls) && !calculator {
+        let (children, cut) = if readback == Some(ReadbackKind::Controls) {
             let count: Option<OwnedValue> = self
                 .call(app, path, PROPERTIES, "Get", &(ACC, "ChildCount"))
                 .await
@@ -919,7 +875,6 @@ impl Session<'_> {
             pane,
             pointer_clip,
             geometry_withheld,
-            text,
             cut,
         })
     }
@@ -1122,8 +1077,7 @@ impl Session<'_> {
     ) -> Result<(Walk, Tree)> {
         let (registry, app) = self.identify(service, pinned, &scope.witness).await?;
         let window = self.window(&app, scope, readback.is_some()).await?;
-        let calculator = scope.calculator();
-        let bounded = readback == Some(ReadbackKind::Controls) && !calculator;
+        let bounded = readback == Some(ReadbackKind::Controls);
         let surface = (
             0,
             0,
@@ -1171,7 +1125,6 @@ impl Session<'_> {
                 self.node(
                     &app,
                     (path, parent),
-                    calculator,
                     readback,
                     (surface, tree.get(parent).map(|(_, row)| row)),
                 )
@@ -1200,7 +1153,7 @@ impl Session<'_> {
             depth += 1;
         }
         // Publish in the full reader's depth-first order.
-        let (mut focus, mut values, mut controls) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut focus, mut editables, mut controls) = (Vec::new(), Vec::new(), Vec::new());
         let mut stack: Vec<&String> = top.iter().collect();
         while let Some(path) = stack.pop() {
             let (parent, row) = &tree[path];
@@ -1210,8 +1163,8 @@ impl Session<'_> {
             if has(row.states, &[State::Focused]) {
                 focus.push(path.clone());
             }
-            if let Some(text) = &row.text {
-                values.push((path.clone(), text.clone()));
+            if has(row.states, &[State::Editable]) && row.role != Role::PasswordText as u32 {
+                editables.push(path);
             }
             if let Some((name, bounds)) = &row.listed {
                 controls.push(Control {
@@ -1226,6 +1179,25 @@ impl Session<'_> {
             stack.extend(&row.children);
         }
         focus.sort_unstable();
+        let calculator = !tree.values().any(|(_, row)| row.cut)
+            && (b'0'..=b'9').all(|digit| {
+                controls.iter().any(|control| {
+                    control.role == Role::Button as u32 && control.name.as_bytes() == [digit]
+                })
+            });
+        let mut values = Vec::new();
+        if calculator {
+            for path in editables {
+                let interfaces: Vec<String> =
+                    self.call(&app, path, ACC, "GetInterfaces", &()).await?;
+                if interfaces.iter().any(|name| name == TEXT) {
+                    values.push((path.clone(), self.text(&app, path).await?));
+                }
+            }
+        }
+        if bounded {
+            controls.retain(|control| stateful(control.role));
+        }
         let walk = Walk {
             registry,
             application: app,
@@ -1491,7 +1463,7 @@ impl Reader {
             } else {
                 Chooser::default()
             };
-            let question = kind == ReadbackKind::Question
+            let question = matches!(kind, ReadbackKind::Controls | ReadbackKind::Question)
                 && session
                     .call::<u32, _>(&walk.application, &walk.window, ACC, "GetRole", &())
                     .await?

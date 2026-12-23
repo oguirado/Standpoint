@@ -45,6 +45,22 @@ class InvalidRequest(ValueError):
         self.data.update((key, value) for key, value in detail.items() if value is not None)
 
 
+def _resolve_schema(value, document, documents):
+    if isinstance(value, list):
+        return [_resolve_schema(item, document, documents) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if "$ref" in value:
+        file, fragment = value["$ref"].split("#/$defs/")
+        target = file or document
+        definition = documents[target]["$defs"]
+        for part in fragment.split("/"):
+            definition = definition[int(part)] if isinstance(definition, list) else definition[part]
+        siblings = {key: item for key, item in value.items() if key != "$ref"}
+        return _resolve_schema(definition, target, documents) | _resolve_schema(siblings, document, documents)
+    return {key: _resolve_schema(item, document, documents) for key, item in value.items()}
+
+
 class _Contracts:
     """Resolve the shipped input schemas locally and inline them for MCP clients."""
 
@@ -65,19 +81,7 @@ class _Contracts:
         }
 
     def resolve(self, value, document="control-v2.schema.json"):
-        if isinstance(value, list):
-            return [self.resolve(item, document) for item in value]
-        if not isinstance(value, dict):
-            return value
-        if "$ref" in value:
-            file, fragment = value["$ref"].split("#/$defs/")
-            target = file or document
-            definition = self.documents[target]["$defs"]
-            for part in fragment.split("/"):
-                definition = definition[int(part)] if isinstance(definition, list) else definition[part]
-            siblings = {key: item for key, item in value.items() if key != "$ref"}
-            return self.resolve(definition, target) | self.resolve(siblings, document)
-        return {key: self.resolve(item, document) for key, item in value.items()}
+        return _resolve_schema(value, document, self.documents)
 
 
 _CONTRACTS = _Contracts()
@@ -119,7 +123,7 @@ RUN_INPUT = json.loads(r'''{
         "Execute":{"type":"object","additionalProperties":false,"required":["context","run_id"],"oneOf":[{"required":["steps"]},{"required":["skill"]}],"properties":{"schema":{"const":"standpoint.run.req/v1"},"mode":{"const":"execute"},"context":{"$ref":"#/$defs/Token"},"run_id":{"$ref":"#/$defs/Id"},"evidence_policy":{"$ref":"#/$defs/Token"},"timeout_ms":{"type":"integer","minimum":1,"maximum":55000,"default":30000,"description":"Above 30000 ms requires a final Browser page wait longer than 15000 ms."},"return":{"enum":["token","compact"],"default":"token"},"steps":{"type":"array","minItems":1,"maxItems":16,"items":{"$ref":"#/$defs/Step"}},"skill":{"$ref":"#/$defs/Skill"},"chain":{"$ref":"#/$defs/Chain"},"settlement":{"description":"Reserved. Admission returns unsupported.","const":"overlapped"},"max_in_flight":{"description":"Reserved. Admission returns unsupported.","type":"integer","minimum":2,"maximum":4}},"if":{"required":["steps"],"properties":{"steps":{"contains":{"$ref":"#/$defs/LongPageWait"}}}},"else":{"properties":{"timeout_ms":{"maximum":30000}}},"then":{"properties":{"steps":{"$ref":"#/$defs/EndsWithLongPageWait"}}}},
         "Token":{"type":"string","minLength":1},
         "Id":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])"},
-        "Step":{"oneOf":[{"$ref":"#/$defs/Input"},{"$ref":"#/$defs/Read"}]},
+        "Step":{"oneOf":[{"$ref":"#/$defs/Input"},{"$ref":"#/$defs/Read"},{"$ref":"#/$defs/ShortStep"}]},
         "Input":{"type":"object","additionalProperties":false,"required":["action","target","expect"],"properties":{"action":{"$ref":"#/$defs/Action"},"target":{"$ref":"#/$defs/Locator"},"expect":{"$ref":"#/$defs/Expect"},"precondition":{"$ref":"#/$defs/Predicate"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"independent":{"type":"boolean","default":false}},"if":{"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}},"oneOf":[{"properties":{"action":{"properties":{"kind":{"const":"click"}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"const":"delivery"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click_at","right_click","scroll","type","key","hold"]}}},"target":{"properties":{"kind":{"enum":["point","match"]}}},"expect":{"properties":{"kind":{"const":"region"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click","key"]}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"enum":["state","document"]}}}}},{"properties":{"action":{"properties":{"kind":{"const":"type"}}},"target":{"properties":{"kind":{"enum":["id","relation","session"]}}},"expect":{"properties":{"kind":{"const":"value"}}}}},{"properties":{"action":{"properties":{"kind":{"const":"key"}}},"target":{"properties":{"kind":{"const":"session"}}},"expect":{"properties":{"kind":{"const":"state"}}}}}]},
         "Action":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["click","click_at","right_click"]}}},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"text":{"description":"maxLength counts code points. Native admission also limits text to 1024 UTF-8 bytes. Newline is the only allowed control character.","type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The schema bounds each axis and excludes zero motion. Native admission also requires abs(dx) + abs(dy) <= 16.","type":"object","additionalProperties":false,"required":["kind","dx","dy"],"properties":{"kind":{"const":"scroll"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16}},"not":{"properties":{"dx":{"const":0},"dy":{"const":0}}}},{"description":"Starts at the target, with by or path.","type":"object","additionalProperties":false,"required":["kind","ms"],"properties":{"kind":{"const":"hold"},"ms":{"$ref":"#/$defs/HoldMs"},"keys":{"type":"array","maxItems":4,"items":{"$ref":"#/$defs/HoldKey"}},"button":{"$ref":"#/$defs/HoldButton"},"by":{"type":"object","additionalProperties":false,"required":["dx","dy"],"properties":{"dx":{"type":"integer","minimum":-4096,"maximum":4096},"dy":{"type":"integer","minimum":-4096,"maximum":4096},"ms":{"$ref":"#/$defs/HoldMs"}}},"path":{"type":"array","minItems":1,"maxItems":16,"items":{"$ref":"#/$defs/HoldPoint"}},"taps":{"type":"array","maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["at"],"properties":{"key":{"$ref":"#/$defs/HoldKey"},"button":{"$ref":"#/$defs/HoldButton"},"at":{"type":"integer","minimum":0,"maximum":1999},"ms":{"$ref":"#/$defs/HoldMs"}}}}}}]},
         "HoldMs":{"type":"integer","minimum":1,"maximum":2000},
@@ -142,6 +146,7 @@ RUN_INPUT = json.loads(r'''{
         "IssuedControl":{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}},
         "PageWaitTimeout":{"type":"integer","minimum":1,"maximum":50000,"description":"Only the final Browser page wait may exceed 15000 ms."},
         "Read":{"description":"Assert samples once. A successful wait or assert yields PASSED.","type":"object","additionalProperties":false,"required":["action","wait_until"],"properties":{"action":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["wait","assert"]}}},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/PageWait"}]},"timeout_ms":{"type":"integer","minimum":1}},"if":{"properties":{"wait_until":{"$ref":"#/$defs/PageWait"}}},"then":{"properties":{"action":{"properties":{"kind":{"const":"wait"}}},"timeout_ms":{"$ref":"#/$defs/PageWaitTimeout"}}},"else":{"properties":{"timeout_ms":{"$ref":"#/$defs/StepTimeout"}}},"allOf":[{"if":{"properties":{"timeout_ms":{"$ref":"#/$defs/StepTimeout"}}},"then":{"properties":{"wait_until":{"properties":{"for_ms":{"$ref":"#/$defs/StepTimeout"}}}}}}]},
+        "ShortStep":{"description":"Profile D MCP only. Supply an issued target to focus it before typing, or omit it to use the current text field.","oneOf":[{"type":"object","additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"const":"click"},"target":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"text":{"type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"target":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"type":"object","additionalProperties":false,"required":["kind","x","y","region"],"properties":{"kind":{"const":"click_at"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"}}},{"type":"object","additionalProperties":false,"required":["kind","x","y","region"],"properties":{"kind":{"const":"right_click"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"}}},{"type":"object","additionalProperties":false,"required":["kind","x","y","region","dx","dy"],"properties":{"kind":{"const":"scroll"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16}}},{"type":"object","additionalProperties":false,"required":["kind","text","region"],"properties":{"kind":{"const":"type_visible"},"text":{"type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"region":{"$ref":"#/$defs/Box"}}},{"type":"object","additionalProperties":false,"required":["kind","keysym","region"],"properties":{"kind":{"const":"key_visible"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"region":{"$ref":"#/$defs/Box"}}}]},
         "Skill":{"description":"Reserved for signed templates. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["id","sha256","params"],"properties":{"id":{"$ref":"#/$defs/Id"},"sha256":{"$ref":"#/$defs/Digest"},"params":{"type":"object","additionalProperties":false,"patternProperties":{"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])":{"type":["boolean","integer","string"]}}}}},
         "Chain":{"description":"Reserved for the predecessor run and expected prefix. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["run_id","verified_prefix"],"properties":{"run_id":{"$ref":"#/$defs/Id"},"verified_prefix":{"$ref":"#/$defs/Prefix"}}},
         "Prefix":{"type":"integer","minimum":0,"maximum":16},
@@ -217,6 +222,15 @@ def validate_run(params):
     validate(params, {"type": "object", "additionalProperties": False, "properties": properties,
                       "required": schema["required"] + (["steps"] if mode == "execute" else [])})
     if mode == "execute":
+        short = definitions["ShortStep"]
+        for index, step in enumerate(params["steps"]):
+            if isinstance(step, dict) and "kind" in step:
+                # The native decoder still validates all extended steps.
+                form, = tuple(_kind_forms(short, step["kind"])) or (None,)
+                path = f"/steps/{index}"
+                if form is None:
+                    raise InvalidRequest(-32602, path + "/kind", "unsupported", "short Run action")
+                validate(step, _resolve_schema(form, "run", {"run": RUN_INPUT}), path)
         params.setdefault("timeout_ms", properties["timeout_ms"]["default"])
 
 
@@ -810,14 +824,39 @@ class _Operation:
     mcp_properties: dict | None = None
     nested_context: bool = False
 
+    @property
+    def session_optional(self):
+        return "oneOf" in self.context
+
+    @property
+    def bound_context(self):
+        return self.context["oneOf"][0] if self.session_optional else self.context
+
     @cached_property
     def legacy_schema(self):
         props = {"request_id": self.request_id, "dry_run": _ENVELOPE["properties"]["dry_run"]}
-        props.update((key, spec) for key, spec in self.context["properties"].items() if key not in _PRINCIPAL)
+        props.update((key, spec) for key, spec in self.bound_context["properties"].items() if key not in _PRINCIPAL)
         props.update(self.args["properties"])
         props.update(self.mcp_properties or {})
         return {"type": "object", "additionalProperties": False, "properties": props,
-                "required": ["request_id", "dry_run", *self.context["required"], *self.args["required"]]}
+                "required": ["request_id", "dry_run", *self.bound_context["required"], *self.args["required"]]}
+
+    @cached_property
+    def implicit_schema(self):
+        legacy = self.legacy_schema
+        return legacy | {"properties": {key: value for key, value in legacy["properties"].items()
+                                       if key not in _SESSION_FIELDS},
+                         "required": [key for key in legacy["required"] if key not in _SESSION_FIELDS]}
+
+    @cached_property
+    def flat_schema(self):
+        if not self.session_optional:
+            return self.legacy_schema
+        return self.legacy_schema | {
+            "required": self.implicit_schema["required"],
+            "if": {"anyOf": [{"required": [field]} for field in _SESSION_FIELDS]},
+            "then": {"required": list(_SESSION_FIELDS)},
+        }
 
 
     @cached_property
@@ -833,15 +872,15 @@ class _Operation:
     @cached_property
     def nested_schema(self):
         legacy = self.legacy_schema
-        fields = self.context["properties"]
+        fields = self.bound_context["properties"]
         properties = {key: value for key, value in legacy["properties"].items() if key not in fields}
         required = [key for key in legacy["required"] if key not in fields]
-        context = {"oneOf": [self.context, _MINIMAL["properties"]["context"]]}
+        context = {"oneOf": [self.bound_context, _MINIMAL["properties"]["context"]]}
         return legacy | {"properties": properties | {"context": context}, "required": [*required, "context"]}
 
     @cached_property
     def input_schema(self):
-        legacy = self.legacy_schema
+        legacy = self.flat_schema
         if self.nested_context:
             nested = self.nested_schema
             required = [key for key in nested["required"] if key != "context"]
@@ -1027,7 +1066,7 @@ class OperationRegistry:
         op = self.mcp_operation(tool)
         spec = self._operations[op]
         if spec.nested_context and isinstance(params, dict) and "context" in params:
-            if params.keys() & spec.context["properties"].keys():
+            if params.keys() & spec.bound_context["properties"].keys():
                 raise InvalidRequest(-32602, "/context", "mixed_forms", "nested or flat session binding")
             validate(params, spec.nested_schema)
             context_arg = params["context"]
@@ -1035,7 +1074,7 @@ class OperationRegistry:
                 if resolve_context is None:
                     raise InvalidRequest(-32602, "/context", "invalid_context", "live observation context", "observe_again")
                 binding = resolve_context(context_arg, None, identity)
-                context_arg = {key: binding[key] for key in spec.context["properties"] if key in binding}
+                context_arg = {key: binding[key] for key in spec.bound_context["properties"] if key in binding}
             params = {key: value for key, value in params.items() if key != "context"} | context_arg
         if spec.compact(params):
             if params.keys() & (spec.legacy_schema["properties"].keys() - spec.minimal_schema["properties"].keys()):
@@ -1050,8 +1089,9 @@ class OperationRegistry:
             params = {key: value for key, value in params.items() if key not in {"context", "action"}} | flat | {
                 "decision": _minimal_decision(flat["observation_id"], action)}
         params = spec.plain(params)
-        validate(params, spec.legacy_schema)
-        context = {key: params[key] for key in spec.context["properties"].keys() & params.keys()}
+        implicit = spec.session_optional and isinstance(params, dict) and _SESSION_FIELDS.isdisjoint(params)
+        validate(params, spec.implicit_schema if implicit else spec.legacy_schema)
+        context = {key: params[key] for key in spec.bound_context["properties"].keys() & params.keys()}
         arg_names = spec.args["properties"].keys() | (spec.mcp_properties or {}).keys()
         args = {key: params[key] for key in arg_names & params.keys()}
         envelope = dict(schema=REQUEST, op=op, context=context, args=args,

@@ -4,11 +4,25 @@
 
 Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Propose and verify over MCP](docs/RUNBOOK.md#browser-and-program-sessions) · [Why use Standpoint?](docs/WHY.md)
 
+## Quick start
+
+```sh
+TAG=RELEASE_TAG  # Replace with a published tag that includes quick.sh.
+curl -fsSLo quick.sh "https://raw.githubusercontent.com/oguirado/Standpoint/$TAG/install/linux/quick.sh" &&
+  sh quick.sh --tag "$TAG"
+```
+
+Add the printed entry to your MCP client and paste this request.
+
+> Open a new file in gedit, write one line, save it, read it back, and close the session.
+
+[Register the MCP server](docs/AGENT_INSTALL.md#quick-start) · [Published tags](https://github.com/oguirado/Standpoint/releases)
+
 Python owns session custody, MCP recovery and observations, including live-frame paging for compact Browser and Program views. Rust binds input to CDP, AT-SPI, X11 or a provisioned guest console and checks effects, including prompt canvas paint tied to Browser pointer delivery. Program capture can refresh retained accessibility samples before joining pixels and semantic targets. Program observations report bounded accessibility coverage in `ax_coverage` when available. Owned Browser close can report a witnessed `window_notify` phase. Profile D uses opaque observation contexts, offers private clipboard actions on eligible receivers and negotiates `standpoint_run` with `result.run` for routes, proofs and budgets. Clients can rejoin the verified prefix after a lost reply. Owned sessions support private viewer handback, operator-linked selections have an Up/Down proposal path, and saved graphical endpoints can pin their viewer runtime. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan) · [Existing selection handoff](docs/RUNBOOK.md#hand-over-an-existing-selection)
 
 ## Support
 
-Version 0.0.42 lets agents act from a picture alone, ask for experimental numbered choices, and continue Browser Runs while inner frames load. Full installed exact-pair qualification is pending. [Release notes](CHANGELOG.md#0042--2026-12-23)
+Version 0.0.43 lets agents use Chrome’s own lists, act on a close-up and send shorter steps in a bounded Run. Full installed exact-pair qualification is pending. [Release notes](CHANGELOG.md#0043--2026-12-23)
 
 | Surface | Evidence |
 |---|---|
@@ -23,7 +37,7 @@ External audit #26 recorded partial coverage for #8, #11, #12 and #14 and failur
 
 ## Install on Linux
 
-Use the [standalone installation guide](docs/AGENT_INSTALL.md) for verified release assets, a clean offline source build or a locked wheel. Follow its [architecture-specific signature and pin checks](docs/AGENT_INSTALL.md#bootstrap-once).
+Use the [standalone installation guide](docs/AGENT_INSTALL.md) for a clean offline source build or a locked wheel. For a [manual native install](docs/AGENT_INSTALL.md#native-install), follow the [architecture-specific signature and pin checks](docs/AGENT_INSTALL.md#bootstrap-once).
 
 ## Connect an MCP client
 

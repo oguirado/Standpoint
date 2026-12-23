@@ -1,6 +1,37 @@
 # Install and use Standpoint as an AI agent
 
-Install in a private prefix, connect your MCP client and verify an application effect through that client. Use an owned scratch file, private server environment and fresh browser profile. Access to an account profile requires explicit consent.
+## Quick start
+
+```sh
+TAG=RELEASE_TAG  # Replace with a published tag that includes quick.sh.
+curl -fsSLo quick.sh "https://raw.githubusercontent.com/oguirado/Standpoint/$TAG/install/linux/quick.sh" &&
+  sh quick.sh --tag "$TAG"
+```
+
+Run on the Linux machine where the client starts its local servers. If the script prints a required Ubuntu package command, run it and repeat the install. The install prints an `mcpServers` JSON object and stores it in `${XDG_DATA_HOME:-$HOME/.local/share}/standpoint/<tag>/mcp.json`. Omit `--tag` to select the latest published release. A repeat for an installed tag prints the saved entry. [Published tags](https://github.com/oguirado/Standpoint/releases)
+
+- **MCP JSON file.** Merge `mcpServers.standpoint` into your client's existing `mcpServers` object and keep the other entries.
+- **Claude Code.** Use `claude mcp add --transport stdio` to register the command below and check it with `claude mcp list`. [Claude Code MCP docs](https://code.claude.com/docs/en/mcp)
+- **Codex.** Use `codex mcp add` to register the command below and check it with `codex mcp list`. [Codex MCP docs](https://developers.openai.com/codex/mcp)
+
+For either CLI, run these lines in Bash with the tag you installed. Choose the registration command for your client.
+
+```bash
+MCP_JSON="${XDG_DATA_HOME:-$HOME/.local/share}/standpoint/$TAG/mcp.json"
+mapfile -d '' -t MCP_ARGS < <(jq -j '.mcpServers.standpoint |
+  ([.env | to_entries[] | "\(.key)=\(.value)"] + [.command] + .args)[] + "\u0000"' "$MCP_JSON")
+claude mcp add --transport stdio standpoint -- env "${MCP_ARGS[@]}"
+# Or, for Codex:
+codex mcp add standpoint -- env "${MCP_ARGS[@]}"
+```
+
+Reload your client and confirm it shows `standpoint` as connected. Paste the request below.
+
+> Open a new file in gedit, write one line, save it, read it back, and close the session.
+
+## Build from source or install from verified assets
+
+Use an owned scratch file, private server environment and fresh browser profile. Access to an account profile requires explicit consent.
 
 ## Check the host and clone the source
 
@@ -146,6 +177,8 @@ The published dependency matrix retains NumPy 2.2.6 and Pillow 11.3.0 for CPytho
 | Ubuntu 26.04.1 x86_64 host, 3.12.16 | Native matrix installer | PYVER1 candidate for v0.0.41 with NumPy 2.2.6 and Pillow 11.3.0 | Installed, opened a private GTK Program, delivered an MCP click and closed with owned objects absent [CITED]. |
 | Ubuntu 26.04.1 x86_64 host, 3.14.4 | Public install guide | Published v0.0.41 with NumPy 2.3.2 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 27 s [CITED]. An outside user also confirmed the CPython 3.14.4 path on a GitHub-hosted runner. [Runner result](https://github.com/beingDurgesh/Standpoint/actions/runs/51251977786) |
 | Ubuntu 26.04.1 x86_64 host, 3.12.16 | Public install guide | Published v0.0.41 with NumPy 2.2.6 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 22 s [CITED]. |
+| Ubuntu 26.04.1 x86_64 host, 3.14.4 | Public install guide | Published v0.0.42 with NumPy 2.3.2 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 26 s [CITED]. |
+| Ubuntu 26.04.1 x86_64 host, 3.12.16 | Public install guide | Published v0.0.42 with NumPy 2.2.6 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 20 s [CITED]. |
 | Linux aarch64, 3.12.3 and 3.14.6 | Native install and verify | Prior local abi3 wheel and separately pinned wheelhouses | Installed and verified on both interpreters. CPython 3.11.15 returned `python_abi_mismatch` [CITED]. |
 
 In both PYVER1 Program runs, the GTK fixture confirmed activation by writing a file. Standpoint returned `UNPROVED` with `region_change_unproved` and both sessions closed with their owned objects absent [CITED]. Installed CPython 3.13 evidence is absent on both architectures. [PYVER1 release notes](../CHANGELOG.md#0041--2026-12-23)

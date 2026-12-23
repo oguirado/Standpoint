@@ -4642,21 +4642,26 @@ fn guard_owned(
             require(popups.is_empty(), "unproved_browser_popup")?;
         }
         let click = matches!(input, BrowserInput::Click { .. });
-        if click {
-            require(
-                !popups.iter().any(|&rect| x11::covers(rect, field.center())),
-                "stale_browser_target",
-            )?;
+        if click && popups.iter().any(|&rect| x11::covers(rect, field.center())) {
+            x11::require_browser_page(x, w)?;
+            return Err(Fault::refuse("stale_browser_target"));
         }
         if let Some(feedback) = feedback {
             feedback.guarded(x, w, popups.is_empty());
         }
-        let typing = matches!(input, BrowserInput::Type { .. });
         if pixels {
             return FeedbackRegion::for_field(field, w, click)?.capture(x, w, &popups, suggestion);
         }
-        if typing || field.text_receiver().is_some() && matches!(input, BrowserInput::Key { .. }) {
-            check_browser_text_surface(x, w, &popups, &[field.bounds()], suggestion)?;
+        let key = matches!(input, BrowserInput::Key { .. });
+        if matches!(input, BrowserInput::Type { .. }) || key && field.text_receiver().is_some() {
+            check_browser_text_surface(x, w, &popups, &[field.bounds()], suggestion).or_else(
+                |error| {
+                    if key && error.code == "unproved_browser_popup" {
+                        x11::require_browser_page(x, w)?;
+                    }
+                    Err(error)
+                },
+            )?;
         }
         Ok(Vec::new())
     })
@@ -5245,6 +5250,14 @@ impl ClickFeedback {
         });
         (serde_json::to_vec(&facts).ok()?.len() <= Self::MAX_EVIDENCE_BYTES).then_some(facts)
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum NativePopupField {
+    Password,
+    Payment,
+    Picker,
+    Suggestion,
 }
 
 pub(crate) struct BrowserRasterReadback {
@@ -8150,6 +8163,20 @@ impl ProfilePort {
         view
     }
 
+    pub(crate) fn chrome_content_top(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+    ) -> Result<Option<u16>> {
+        match self.owned_viewport(doc, w) {
+            Ok((_, _, _, top)) => Ok(Some(top.floor() as u16)),
+            Err(error) if matches!(error.code.as_str(), "page_zoom" | "invalid_viewport") => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Resolve a published control in a fresh projection, as `current_control`
     /// does. The fused single-textbox scope proves only its own backend node at
     /// the published point. When the page replaced that node the scope is
@@ -9095,9 +9122,22 @@ impl ProfilePort {
             return this instanceof HTMLInputElement && this.list instanceof HTMLDataListElement;
         }
         if (!document.hasFocus()) return null;
+        if (operation === "popup_field") {
+            if (!(this instanceof HTMLInputElement) || this !== document.activeElement ||
+                this.readOnly || document.elementFromPoint(x,y) !== this) return null;
+            const tokens = this.autocomplete.toLowerCase().split(/\s+/);
+            if (tokens.some(t => t.startsWith("cc-") || t.startsWith("transaction-")))
+                return "payment";
+            if (this.type === "password" || tokens.some(t =>
+                /^(username|current-password|new-password|one-time-code)$/.test(t)))
+                return "password";
+            if (/^(date|datetime-local|month|week|time|color)$/.test(this.type)) return "picker";
+            return this.list instanceof HTMLDataListElement ? "suggestion" : null;
+        }
         if (operation === "suggestion") {
             if (!(this instanceof HTMLInputElement && this.list instanceof HTMLDataListElement) ||
                 this !== document.activeElement || this.readOnly ||
+                this.type === "password" || /(^|\s)(current-password|new-password|one-time-code|cc-\S+)/i.test(this.autocomplete) ||
                 document.elementFromPoint(x,y) !== this) return null;
             const value = this.value, match = value.toLowerCase();
             const options = this.list.options;
@@ -9911,6 +9951,48 @@ impl ProfilePort {
             (self.release_controls(state)?.as_str() == Some(value.value.as_str()))
                 .then(|| field.bounds()),
         )
+    }
+
+    pub(crate) fn focused_popup_field(
+        &mut self,
+        doc: &OwnedDocument,
+        window: &x11::Witness,
+        fields: &[BrowserField],
+    ) -> Result<Option<(x11::SurfaceRect, NativePopupField)>> {
+        let kind = |value: &Value| match value.as_str() {
+            Some("payment") => Some(NativePopupField::Payment),
+            Some("password") => Some(NativePopupField::Password),
+            Some("picker") => Some(NativePopupField::Picker),
+            Some("suggestion") => Some(NativePopupField::Suggestion),
+            _ => None,
+        };
+        if let Some(field) = fields.iter().find(|field| field.row["focused"] == true) {
+            let state = self.control_details(doc, field.node.backend, "popup_field", field.point);
+            return Ok(kind(&self.release_controls(state)?).map(|kind| (field.bounds(), kind)));
+        }
+
+        // Sensitive receivers are intentionally absent from the published controls.
+        // Query their purpose and position without reading their content.
+        let expression = format!(
+            r#"(() => {{
+                const input = document.activeElement;
+                if (!(input instanceof HTMLInputElement)) return null;
+                const {{x, y, width, height}} = input.getBoundingClientRect();
+                const kind = ({}).call(input, "popup_field", x + width / 2, y + height / 2);
+                return kind && {{kind, bounds: [x, y, width, height]}};
+            }})()"#,
+            Self::CONTROL_DETAILS
+        );
+        let value = self.port.evaluate_in(doc.world, &expression)?;
+        let value = &value["result"]["value"];
+        let Some(kind @ (NativePopupField::Payment | NativePopupField::Password)) =
+            kind(&value["kind"])
+        else {
+            return Ok(None);
+        };
+        let view = self.owned_viewport(doc, window)?;
+        Ok(inward_box(finite_box(&value["bounds"])?, view)
+            .map(|[x, y, w, h]| ([x, y, x + w, y + h], kind)))
     }
 
     fn field_sample(
@@ -10904,6 +10986,27 @@ impl ProfilePort {
             .into_iter()
             .filter(|&[l, t, r, b]| l < right && r > left && t < bottom && b > top)
             .collect())
+    }
+
+    /// The hit at the point of a press, independent of hover paint.
+    pub(crate) fn raster_hit(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        (x, y): (u16, u16),
+    ) -> Result<Option<i64>> {
+        let (vw, vh, left, top) = match self.owned_viewport(doc, w) {
+            Err(error) if error.code == "page_zoom" => return Ok(None),
+            view => view?,
+        };
+        let (x, y) = (f64::from(x) - left, f64::from(y) - top);
+        if !(0.0..vw).contains(&x) || !(0.0..vh).contains(&y) {
+            return Ok(None);
+        }
+        let hit = self.port.read_query(ReadQuery::Hit([x as i64, y as i64]))?;
+        Ok(hit["backendNodeId"]
+            .as_i64()
+            .filter(|_| hit["frameId"] == doc.root.frame))
     }
 
     pub(crate) fn arm_raster_press(

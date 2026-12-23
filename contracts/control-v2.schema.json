@@ -570,6 +570,7 @@
         "ocr": {"const": {"status": "unavailable"}},
         "structure": {"const": {"source": "none"}},
         "targets": {"const": []},
+        "choices": {"const": [{"n": 1, "kind": "key"}]},
         "inventory_sha256": {"$ref": "#/$defs/Digest"},
         "limitations": {"const": ["selection_only:Up,Down"]}
       }
@@ -769,6 +770,15 @@
         }
       ]
     },
+    "ChosenAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["n", "kind"],
+      "properties": {
+        "n": {"type": "integer", "minimum": 1, "maximum": 26},
+        "kind": {"enum": ["click", "type", "key"]}
+      }
+    },
     "FailureResult": {
       "type": "object",
       "additionalProperties": false,
@@ -795,13 +805,14 @@
                              "state_changed", "goal_verified"]}
         },
         "decision_sha256": {"$ref": "#/$defs/Digest"},
+        "chosen": {"$ref": "#/$defs/ChosenAction"},
         "planner_calls": {"type": "array", "maxItems": 0},
         "retry_after_ms": {"type": "integer", "minimum": 0},
         "next_action": {"$ref": "#/$defs/DiagnosticText"},
         "next_context": {"$ref": "#/$defs/Session"},
         "observation": true,
         "changed": {
-          "description": "Window areas that changed after a Program click. No proof that it caused them. repeats: the area also changed earlier without input.",
+          "description": "Window or page areas that changed after a click or a pointer gesture. No proof that it caused them. repeats: the area also moves by itself.",
           "type": "array", "maxItems": 3, "items": {"type": "object", "required": ["x", "y", "w", "h", "after_ms"]}
         },
         "windows": {"type": "array", "items": {"type": "object"}}
@@ -814,7 +825,7 @@
         "required": ["status", "dispatch_count", "reason"],
         "properties": {"status": {"const": "REFUSED"}},
         "propertyNames": {"enum": ["status", "dispatch_count", "reason", "next_action",
-                                   "original_request_id", "proposal_id"]}
+                                   "original_request_id", "proposal_id", "chosen"]}
       }
     },
     "Reply": {
@@ -870,7 +881,7 @@
         },
         "result": {
           "type": "object",
-          "properties": {"observation": {
+          "properties": {"chosen": {"$ref": "#/$defs/ChosenAction"}, "observation": {
             "description": "Context-free successor view. The reply-level context binds it.",
             "oneOf": [
               {"$ref": "observation-v1.schema.json#/$defs/NestedObservation"},

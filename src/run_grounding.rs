@@ -399,55 +399,13 @@ fn padded(r: Rect, frame: Rect, pad: u32) -> Rect {
     }
 }
 
-/// Called with the server already grabbed. Browser publications are screen
-/// composites. A drawable read (or another grab) would change that contract.
-fn read_pixels(x: &X, w: &Witness, browser: bool, area: Rect) -> Result<Vec<u8>> {
-    require(contains(extent(w.width, w.height), area), "outside_frame")?;
-    if !browser {
-        return x11::captured_region(x, w, tuple(area));
-    }
-    let setup = x.setup();
-    let screen = &setup.roots[0];
-    let origin = |base: i16, delta: u32| {
-        i16::try_from(i64::from(base) + i64::from(delta))
-            .map_err(|_| Fault::refuse("outside_frame"))
-    };
-    let (_, _, width, height) = tuple(area);
-    let reply = x
-        .get_image(
-            ImageFormat::Z_PIXMAP,
-            screen.root,
-            origin(w.x, area.x)?,
-            origin(w.y, area.y)?,
-            width,
-            height,
-            u32::MAX,
-        )?
-        .reply()?;
+/// Called with the server already grabbed. `picture` is the drawable of the publication.
+fn read_pixels(x: &X, picture: &Witness, area: Rect) -> Result<Vec<u8>> {
     require(
-        reply.depth == screen.root_depth && reply.visual == screen.root_visual,
-        "visual_mismatch",
+        contains(extent(picture.width, picture.height), area),
+        "outside_frame",
     )?;
-    let format = setup
-        .pixmap_formats
-        .iter()
-        .find(|f| f.depth == reply.depth)
-        .ok_or_else(|| Fault::refuse("unsupported_layout"))?;
-    let visual = screen
-        .allowed_depths
-        .iter()
-        .filter(|d| d.depth == reply.depth)
-        .flat_map(|d| &d.visuals)
-        .find(|v| v.visual_id == reply.visual)
-        .ok_or_else(|| Fault::refuse("unsupported_visual"))?;
-    frame::normalize(
-        width,
-        height,
-        *format,
-        *visual,
-        setup.image_byte_order,
-        &reply.data,
-    )
+    x11::captured_region(x, picture, tuple(area))
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -469,11 +427,6 @@ struct Receiver {
 
 impl Receiver {
     fn read(b: &Binding, point: Pixel) -> Result<Self> {
-        let owners = b
-            .program
-            .as_ref()
-            .map(|p| p.owners(&b.x, &b.w))
-            .transpose()?;
         x11::grabbed(&b.x, || {
             if b.owned_browser.is_some() {
                 require(
@@ -483,10 +436,8 @@ impl Receiver {
             } else {
                 x11::unobscured(&b.x, &b.w)?;
             }
-            let hit = x11::program_hit(&b.x, &b.w, point.0, point.1, |pid| {
-                owners
-                    .as_ref()
-                    .map_or(pid == b.w.pid, |set| set.contains_key(&pid))
+            let hit = x11::program_hit(&b.x, &b.seen.picture, point.0, point.1, |pid| {
+                b.program.as_ref().map_or(pid == b.w.pid, |p| p.owned(pid))
             })?;
             Ok(Self {
                 geometry: hit.geometry(&b.x)?,
@@ -668,6 +619,47 @@ fn edge(plane: Plane<'_>, [l, t, r, b]: x11::SurfaceRect) -> usize {
         .count()
 }
 
+/// Whether an area of a region shows another text or mark between two pictures.
+/// Hover, press and focus outline a control, and give each colour a new one.
+pub(super) fn reshaped(
+    (x, y, w, _): (u16, u16, u16, u16),
+    inner: x11::SurfaceRect,
+    from: &[u8],
+    to: &[u8],
+) -> bool {
+    let w = usize::from(w);
+    let pixels = || {
+        let pairs = from.as_chunks::<3>().0.iter().zip(to.as_chunks::<3>().0);
+        pairs.enumerate().filter_map(move |(i, (&a, &b))| {
+            let at = [i64::from(x) + (i % w) as i64, i64::from(y) + (i / w) as i64];
+            x11::covers(inner, at).then_some((at, a, b))
+        })
+    };
+    let mut pairs = HashMap::new();
+    for (_, a, b) in pixels() {
+        *pairs.entry((a, b)).or_insert(0) += 1;
+    }
+    // What most pixels of one colour became, and what they were.
+    let mut most = HashMap::new();
+    for ((a, b), count) in pairs {
+        for (key, other) in [((true, a), b), ((false, b), a)] {
+            let known = most.entry(key).or_insert((count, other));
+            *known = (*known).max((count, other));
+        }
+    }
+    // Chrome can draw the edge of a letter a little differently.
+    let alike = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 16);
+    let (mut count, mut l, mut t, mut r, mut b) = (0, i64::MAX, i64::MAX, 0, 0);
+    for ([x, y], from, to) in pixels() {
+        let paint = alike(most[&(true, from)].1, to) && alike(most[&(false, to)].1, from);
+        if from != to && !paint {
+            (l, t, r, b) = (l.min(x), t.min(y), r.max(x), b.max(y));
+            count += 1;
+        }
+    }
+    count >= 9 && r - l > 1 && b - t > 1
+}
+
 /// An unbound Browser click needs a prompt answer that holds. A listed control
 /// must itself show a new shape. Elsewhere the page must repaint under the
 /// pressed point, inside surrounding pixels that never change.
@@ -719,7 +711,7 @@ impl BrowserRegion {
             let (w, h) = (right - x, bottom - y);
             union(outer, padded(Rect { x, y, w, h }, window, 1))
         });
-        let bytes = timed("observe_capture", || read_pixels(x, w, true, seen))?;
+        let bytes = timed("observe_capture", || read_pixels(x, w, seen))?;
         let plane = Plane::new(seen, &bytes)?;
         let press = Self {
             region,
@@ -742,41 +734,10 @@ impl BrowserRegion {
     }
 
     /// Whether a control shows another text or mark between two pictures.
-    /// Hover, press and focus outline it, and give each colour a new one.
     fn reshaped(&self, [l, t, r, b]: x11::SurfaceRect, from: &[u8], to: &[u8]) -> bool {
         let inset = INSET.min((r - l).min(b - t) / 4);
         let inner = [l + inset, t + inset, r - inset, b - inset];
-        let (x, y, w) = (self.region.x, self.region.y, self.region.w as usize);
-        let pixels = || {
-            let pairs = from.as_chunks::<3>().0.iter().zip(to.as_chunks::<3>().0);
-            pairs.enumerate().filter_map(move |(i, (&a, &b))| {
-                let at = [i64::from(x) + (i % w) as i64, i64::from(y) + (i / w) as i64];
-                x11::covers(inner, at).then_some((at, a, b))
-            })
-        };
-        let mut pairs = HashMap::new();
-        for (_, a, b) in pixels() {
-            *pairs.entry((a, b)).or_insert(0) += 1;
-        }
-        // What most pixels of one colour became, and what they were.
-        let mut most = HashMap::new();
-        for ((a, b), count) in pairs {
-            for (key, other) in [((true, a), b), ((false, b), a)] {
-                let known = most.entry(key).or_insert((count, other));
-                *known = (*known).max((count, other));
-            }
-        }
-        // Chrome can draw the edge of a letter a little differently.
-        let alike = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 16);
-        let (mut count, mut l, mut t, mut r, mut b) = (0, i64::MAX, i64::MAX, 0, 0);
-        for ([x, y], from, to) in pixels() {
-            let paint = alike(most[&(true, from)].1, to) && alike(most[&(false, to)].1, from);
-            if from != to && !paint {
-                (l, t, r, b) = (l.min(x), t.min(y), r.max(x), b.max(y));
-                count += 1;
-            }
-        }
-        count >= 9 && r - l > 1 && b - t > 1
+        reshaped(tuple(self.region), inner, from, to)
     }
 
     pub(super) fn paint(
@@ -812,7 +773,7 @@ impl BrowserRegion {
                         return Ok(None);
                     }
                     timed("observe_capture", || {
-                        read_pixels(&b.x, &b.w, true, self.outer)
+                        read_pixels(&b.x, &b.seen.picture, self.outer)
                     })
                     .map(Some)
                 })?
@@ -970,7 +931,6 @@ impl VisualGuard<'_> {
         &self,
         x: &X,
         w: &Witness,
-        browser: bool,
         focus: u32,
         owned: impl Fn(u32) -> bool,
         phase: GuardPhase,
@@ -987,9 +947,7 @@ impl VisualGuard<'_> {
         };
         if let Some(anchor) = &self.anchor {
             self.narrow.set(self.narrow.get() + 1);
-            let bytes = timed("observe_capture", || {
-                read_pixels(x, w, browser, anchor.area)
-            })?;
+            let bytes = timed("observe_capture", || read_pixels(x, w, anchor.area))?;
             anchor.check(Plane::new(anchor.area, &bytes)?)?;
         }
         let counter = if area == extent(w.width, w.height) {
@@ -998,7 +956,7 @@ impl VisualGuard<'_> {
             &self.narrow
         };
         counter.set(counter.get() + 1);
-        let bytes = timed("observe_capture", || read_pixels(x, w, browser, area))?;
+        let bytes = timed("observe_capture", || read_pixels(x, w, area))?;
         let live = Plane::new(area, &bytes)?;
         if let Some((template, hit)) = &self.matched {
             require(
@@ -1036,6 +994,23 @@ impl VisualGuard<'_> {
         }
         Ok(())
     }
+}
+
+/// Do a pixel step. A page is held out of its inner frames until it is sent.
+fn in_main_page(
+    b: &mut Binding,
+    p: &Proposal,
+    step: impl FnOnce(&mut Binding) -> Result<()>,
+) -> Result<()> {
+    if let Some(browser) = &mut b.owned_browser {
+        let gesture = visual_gesture(&p.decision.action)?;
+        browser.port.hold_to_main_page(Some(&gesture));
+    }
+    let result = step(b);
+    if let Some(browser) = &mut b.owned_browser {
+        browser.port.hold_to_main_page(None);
+    }
+    result
 }
 
 struct Scope {
@@ -1116,7 +1091,13 @@ fn publication<'a>(b: &'a Binding, id: &str) -> Result<&'a VisualPublication> {
             && f.sequence == b.sequence
             && (f.geometry_epoch, f.control_epoch) == (b.geometry, b.control)
             && (f.pid, f.start_time, f.xid, f.width, f.height)
-                == (b.w.pid, b.w.start_time, b.w.xid, b.w.width, b.w.height)
+                == (
+                    b.w.pid,
+                    b.w.start_time,
+                    b.w.xid,
+                    b.seen.picture.width,
+                    b.seen.picture.height,
+                )
             && f.guest.is_none(),
         "stale_frame",
     )?;
@@ -1515,8 +1496,9 @@ impl<'b> Grounding<'b> {
                 .visual
                 .take()
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
-            let result =
-                visual.execute_grounded(self.binding, p, record, None, Some(hover), Some(&guard));
+            let result = in_main_page(self.binding, p, |b| {
+                visual.execute_grounded(b, p, record, None, Some(hover), Some(&guard))
+            });
             self.binding.visual = Some(visual);
             self.trace.full += guard.full.get();
             self.trace.narrow += guard.narrow.get();
@@ -1526,7 +1508,9 @@ impl<'b> Grounding<'b> {
                 record["dispatch_count"] == 1
                     && effect["region_changed"] == true
                     && record["status"] != "unproved",
-                "region_change_unproved",
+                record["reason"]
+                    .as_str()
+                    .unwrap_or("region_change_unproved"),
             )?;
             let mature: Frame = serde_json::from_value(effect["after"].clone())?;
             let anchor = effect["after_region_frame_id"]
@@ -1708,8 +1692,9 @@ impl Grounding<'_> {
                 strict,
                 ..Default::default()
             }));
-            let result =
-                visual.execute_grounded(self.binding, p, record, None, Some(hover), Some(guard));
+            let result = in_main_page(self.binding, p, |b| {
+                visual.execute_grounded(b, p, record, None, Some(hover), Some(guard))
+            });
             self.binding.visual = Some(visual);
             let detached = self.binding.dead.overlap.take();
             self.trace.full += guard.full.get();
@@ -1901,6 +1886,16 @@ impl Row {
         let [x, y, w, h] =
             serde_json::from_value(bounds).map_err(|_| Fault::refuse("outside_frame"))?;
         Ok(Rect { x, y, w, h })
+    }
+
+    /// The bounds in the pixels of the last picture. A program names its controls inside their
+    /// window.
+    fn framed(&self, b: &Binding) -> Result<Rect> {
+        let area = self.bounds()?;
+        match &self.native {
+            Native::Field(_) => Ok(area),
+            _ => b.framed(area),
+        }
     }
 
     fn browser_field(&self) -> Option<&BrowserField> {
@@ -2151,7 +2146,7 @@ fn rekey(live: &BrowserField, stable: &BrowserField) -> bool {
 impl Grounding<'_> {
     fn browser_rows(&mut self, id: &str, after_input: bool) -> Result<Vec<Row>> {
         let b = &mut self.binding;
-        b.browser_observe(id)?;
+        require(b.browser_observe(id)?["page_zoom"] != true, "page_zoom")?;
         let browser = b
             .owned_browser
             .as_mut()
@@ -2447,18 +2442,14 @@ impl Grounding<'_> {
             return Ok(());
         };
         let b = &self.binding;
-        let owners = b
-            .program
-            .as_ref()
-            .map(|p| p.owners(&b.x, &b.w))
-            .transpose()?;
-        let point = guard.selected.row.bounds()?;
+        let point = guard.selected.row.framed(b)?;
         let center = (
             (point.x + point.w / 2) as u16,
             (point.y + point.h / 2) as u16,
         );
         let browser = b.owned_browser.is_some();
-        if *cell == extent(b.w.width, b.w.height) {
+        let picture = &b.seen.picture;
+        if *cell == extent(picture.width, picture.height) {
             self.trace.full += 1;
         } else {
             self.trace.narrow += 1;
@@ -2472,14 +2463,10 @@ impl Grounding<'_> {
             } else {
                 x11::unobscured(&b.x, &b.w)?;
             }
-            receiver.check(&b.x, &b.w, center, x11::focus(&b.x, b.w.xid)?, |pid| {
-                owners
-                    .as_ref()
-                    .map_or(pid == b.w.pid, |set| set.contains_key(&pid))
+            receiver.check(&b.x, picture, center, x11::focus(&b.x, b.w.xid)?, |pid| {
+                b.program.as_ref().map_or(pid == b.w.pid, |p| p.owned(pid))
             })?;
-            let pixels = timed("observe_capture", || {
-                read_pixels(&b.x, &b.w, browser, *cell)
-            })?;
+            let pixels = timed("observe_capture", || read_pixels(&b.x, picture, *cell))?;
             require(pixels == *baseline, "stale_region")
         })?;
         window.check()
@@ -2495,7 +2482,7 @@ impl Grounding<'_> {
         self.targets.lookup(semantic_locator(step)?)?;
         self.start(window, false)?;
         let selected = self.choose(step, window)?;
-        let area = selected.row.bounds()?;
+        let area = selected.row.framed(self.binding)?;
         let (f, bytes, _) = self.live()?;
         let frame = extent(f.width, f.height);
         require(contains(frame, area), "outside_frame")?;
@@ -2595,7 +2582,8 @@ impl Grounding<'_> {
         let next = edited_browser_row(after, &row.key, field, proof, kind != "focused_control")?;
         let (f, pixels, _) = self.live()?;
         let frame = extent(f.width, f.height);
-        let crop = Plane::new(frame, pixels)?.copy(padded(row.bounds()?, frame, pad))?;
+        let crop =
+            Plane::new(frame, pixels)?.copy(padded(row.framed(self.binding)?, frame, pad))?;
         require(
             proof["kind"] == kind && proof["visible_sha256"] == frame::digest(&crop),
             "visible_effect_unproved",
@@ -2685,7 +2673,7 @@ impl Grounding<'_> {
         // cannot claim that box, but a read-only step repaints nothing.
         let visual_effect = proposal
             .is_some()
-            .then(|| selected.row.bounds())
+            .then(|| selected.row.framed(self.binding))
             .transpose()?;
         let key = joined.unwrap_or(selected.row.key);
         let focus = field_focus(&selected.rows)?

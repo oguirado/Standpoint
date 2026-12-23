@@ -17,6 +17,7 @@ from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
+from unicodedata import normalize
 
 from standpoint.protocol import chord, clipboard_action
 
@@ -189,8 +190,10 @@ class ProgramDocument:
     file_identity: tuple[int, int] | None = None
 
     def matches(self, window):
-        return (window is not None and not window.dialog
-                and window.title in (self.title, "*" + self.title))
+        if window is None or window.dialog or window.title is None:
+            return False
+        title = normalize("NFC", self.title)
+        return normalize("NFC", window.title) in (title, "*" + title)
 
     def sample(self):
         from standpoint.computer_use import _exchange_file_info, _exchange_file_read
@@ -773,8 +776,8 @@ class _GeditSaveAs:
                 return "save", self.documents.destination(controls.folder, filename), controls
             except SaveAsUnproved as error:
                 raise ProgramActionRefused("UNPROVED", str(error)) from error
-        if (kind == "type_visible" and "\n" not in action["text"]
-                or kind == "key_visible" and key in {"ctrl+a", "backspace", "delete", "home", "end", "left", "right"}):
+        if (kind == "type_visible" and "\n" not in action["text"] or kind == "key_visible" and key in {
+                "ctrl+a", "ctrl+v", "backspace", "delete", "home", "end", "left", "right"}):
             return "edit", None, controls
         raise ProgramActionRefused("UNPROVED", "save_as_use_filename_and_return")
 
@@ -817,14 +820,15 @@ class _GeditSaveAs:
             self.pending = None
             expected = _save_bytes(buffer)
             relative = self.documents.path.relative_to(self.allocation.resources["home"]["path"])
-            titles = {f"{watch.name} ({parent}) - gedit"
+            titles = {normalize("NFC", f"{watch.name} ({parent}) - gedit")
                       for parent in (self.documents.path, Path("~") / relative)}
 
             def saved_editor():
                 saved = watch.verify(expected)
                 with self._modal_readback(source, after, opening) as (frame, meta, current):
                     current_edit, _ = program_editable(frame, meta)
-                    if (current.title not in titles or current_edit is None or not current_edit["focused"]
+                    if (current.title is None or normalize("NFC", current.title) not in titles
+                            or current_edit is None or not current_edit["focused"]
                             or current_edit["text"] != buffer):
                         raise _SaveAsPending("save_as_editor_readback_unproved")
                 if watch.verify(expected) != saved:

@@ -144,6 +144,7 @@ struct State {
     revision: u64,
     topology: u64,
     phase: Phase,
+    page_wait: Option<Stop>,
 }
 
 impl State {
@@ -207,6 +208,14 @@ impl Owner {
         self.stop(&mut self.lock(), "takeover");
     }
 
+    pub(crate) fn yield_page_wait(&self) {
+        let state = self.lock();
+        if let Some(wait) = &state.page_wait {
+            let _ = wait.set("control_requested");
+            self.0.changed.notify_all();
+        }
+    }
+
     pub fn close(&self) {
         self.stop(&mut self.lock(), "closed");
     }
@@ -247,7 +256,20 @@ pub struct Control {
     stop: Stop,
 }
 
+struct PageWait<'a>(&'a Owner);
+
+impl Drop for PageWait<'_> {
+    fn drop(&mut self) {
+        self.0.lock().page_wait = None;
+    }
+}
+
 impl Control {
+    fn page_wait(&self) -> PageWait<'_> {
+        self.owner.lock().page_wait = Some(self.stop.clone());
+        PageWait(&self.owner)
+    }
+
     fn interrupt(&self, reason: &'static str) {
         let _guard = self.owner.lock();
         let _ = self.stop.set(reason);
@@ -380,7 +402,10 @@ impl Writer {
         observation: Instant,
         provider: Instant,
     ) -> Result<StepWindow<'_>> {
-        require((1..=15_000).contains(&step.timeout_ms), "invalid_timeout")?;
+        require(
+            (1..=step.timeout_limit()).contains(&step.timeout_ms),
+            "invalid_timeout",
+        )?;
         let local = Instant::now() + Duration::from_millis(u64::from(step.timeout_ms));
         let end = local.min(self.clock().work).min(observation).min(provider);
         let control = &self.ticket.control;
@@ -389,6 +414,7 @@ impl Writer {
             control,
             end,
             read: step.is_read(),
+            page_wait: step.page_wait(),
             browser_click: matches!(step.action, Action::Click {})
                 && matches!(step.expect, Some(Expect::State {}))
                 && step.wait_until.is_none(),
@@ -521,6 +547,7 @@ pub struct StepWindow<'a> {
     control: &'a Control,
     end: Instant,
     read: bool,
+    page_wait: bool,
     browser_click: bool,
     browser_checked: bool,
     ready: Option<(u64, u64)>,
@@ -589,6 +616,7 @@ impl<'writer> StepWindow<'writer> {
     }
 
     pub fn observe<S: Source + ?Sized>(&mut self, source: &mut S) -> Result<S::Output> {
+        let _wait = self.page_wait.then(|| self.control.page_wait());
         self.ready = None;
         self.browser_checked = false;
         let topology = self.arm(source)?;

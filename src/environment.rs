@@ -3497,6 +3497,10 @@ impl DisplayCustody {
             self.advance();
         }
     }
+    /// Whether a single session lives on this display.
+    pub(crate) fn alone(&self) -> bool {
+        self.members.len() < 2
+    }
     pub(crate) fn owns(&self, pid: u32) -> bool {
         self.members.values().flatten().any(|&g| member(pid, g))
     }
@@ -4912,6 +4916,18 @@ impl Owned {
         (self.bound_display || member) && self.display == n
     }
 
+    /// Whether the session's display is its own. A profile opened on the desktop only borrows one.
+    pub(crate) fn owns_its_display(&self) -> bool {
+        self.owns_display(self.display)
+    }
+
+    /// Stand for an environment whose display the test has started by itself.
+    #[cfg(test)]
+    pub(crate) fn on_its_display(mut self) -> Self {
+        self.bound_display = true;
+        self
+    }
+
     // The X socket can vanish before other owned resources; a saved external
     // cleanup fault alone leaves nothing to retry.
     pub(crate) fn blocks_display(&self, n: u16, remove_staging: bool) -> bool {
@@ -5865,6 +5881,10 @@ impl Owned {
             lease
         });
         self.profile = Some(p.clone());
+        if self.profile_cloned {
+            // A profile that cannot be edited safely opens with its zoom.
+            let _ = p.clear_zoom();
+        }
         let mut dependencies = launch_dependencies();
         let (x, auth, window_events) = if let Some(auth) = desktop {
             (
@@ -7942,27 +7962,14 @@ sleep(30)
                     .check()
                     .unwrap();
             }
-            assert_eq!(
-                service
-                    .request(key(frame, "ctrl+n"))
-                    .err()
-                    .expect("covered input sent")
-                    .code,
-                "drawable_obscured"
-            );
-            assert!(key_receivers().is_empty(), "covered key was delivered");
+            // LAW2: a window over the program is part of the picture, and the keyboard is where it was.
+            service.request(key(frame, "ctrl+n")).unwrap();
+            assert_eq!(key_receivers(), [primary, primary]);
             service.release_credit(&session, frame.into()).unwrap()().unwrap();
-            assert_eq!(
-                capture(service)
-                    .err()
-                    .expect("covered capture accepted")
-                    .code,
-                "drawable_obscured"
-            );
-            assert_eq!(
-                service.request(status()).unwrap().0["program_windows"]["windows"],
-                json!([first, second])
-            );
+            let (covered, _) = capture(service).unwrap();
+            assert_eq!(covered["xid"], primary);
+            let id = covered["frame_id"].as_str().unwrap();
+            service.release_credit(&session, id.into()).unwrap()().unwrap();
             actor.destroy_window(cover).unwrap().check().unwrap();
 
             let (frame, _) = capture(service).unwrap();
@@ -7973,17 +7980,18 @@ sleep(30)
                 .unwrap()
                 .check()
                 .unwrap();
+            // A key aimed at one window is not sent while another one has the keyboard.
             assert_eq!(
                 service
                     .request(key(id, "ctrl+n"))
                     .err()
                     .expect("sibling input sent")
                     .code,
-                "invalid_grant"
+                "stale_focus"
             );
             assert_eq!(
                 actor.get_input_focus().unwrap().reply().unwrap().focus,
-                primary
+                sibling
             );
             assert!(key_receivers().is_empty(), "refused key was delivered");
 
@@ -8394,6 +8402,14 @@ sleep(30)
             assert!(!owned.dir.exists());
         }
         fs::remove_dir_all(work).unwrap();
+    }
+
+    /// Put a second session on the display.
+    pub(crate) fn share(display: &Display) {
+        let mut d = display.lock().unwrap();
+        for member in ["first", "second"] {
+            d.members.insert(member.into(), None);
+        }
     }
 
     pub(crate) fn custody(work: &Path) -> Display {

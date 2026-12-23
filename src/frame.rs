@@ -37,6 +37,12 @@ pub struct Frame {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest: Option<crate::vm::Viewport>,
+    /// Where the picture lies on its screen and how large that is, unless it is all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<(i16, i16, u16, u16)>,
+    /// Places of the picture that did not hold still, as x, y, width and height.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moving: Vec<(u16, u16, u16, u16)>,
     pub sha256: String,
     pub capture_ns: u64,
     pub normalize_ns: u64,

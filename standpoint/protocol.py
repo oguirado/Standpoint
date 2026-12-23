@@ -116,11 +116,11 @@ RUN_INPUT = json.loads(r'''{
     "description":"At most 8192 UTF-8 bytes. The server computes plan_digest and atomically claims the scoped run ID before spending the observation. Foreign and missing rejoin keys both yield unknown_run. Each input must have room for the selected route under both run and step deadlines.",
     "oneOf":[{"$ref":"#/$defs/Execute"},{"$ref":"#/$defs/Rejoin"}],
     "$defs":{
-        "Execute":{"type":"object","additionalProperties":false,"required":["schema","mode","context","run_id","evidence_policy","timeout_ms"],"oneOf":[{"required":["steps"]},{"required":["skill"]}],"properties":{"schema":{"const":"standpoint.run.req/v1"},"mode":{"const":"execute"},"context":{"$ref":"#/$defs/Token"},"run_id":{"$ref":"#/$defs/Id"},"evidence_policy":{"$ref":"#/$defs/Token"},"timeout_ms":{"type":"integer","minimum":1,"maximum":30000},"return":{"enum":["token","compact"],"default":"token"},"steps":{"type":"array","minItems":1,"maxItems":16,"items":{"$ref":"#/$defs/Step"}},"skill":{"$ref":"#/$defs/Skill"},"chain":{"$ref":"#/$defs/Chain"},"settlement":{"description":"Reserved. Admission returns unsupported.","const":"overlapped"},"max_in_flight":{"description":"Reserved. Admission returns unsupported.","type":"integer","minimum":2,"maximum":4}}},
+        "Execute":{"type":"object","additionalProperties":false,"required":["context","run_id"],"oneOf":[{"required":["steps"]},{"required":["skill"]}],"properties":{"schema":{"const":"standpoint.run.req/v1"},"mode":{"const":"execute"},"context":{"$ref":"#/$defs/Token"},"run_id":{"$ref":"#/$defs/Id"},"evidence_policy":{"$ref":"#/$defs/Token"},"timeout_ms":{"type":"integer","minimum":1,"maximum":55000,"default":30000,"description":"Above 30000 ms requires a final Browser page wait longer than 15000 ms."},"return":{"enum":["token","compact"],"default":"token"},"steps":{"type":"array","minItems":1,"maxItems":16,"items":{"$ref":"#/$defs/Step"}},"skill":{"$ref":"#/$defs/Skill"},"chain":{"$ref":"#/$defs/Chain"},"settlement":{"description":"Reserved. Admission returns unsupported.","const":"overlapped"},"max_in_flight":{"description":"Reserved. Admission returns unsupported.","type":"integer","minimum":2,"maximum":4}},"if":{"required":["steps"],"properties":{"steps":{"contains":{"$ref":"#/$defs/LongPageWait"}}}},"else":{"properties":{"timeout_ms":{"maximum":30000}}},"then":{"properties":{"steps":{"$ref":"#/$defs/EndsWithLongPageWait"}}}},
         "Token":{"type":"string","minLength":1},
         "Id":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])"},
         "Step":{"oneOf":[{"$ref":"#/$defs/Input"},{"$ref":"#/$defs/Read"}]},
-        "Input":{"type":"object","additionalProperties":false,"required":["action","target","expect","timeout_ms"],"properties":{"action":{"$ref":"#/$defs/Action"},"target":{"$ref":"#/$defs/Locator"},"expect":{"$ref":"#/$defs/Expect"},"precondition":{"$ref":"#/$defs/Predicate"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/PageWait"}]},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"independent":{"type":"boolean","default":false}},"if":{"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/PageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}},"oneOf":[{"properties":{"action":{"properties":{"kind":{"const":"click"}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"const":"delivery"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click_at","right_click","scroll","type","key","hold"]}}},"target":{"properties":{"kind":{"enum":["point","match"]}}},"expect":{"properties":{"kind":{"const":"region"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click","key"]}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"enum":["state","document"]}}}}},{"properties":{"action":{"properties":{"kind":{"const":"type"}}},"target":{"properties":{"kind":{"enum":["id","relation","session"]}}},"expect":{"properties":{"kind":{"const":"value"}}}}},{"properties":{"action":{"properties":{"kind":{"const":"key"}}},"target":{"properties":{"kind":{"const":"session"}}},"expect":{"properties":{"kind":{"const":"state"}}}}}]},
+        "Input":{"type":"object","additionalProperties":false,"required":["action","target","expect"],"properties":{"action":{"$ref":"#/$defs/Action"},"target":{"$ref":"#/$defs/Locator"},"expect":{"$ref":"#/$defs/Expect"},"precondition":{"$ref":"#/$defs/Predicate"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"independent":{"type":"boolean","default":false}},"if":{"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}},"oneOf":[{"properties":{"action":{"properties":{"kind":{"const":"click"}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"const":"delivery"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click_at","right_click","scroll","type","key","hold"]}}},"target":{"properties":{"kind":{"enum":["point","match"]}}},"expect":{"properties":{"kind":{"const":"region"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click","key"]}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"enum":["state","document"]}}}}},{"properties":{"action":{"properties":{"kind":{"const":"type"}}},"target":{"properties":{"kind":{"enum":["id","relation","session"]}}},"expect":{"properties":{"kind":{"const":"value"}}}}},{"properties":{"action":{"properties":{"kind":{"const":"key"}}},"target":{"properties":{"kind":{"const":"session"}}},"expect":{"properties":{"kind":{"const":"state"}}}}}]},
         "Action":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["click","click_at","right_click"]}}},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"text":{"description":"maxLength counts code points. Native admission also limits text to 1024 UTF-8 bytes. Newline is the only allowed control character.","type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The schema bounds each axis and excludes zero motion. Native admission also requires abs(dx) + abs(dy) <= 16.","type":"object","additionalProperties":false,"required":["kind","dx","dy"],"properties":{"kind":{"const":"scroll"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16}},"not":{"properties":{"dx":{"const":0},"dy":{"const":0}}}},{"description":"Starts at the target, with by or path.","type":"object","additionalProperties":false,"required":["kind","ms"],"properties":{"kind":{"const":"hold"},"ms":{"$ref":"#/$defs/HoldMs"},"keys":{"type":"array","maxItems":4,"items":{"$ref":"#/$defs/HoldKey"}},"button":{"$ref":"#/$defs/HoldButton"},"by":{"type":"object","additionalProperties":false,"required":["dx","dy"],"properties":{"dx":{"type":"integer","minimum":-4096,"maximum":4096},"dy":{"type":"integer","minimum":-4096,"maximum":4096},"ms":{"$ref":"#/$defs/HoldMs"}}},"path":{"type":"array","minItems":1,"maxItems":16,"items":{"$ref":"#/$defs/HoldPoint"}},"taps":{"type":"array","maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["at"],"properties":{"key":{"$ref":"#/$defs/HoldKey"},"button":{"$ref":"#/$defs/HoldButton"},"at":{"type":"integer","minimum":0,"maximum":1999},"ms":{"$ref":"#/$defs/HoldMs"}}}}}}]},
         "HoldMs":{"type":"integer","minimum":1,"maximum":2000},
         "HoldKey":{"type":"string","minLength":1,"maxLength":16},
@@ -137,13 +137,17 @@ RUN_INPUT = json.loads(r'''{
         "Predicate":{"oneOf":[{"description":"Digest must have been issued for this box in the bound observation.","type":"object","additionalProperties":false,"required":["kind","box","sha256"],"properties":{"kind":{"const":"region"},"box":{"$ref":"#/$defs/Box"},"sha256":{"$ref":"#/$defs/Digest"}}},{"type":"object","additionalProperties":false,"required":["kind","target","property","equals"],"properties":{"kind":{"const":"node"},"target":{"$ref":"#/$defs/Locator"},"property":{"$ref":"#/$defs/Token"},"equals":{"type":["string","boolean"]}}},{"type":"object","additionalProperties":false,"required":["kind","target","exact"],"properties":{"kind":{"const":"text"},"target":{"$ref":"#/$defs/Locator"},"exact":{"type":"string"}}}]},
         "Digest":{"type":"string","pattern":"^[0-9a-f]{64}(?![\\s\\S])"},
         "WaitUntil":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"description":"Require an event after the watermark and a live non-event predicate.","type":"object","additionalProperties":false,"required":["kind","source","type","scope","state"],"properties":{"kind":{"const":"event"},"source":{"$ref":"#/$defs/Token"},"type":{"$ref":"#/$defs/Token"},"scope":{"$ref":"#/$defs/Token"},"state":{"$ref":"#/$defs/Predicate"}}}]},
-        "PageWait":{"description":"Browser wait steps, and clicks that expect delivery. The container is the nearest log, feed, main, dialog, tabpanel, complementary, navigation or vertically scrolling pane around the issued control, else the page. It survives redraws. Stops: wait_unmet, ambiguous_target, container_lost, rotated_document. After wait_unmet, observe and send the same wait again, with the same container ID even when that control left the view. It keeps its first baseline until input is sent.","oneOf":[{"description":"One new visible match by exact accessible role and name. Native admission limits the name to 180 bytes as compact UTF-8 JSON. A match that was there when the wait began never counts.","type":"object","additionalProperties":false,"required":["kind","container","role","name"],"properties":{"kind":{"const":"appears"},"container":{"$ref":"#/$defs/IssuedControl"},"role":{"type":"string","pattern":"^[A-Za-z0-9]{1,32}(?![\\s\\S])"},"name":{"type":"string","maxLength":120,"pattern":"^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The container's text differs from the start of the wait and then stays the same for for_ms, at most the step's timeout_ms.","type":"object","additionalProperties":false,"required":["kind","container","for_ms"],"properties":{"kind":{"const":"text_stable"},"container":{"$ref":"#/$defs/IssuedControl"},"for_ms":{"$ref":"#/$defs/StepTimeout"}}}]},
+        "ShortPageWait":{"allOf":[{"$ref":"#/$defs/PageWait"},{"properties":{"for_ms":{"$ref":"#/$defs/StepTimeout"}}}]},
+        "PageWait":{"description":"Browser wait steps and clicks that expect delivery. Omit container to watch the main page. An issued control selects its nearest pane, which survives redraws. After wait_unmet, use a new run_id and the same predicate and container, if supplied. Continue with the attached context or observe first. The baseline is kept until input is sent.","oneOf":[{"description":"One new visible match by exact accessible role and name. Native admission limits the name to 180 bytes as compact UTF-8 JSON. A match that was there when the wait began never counts.","type":"object","additionalProperties":false,"required":["kind","role","name"],"properties":{"kind":{"const":"appears"},"container":{"$ref":"#/$defs/IssuedControl"},"role":{"type":"string","pattern":"^[A-Za-z0-9]{1,32}(?![\\s\\S])"},"name":{"type":"string","maxLength":120,"pattern":"^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The container's text differs from the start of the wait and then stays the same for for_ms, at most the step's timeout_ms.","type":"object","additionalProperties":false,"required":["kind","for_ms"],"properties":{"kind":{"const":"text_stable"},"container":{"$ref":"#/$defs/IssuedControl"},"for_ms":{"$ref":"#/$defs/PageWaitTimeout"}}}]},
         "IssuedControl":{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}},
-        "Read":{"description":"Assert samples once. A successful wait or assert yields PASSED.","type":"object","additionalProperties":false,"required":["action","wait_until","timeout_ms"],"properties":{"action":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["wait","assert"]}}},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/PageWait"}]},"timeout_ms":{"$ref":"#/$defs/StepTimeout"}},"if":{"properties":{"wait_until":{"$ref":"#/$defs/PageWait"}}},"then":{"properties":{"action":{"properties":{"kind":{"const":"wait"}}}}}},
+        "PageWaitTimeout":{"type":"integer","minimum":1,"maximum":50000,"description":"Only the final Browser page wait may exceed 15000 ms."},
+        "Read":{"description":"Assert samples once. A successful wait or assert yields PASSED.","type":"object","additionalProperties":false,"required":["action","wait_until"],"properties":{"action":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["wait","assert"]}}},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/PageWait"}]},"timeout_ms":{"type":"integer","minimum":1}},"if":{"properties":{"wait_until":{"$ref":"#/$defs/PageWait"}}},"then":{"properties":{"action":{"properties":{"kind":{"const":"wait"}}},"timeout_ms":{"$ref":"#/$defs/PageWaitTimeout"}}},"else":{"properties":{"timeout_ms":{"$ref":"#/$defs/StepTimeout"}}},"allOf":[{"if":{"properties":{"timeout_ms":{"$ref":"#/$defs/StepTimeout"}}},"then":{"properties":{"wait_until":{"properties":{"for_ms":{"$ref":"#/$defs/StepTimeout"}}}}}}]},
         "Skill":{"description":"Reserved for signed templates. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["id","sha256","params"],"properties":{"id":{"$ref":"#/$defs/Id"},"sha256":{"$ref":"#/$defs/Digest"},"params":{"type":"object","additionalProperties":false,"patternProperties":{"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])":{"type":["boolean","integer","string"]}}}}},
         "Chain":{"description":"Reserved for the predecessor run and expected prefix. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["run_id","verified_prefix"],"properties":{"run_id":{"$ref":"#/$defs/Id"},"verified_prefix":{"$ref":"#/$defs/Prefix"}}},
         "Prefix":{"type":"integer","minimum":0,"maximum":16},
-        "Rejoin":{"description":"Read the committed prefix under the original authenticated binding. No replay or new authority.","type":"object","additionalProperties":false,"required":["schema","mode","run_id"],"properties":{"schema":{"const":"standpoint.run.req/v1"},"mode":{"const":"rejoin"},"run_id":{"$ref":"#/$defs/Id"}}}
+        "LongPageWait":{"allOf":[{"$ref":"#/$defs/Read"},{"required":["timeout_ms"],"properties":{"timeout_ms":{"minimum":15001},"wait_until":{"$ref":"#/$defs/PageWait"}}}]},
+        "EndsWithLongPageWait":{"description":"Exactly one extended step, in the final position.","contains":{"$ref":"#/$defs/LongPageWait"},"maxContains":1,"anyOf":[{"minItems":1,"prefixItems":[{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":2,"prefixItems":[true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":3,"prefixItems":[true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":4,"prefixItems":[true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":5,"prefixItems":[true,true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":6,"prefixItems":[true,true,true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":7,"prefixItems":[true,true,true,true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":8,"prefixItems":[true,true,true,true,true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":9,"prefixItems":[true,true,true,true,true,true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":10,"prefixItems":[true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":11,"prefixItems":[true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":12,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":13,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":14,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":15,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false},{"minItems":16,"prefixItems":[true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,{"$ref":"#/$defs/LongPageWait"}],"items":false}]},
+        "Rejoin":{"description":"Read the committed prefix under the original authenticated binding. No replay or new authority.","type":"object","additionalProperties":false,"required":["mode","run_id"],"properties":{"schema":{"const":"standpoint.run.req/v1"},"mode":{"const":"rejoin"},"run_id":{"$ref":"#/$defs/Id"}}}
     }
 }''')
 # END GENERATED RUN INPUT SCHEMA
@@ -193,7 +197,7 @@ def negotiated_run(witness, revision):
 
 
 def validate_run(params):
-    """Validate the public binding fields before passing the plan to the native codec."""
+    """Validate the public binding fields and supply the default Run clock."""
     if not isinstance(params, dict):
         raise InvalidRequest(-32602, "/arguments", "type", "object")
     if "skill" in params and "steps" in params:
@@ -202,15 +206,18 @@ def validate_run(params):
         if field in params:
             raise InvalidRequest(-32602, f"/{field}", "unsupported", "omit reserved field")
     definitions = RUN_INPUT["$defs"]
-    validate(params, {"type": "object", "required": ["mode"], "properties": {"mode": {"enum": ["execute", "rejoin"]}}})
-    schema = definitions[params["mode"].capitalize()]
+    mode = params.get("mode", "execute")
+    validate(mode, {"enum": ["execute", "rejoin"]}, "/mode")
+    schema = definitions[mode.capitalize()]
     # Native admission validates step variants, UTF-8 limits and contextual predicates.
     properties = {name: definitions[spec["$ref"].split("/")[-1]] if "$ref" in spec else spec
                   for name, spec in schema["properties"].items()}
     if "steps" in properties:
         properties["steps"] = {key: value for key, value in properties["steps"].items() if key != "items"}
     validate(params, {"type": "object", "additionalProperties": False, "properties": properties,
-                      "required": schema["required"] + (["steps"] if params["mode"] == "execute" else [])})
+                      "required": schema["required"] + (["steps"] if mode == "execute" else [])})
+    if mode == "execute":
+        params.setdefault("timeout_ms", properties["timeout_ms"]["default"])
 
 
 def _expected(schema):
@@ -582,6 +589,40 @@ def remedy(code):
     return _CONTRACTS.tool_map["remedies"].get(code)
 
 
+def input_arrived(subject="The input", place="application", *, recover="Look first."):
+    """Say that an input arrived and must not be sent again. The tool map holds the words."""
+    text = remedy("input_arrived")["next_action"].replace("The input", subject).replace("application", place)
+    text = text.replace("Look first.", recover, 1)
+    return text.replace("do not send it", "send none") if subject.startswith("Steps") else text
+
+
+def run_inputs(kinds, receipts, place, recover="Look first."):
+    """Say which inputs of an unfinished Run arrived, may have arrived or were not sent, and what follows from it.
+
+    Steps go by number and action, never by their text. A wait or an assert sends nothing and is not named.
+    """
+    arrived, unknown, unsent = [], [], []
+    for index, kind in enumerate(kinds):
+        if isinstance(kind, str) and kind not in {"wait", "assert"}:
+            # A step without a receipt can still be sent by a live Run.
+            row = receipts[index] if index < len(receipts) else {}
+            (arrived if row.get("ack") is True else unsent if row.get("dispatch_count") == 0 else unknown).append(
+                f"{index} {kind}")
+    parts = []
+    if arrived:
+        parts.append("arrived " + (", ".join(arrived) if len(arrived) < 3 else f"{arrived[0]} to {arrived[-1]}"))
+    for state, steps in (("unknown", unknown), ("not sent", unsent)):
+        if steps:  # These end the plan, so the first one stands for the rest.
+            parts.append(f"{state} {'from ' if len(steps) > 1 else ''}{steps[0]}")
+    fields = {"inputs": "; ".join(parts) or "none"}
+    if sent := arrived + unknown:
+        (first, kind), (last, _) = sent[0].split(), sent[-1].split()
+        steps = f"step {first} ({kind})" if len(sent) == 1 else f"steps {first}-{last}"
+        fields["next_action"] = (f"{recover} Never repeat {steps}." if unknown
+                                 else input_arrived(steps.capitalize(), place, recover=recover))
+    return fields
+
+
 def _schema_key(schema):
     return json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -864,8 +905,17 @@ def _validate_arguments(context, args, *, mcp):
     # JSON Schema cannot relate observations, sum UTF-8 bytes or add region extents.
     base = "" if mcp else "/args"
     launch = args.get("launch")
-    if launch and launch["kind"] == "program" and sum(len(arg.encode()) + 1 for arg in launch["argv"]) > 8192:
-        raise InvalidRequest(-32602, base + "/launch/argv", "byte_limit", "at most 8192 UTF-8 bytes with terminators")
+    if launch and launch["kind"] == "program":
+        argv = launch["argv"]
+        if sum(len(arg.encode()) + 1 for arg in argv) > 8192:
+            raise InvalidRequest(-32602, base + "/launch/argv", "byte_limit",
+                                 "at most 8192 UTF-8 bytes with terminators")
+        if len(argv) == 2 and Path(argv[0]).name == "gedit" and argv[1].startswith("/"):
+            from standpoint.computer_use import _program_filename
+
+            if not _program_filename(argv[1].rsplit("/", 1)[-1]):
+                raise InvalidRequest(-32602, base + "/launch/argv/1", "invalid",
+                                     "absolute gedit path with a valid document basename")
     if decision := args.get("decision"):
         if decision["observation"] != context["observation_id"]:
             raise InvalidRequest(-32602, base + "/decision/observation", "mismatch", "current observation ID",
@@ -993,9 +1043,12 @@ class OperationRegistry:
             validate(params, spec.minimal_schema)
             if resolve_context is None:
                 raise InvalidRequest(-32602, "/context", "invalid_context", "live observation context", "observe_again")
-            flat = resolve_context(params["context"], params["action"], identity)
+            action = params["action"]
+            if action["kind"] == "choose":
+                action = self.resolve_choice(params["context"], action, identity)
+            flat = resolve_context(params["context"], action, identity)
             params = {key: value for key, value in params.items() if key not in {"context", "action"}} | flat | {
-                "decision": _minimal_decision(flat["observation_id"], params["action"])}
+                "decision": _minimal_decision(flat["observation_id"], action)}
         params = spec.plain(params)
         validate(params, spec.legacy_schema)
         context = {key: params[key] for key in spec.context["properties"].keys() & params.keys()}

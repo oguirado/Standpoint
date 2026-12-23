@@ -1302,7 +1302,7 @@ fn click_role(role: u32) -> Option<&'static str> {
     match Role::try_from(role).ok()? {
         Role::Button | Role::PushButtonMenu => Some("button"),
         Role::ToggleButton => Some("togglebutton"),
-        Role::MenuItem | Role::CheckMenuItem | Role::RadioMenuItem => Some("menuitem"),
+        Role::Menu | Role::MenuItem | Role::CheckMenuItem | Role::RadioMenuItem => Some("menuitem"),
         Role::ListItem | Role::TreeItem | Role::TableRow => Some("row"),
         _ => None,
     }
@@ -1831,45 +1831,74 @@ struct WalkScope<'a> {
     window_children: Option<i32>,
 }
 
+struct ClickInventory {
+    targets: Vec<ClickTarget>,
+    bytes: usize,
+    omitted: usize,
+}
+
+impl ClickInventory {
+    fn new() -> Self {
+        Self {
+            targets: Vec::new(),
+            bytes: 2,
+            omitted: 0,
+        }
+    }
+
+    fn offer(&mut self, target: ClickTarget) -> Result<()> {
+        let next_bytes = self.bytes
+            + serde_json::to_vec(&target.view())?.len()
+            + usize::from(!self.targets.is_empty());
+        if next_bytes <= CLICK_JSON_LIMIT {
+            self.bytes = next_bytes;
+            self.targets.push(target);
+        } else {
+            self.omitted += 1;
+        }
+        Ok(())
+    }
+}
+
 /// What one bounded walk of a window read, before its cut is named.
 struct Walk {
     focused: Vec<String>,
     documents: Vec<FocusedDocument>,
     candidates: Vec<(ObjectRefOwned, StateSet, Rect, u32)>,
     spreadsheet: Option<String>,
-    targets: Vec<ClickTarget>,
-    click_budget_omitted_count: usize,
+    clicks: ClickInventory,
+    menus: Vec<ClickTarget>,
     geometry_withheld: bool,
     cut: Vec<(Frontier, &'static str)>,
     seen: HashSet<ObjectRefOwned>,
     /// The walk met a node a recursive Collection query cannot bound.
     unbounded: bool,
-    click_bytes: usize,
 }
 
 impl Walk {
     /// Join the focused path read after this cut walk. Each of its edges was
     /// paged from the parent, and what the cut walk left out stays named.
-    fn join_spine(&mut self, spine: Self) -> Result<()> {
+    fn join_spine(&mut self, mut spine: Self) -> Result<()> {
         self.geometry_withheld |= spine.geometry_withheld;
         if spine.spreadsheet.is_some() {
-            let geometry_withheld = self.geometry_withheld;
+            spine.geometry_withheld = self.geometry_withheld;
+            // Both walks can see the same menu on the way to the sheet.
+            spine
+                .menus
+                .retain(|menu| !self.menus.iter().any(|seen| seen.object == menu.object));
+            self.menus.append(&mut spine.menus);
+            spine.menus = std::mem::take(&mut self.menus);
             *self = spine;
-            self.geometry_withheld = geometry_withheld;
             return Ok(());
         }
-        for target in spine.targets {
-            if self.targets.iter().any(|t| t.object == target.object) {
-                continue;
-            }
-            let next_bytes = self.click_bytes
-                + serde_json::to_vec(&target.view())?.len()
-                + usize::from(!self.targets.is_empty());
-            if next_bytes <= CLICK_JSON_LIMIT {
-                self.click_bytes = next_bytes;
-                self.targets.push(target);
-            } else {
-                self.click_budget_omitted_count += 1;
+        for target in spine.clicks.targets {
+            if !self
+                .clicks
+                .targets
+                .iter()
+                .any(|t| t.object == target.object)
+            {
+                self.clicks.offer(target)?;
             }
         }
         for path in spine.focused {
@@ -1926,9 +1955,8 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
     let mut documents = Vec::new();
     let mut candidates = Vec::new();
     let mut spreadsheet = None;
-    let mut targets = Vec::new();
-    let mut click_bytes = 2;
-    let mut click_budget_omitted_count = 0;
+    let mut clicks = ClickInventory::new();
+    let mut menus = Vec::new();
     let mut geometry_withheld = false;
     let mut cut: Vec<(Frontier, &'static str)> = Vec::new();
     let (mut visited, mut chrome_visited, mut probes, mut chrome_probes) = (0, 0, 0, 0);
@@ -2047,9 +2075,6 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
                 focused.clear();
                 documents.clear();
                 candidates.clear();
-                targets.clear();
-                click_bytes = 2;
-                click_budget_omitted_count = 0;
                 cut.clear();
             }
             if spreadsheet.is_some()
@@ -2119,15 +2144,10 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
                         frames: frames.clone(),
                         focused: states.contains(State::Focused),
                     };
-                    let next_bytes = click_bytes
-                        + serde_json::to_vec(&target.view())?.len()
-                        + usize::from(!targets.is_empty());
-                    if next_bytes <= CLICK_JSON_LIMIT {
-                        click_bytes = next_bytes;
-                        targets.push(target);
-                    } else {
-                        click_budget_omitted_count += 1;
+                    if public_role == "menuitem" {
+                        menus.push(target.clone());
                     }
+                    clicks.offer(target)?;
                 } else {
                     geometry_withheld = true;
                 }
@@ -2246,13 +2266,12 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
         documents,
         candidates,
         spreadsheet,
-        targets,
-        click_budget_omitted_count,
+        clicks,
+        menus,
         geometry_withheld,
         cut,
         seen,
         unbounded,
-        click_bytes,
     })
 }
 
@@ -2308,12 +2327,19 @@ async fn program_tree(
         mut documents,
         candidates,
         spreadsheet,
-        targets,
-        click_budget_omitted_count,
+        mut clicks,
+        menus,
         geometry_withheld,
         cut,
         ..
     } = walk;
+    if spreadsheet.is_some() {
+        // Only window menus survive the spreadsheet cut, so only they spend its budget.
+        clicks = ClickInventory::new();
+        for menu in menus {
+            clicks.offer(menu)?;
+        }
+    }
     let mut subtrees = Vec::new();
     for entry in cut.iter().take(PROGRAM_CUT_VIEWS) {
         subtrees.push(cut_view(&scope, entry).await);
@@ -2364,8 +2390,8 @@ async fn program_tree(
         spreadsheet,
         snapshot: ProgramSnapshot {
             editable,
-            targets,
-            click_budget_omitted_count,
+            targets: clicks.targets,
+            click_budget_omitted_count: clicks.omitted,
             geometry_withheld,
             click_inventory_stable: true,
             cut,

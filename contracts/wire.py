@@ -25,6 +25,7 @@ _WIRE_EXPECTED = {
                           "like a, Return, ctrl+space, shift+F10 or ctrl+shift+Left",),
 }
 _STEP_PATH = re.compile(r"/steps/(0|[1-9][0-9]?)/(target|action/kind|action/keysym|expect/kind)")
+_STEP_TIMEOUT_PATH = re.compile(r"/steps/(0|[1-9][0-9]?)/timeout_ms")
 # Each Run target kind selects the actions that src/run_protocol.rs::Step::check admits with it.
 _STEP_ACTIONS = {
     "session": "type | key",
@@ -90,6 +91,19 @@ def native_fault_fields(code, rc, encoded, steps=None):
             and isinstance(fields["expected"], str)):
         if fields["path"] == "/":
             return fields if fields["expected"] in _WIRE_EXPECTED.get(code, ()) else {}
+        path, expected = fields["path"], fields["expected"]
+        if (code in ("deadline", "invalid_timeout") and isinstance(path, str) and isinstance(steps, list)
+                and re.fullmatch(r"[1-9][0-9]{0,4}", expected)):
+            minimum = int(expected)
+            if code == "invalid_timeout" and path == "/timeout_ms" and minimum <= 50000:
+                if minimum == max((ms for s in steps if isinstance(s, dict)
+                                   and type(ms := s.get("timeout_ms")) is int), default=0):
+                    return {"path": path, "minimum_ms": minimum}
+            match = _STEP_TIMEOUT_PATH.fullmatch(path)
+            if code == "deadline" and minimum <= 15000 and match and (index := int(match[1])) < len(steps):
+                step = steps[index]
+                if isinstance(step, dict) and type(ms := step.get("timeout_ms")) is int and 0 < ms < minimum:
+                    return {"path": path, "minimum_ms": minimum}
         reason, expected = _step_expected(steps, fields["path"])
         if code == reason and fields["expected"] in expected:
             return fields

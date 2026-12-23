@@ -166,6 +166,14 @@ fn hold_path<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Point>,
 }
 
 impl Hold {
+    pub(crate) fn still(&self) -> bool {
+        self.keys.is_empty()
+            && self.button.is_none()
+            && self.taps.is_empty()
+            && self.path.is_empty()
+            && self.by.is_none_or(|by| (by.dx, by.dy) == (0, 0))
+    }
+
     /// The keysym of one held or tapped key.
     pub(crate) fn key(name: &str) -> Result<u32> {
         require(name.chars().count() <= 16, "unsupported_key")?;
@@ -178,6 +186,10 @@ impl Hold {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
+        self.check_at(false)
+    }
+
+    fn check_at(&self, pointed: bool) -> Result<()> {
         let time = |ms: u16| (1..=self.ms).contains(&ms);
         let keys = self.keys.iter().map(|name| Self::key(name));
         let keys = keys.collect::<Result<Vec<_>>>()?;
@@ -198,16 +210,16 @@ impl Hold {
                     .iter()
                     .all(|(what, (from, to))| *what != (key, button) || at > *to || end < *from)
         };
-        let moves = self.by.is_some() || !self.path.is_empty();
+        let still = pointed && self.still();
         require(
             (1..=2000).contains(&self.ms)
                 && keys.len() <= 4
                 && taps.len() <= 2
                 && self.path.len() <= 16
-                && (moves || self.button.is_some() || !keys.is_empty() || !taps.is_empty())
+                && (still || !self.still())
                 && (self.by.is_none() || self.path.is_empty())
                 && self.by.is_none_or(|by| {
-                    (by.dx, by.dy) != (0, 0)
+                    (still || (by.dx, by.dy) != (0, 0))
                         && (-4096..=4096).contains(&by.dx)
                         && (-4096..=4096).contains(&by.dy)
                         && by.ms.is_none_or(time)
@@ -705,7 +717,10 @@ impl Proposal {
                         && (a.point().is_some() || a.x.is_none() && a.y.is_none()),
                     "invalid_hold",
                 )?;
-                a.hold.as_ref().expect("held input").check()?;
+                a.hold
+                    .as_ref()
+                    .expect("held input")
+                    .check_at(a.point().is_some())?;
             }
             "copy" | "paste" if m == Mode::Visual => require(
                 d.expectation.kind == "state_change"

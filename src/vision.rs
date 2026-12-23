@@ -2057,6 +2057,8 @@ mod tests {
             bpp: 32,
             source: "x11.GetImage".into(),
             guest: None,
+            screen: None,
+            moving: Vec::new(),
             sha256: crate::frame::digest(rgb),
             capture_ns: 0,
             normalize_ns: 0,

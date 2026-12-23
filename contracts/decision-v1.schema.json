@@ -81,7 +81,7 @@
     "HoldMs": {"type": "integer", "minimum": 1, "maximum": 2000},
     "Hold": {
       "type": "object",
-      "description": "One motion at most, by or path. The hold starts at x and y or at the first point of path. A program that has taken the pointer reads by alone.",
+      "description": "With x and y alone, rest the pointer for ms. A zero by is equivalent with no keys, button, path or taps. Other holds can include one motion, by or path. A program that has taken the pointer reads by alone.",
       "additionalProperties": false,
       "required": ["ms"],
       "properties": {
@@ -194,6 +194,18 @@
           "properties": {"kind": {"const": "paste"}}
         }
       ]
+    },
+    "NumberedChoice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "n"],
+      "not": {"required": ["text", "keysym"]},
+      "properties": {
+        "kind": {"const": "choose"},
+        "n": {"type": "integer", "minimum": 1, "maximum": 26},
+        "text": {"$ref": "#/$defs/OwnedText"},
+        "keysym": {"$ref": "#/$defs/OwnedKeysym"}
+      }
     },
     "Coordinate": {"type": "integer", "minimum": 0, "maximum": 65535},
     "Key": {

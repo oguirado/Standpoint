@@ -438,6 +438,8 @@ impl Viewer {
             bpp: 24,
             source: "remote_viewer".into(),
             guest: Some(Viewport { layout, target }),
+            screen: None,
+            moving: Vec::new(),
             sha256,
             capture_ns,
             normalize_ns: 0,

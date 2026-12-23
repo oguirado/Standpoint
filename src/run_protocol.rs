@@ -19,6 +19,9 @@ pub const MAX_REQUEST_BYTES: usize = 8192;
 pub const MAX_RECEIPT_BYTES: usize = 1024;
 pub const MAX_REPLY_BYTES: usize = 32768;
 pub const MAX_STEPS: usize = 16;
+pub(crate) const MAX_STEP_MS: u32 = 15_000;
+pub(crate) const MAX_PAGE_WAIT_MS: u32 = 50_000;
+pub(crate) const MAX_LONG_RUN_MS: u32 = 55_000;
 // Match the normal JSON decoder's nesting limit during diagnostic replay.
 const JSON_DEPTH_LIMIT: usize = 128;
 
@@ -487,26 +490,40 @@ pub enum Predicate {
         scope: String,
         state: Box<Predicate>,
     },
-    /// One new accessible match in the container that holds an issued control.
+    /// One new accessible match within an issued pane or the main page.
     /// A match that was there when the wait began never counts.
     Appears {
-        container: Locator,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        container: Option<Locator>,
         role: String,
         name: String,
     },
-    /// The container's text differs from the start of the wait and then stays
-    /// the same for this long.
+    /// The rendered text changes and then stays the same for this long.
     TextStable {
-        container: Locator,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        container: Option<Locator>,
         for_ms: u32,
     },
 }
 
 impl Predicate {
-    /// The issued control that names the container of a page wait.
+    pub(crate) fn page_wait(&self) -> bool {
+        matches!(self, Self::Appears { .. } | Self::TextStable { .. })
+    }
+
     pub(crate) fn container(&self) -> Option<&Locator> {
         match self {
-            Self::Appears { container, .. } | Self::TextStable { container, .. } => Some(container),
+            Self::Appears { container, .. } | Self::TextStable { container, .. } => {
+                container.as_ref()
+            }
             _ => None,
         }
     }
@@ -560,7 +577,7 @@ impl Predicate {
                 role,
                 name,
             } => {
-                Self::check_container(container)?;
+                Self::check_container(container.as_ref())?;
                 // The receipt repeats both, so they must fit beside its digests.
                 let bounded = |text: &str, limit: usize| {
                     !text.trim().is_empty()
@@ -577,15 +594,16 @@ impl Predicate {
                 )
             }
             Self::TextStable { container, for_ms } => {
-                Self::check_container(container)?;
+                Self::check_container(container.as_ref())?;
                 require((1..=timeout).contains(for_ms), "invalid_stability")
             }
         }
     }
 
-    fn check_container(container: &Locator) -> Result<()> {
+    fn check_container(container: Option<&Locator>) -> Result<()> {
         match container {
-            Locator::Id { id } => require(valid_id(id), "invalid_identifier"),
+            None => Ok(()),
+            Some(Locator::Id { id }) => require(valid_id(id), "invalid_identifier"),
             _ => Err(Fault::refuse("unsupported_target")),
         }
     }
@@ -651,6 +669,19 @@ impl Step {
         matches!(self.action, Action::Wait {} | Action::Assert {})
     }
 
+    pub(crate) fn page_wait(&self) -> bool {
+        matches!(self.action, Action::Wait {})
+            && self.wait_until.as_ref().is_some_and(Predicate::page_wait)
+    }
+
+    pub(crate) fn timeout_limit(&self) -> u32 {
+        if self.page_wait() {
+            MAX_PAGE_WAIT_MS
+        } else {
+            MAX_STEP_MS
+        }
+    }
+
     /// SHA-256 of compact UTF-8 JSON in declared field order. Missing tuple
     /// entries are null. The plan digest also binds timing and independence.
     pub fn action_digest(&self) -> Result<String> {
@@ -670,7 +701,11 @@ impl Step {
     }
 
     fn normalize(&mut self) -> Result<()> {
-        require((1..=15000).contains(&self.timeout_ms), "invalid_timeout")?;
+        self.normalize_with_limit(MAX_STEP_MS)
+    }
+
+    fn normalize_with_limit(&mut self, limit: u32) -> Result<()> {
+        require((1..=limit).contains(&self.timeout_ms), "invalid_timeout")?;
         if self.is_read() {
             return require(
                 self.target.is_none()
@@ -702,8 +737,7 @@ impl Step {
         }
     }
 
-    fn check(&self, frame: &Observation<'_>, index: usize, run_ms: u32) -> Result<Option<u32>> {
-        require(self.timeout_ms <= run_ms, "invalid_timeout")?;
+    fn check(&self, frame: &Observation<'_>, index: usize) -> Result<Option<u32>> {
         if let Some(predicate) = &self.precondition {
             predicate.check(frame, index, self.timeout_ms, false)?;
         }
@@ -712,9 +746,7 @@ impl Step {
             // A page wait has a start of its own. A proved input step or a
             // single sample does not.
             require(
-                predicate.container().is_none()
-                    || delivery
-                    || matches!(self.action, Action::Wait {}),
+                !predicate.page_wait() || delivery || matches!(self.action, Action::Wait {}),
                 "wait_step_required",
             )?;
             require(
@@ -869,6 +901,14 @@ pub struct Plan {
     pub steps: Vec<Step>,
 }
 
+impl Plan {
+    pub(crate) fn long_page_wait(&self) -> bool {
+        self.steps
+            .last()
+            .is_some_and(|step| step.page_wait() && step.timeout_ms > MAX_STEP_MS)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -917,20 +957,32 @@ impl Request {
                 }
                 require(!plan.context.is_empty(), "invalid_context")?;
                 require(!plan.evidence_policy.is_empty(), "invalid_policy")?;
-                require((1..=30000).contains(&plan.timeout_ms), "invalid_timeout")?;
+                let limit = if plan.long_page_wait() {
+                    MAX_LONG_RUN_MS
+                } else {
+                    crate::budget::MAX_TIMEOUT_MS
+                };
+                require((1..=limit).contains(&plan.timeout_ms), "invalid_timeout")?;
                 require(
                     (1..=MAX_STEPS).contains(&plan.steps.len()),
                     "invalid_step_count",
                 )?;
+                let count = plan.steps.len();
                 for (index, step) in plan.steps.iter_mut().enumerate() {
-                    step.normalize()
-                        .map_err(|error| match error.code.as_str() {
+                    let timeout_limit = if index + 1 == count {
+                        step.timeout_limit()
+                    } else {
+                        MAX_STEP_MS
+                    };
+                    step.normalize_with_limit(timeout_limit).map_err(|error| {
+                        match error.code.as_str() {
                             "unsupported_chord" => {
                                 let path = format!("/steps/{index}/action/keysym");
                                 Fault::wire(&error.code, &path, crate::action::KEY_FORM)
                             }
                             _ => error,
-                        })?;
+                        }
+                    })?;
                 }
             }
             Self::Rejoin { run_id, .. } => require(valid_id(run_id), "invalid_identifier")?,
@@ -1024,15 +1076,32 @@ pub fn admit(
     let mut min_room_ms = Vec::with_capacity(plan.steps.len());
     let mut steps = Vec::with_capacity(plan.steps.len());
     for (index, step) in plan.steps.iter().enumerate() {
-        let minimum = step.check(frame, index, plan.timeout_ms)?;
+        if step.timeout_ms > plan.timeout_ms {
+            let minimum = plan
+                .steps
+                .iter()
+                .map(|step| step.timeout_ms)
+                .max()
+                .unwrap_or(step.timeout_ms);
+            return Err(Fault::wire(
+                "invalid_timeout",
+                "/timeout_ms",
+                &minimum.to_string(),
+            ));
+        }
+        let minimum = step.check(frame, index)?;
         min_room_ms.push(minimum);
         // The declared timeout bounds the available room. The input gate
         // checks the actual remainder and the receiver-specific minimum.
-        if minimum.is_some_and(|minimum| step.timeout_ms < minimum) {
+        if let Some(minimum) = minimum.filter(|&minimum| step.timeout_ms < minimum) {
             if let Ok(bytes) = request.encode() {
                 ReceiptTiming::new(plan, digest(&bytes), admission_ns, min_room_ms).refuse(index);
             }
-            return Err(Fault::refuse("deadline"));
+            return Err(Fault::wire(
+                "deadline",
+                &format!("/steps/{index}/timeout_ms"),
+                &minimum.to_string(),
+            ));
         }
         steps.push(StepClaim {
             action_digest: step.action_digest()?,
@@ -1082,6 +1151,31 @@ pub enum Custody {
     Fenced,
 }
 
+/// Page-wait evidence occupies the original match slot in the journal and
+/// projects as separate receipt fields. Failed waits can carry a sample.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitEvidence {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub matched: Option<Matched>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quiet_ms: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub page_busy: Option<bool>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
@@ -1113,12 +1207,8 @@ pub struct Receipt {
     pub custody: Custody,
     pub elapsed_ms: u32,
     pub evidence_policy: String,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub matched: Option<Matched>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<WaitEvidence>,
 }
 
 impl Receipt {
@@ -1127,13 +1217,13 @@ impl Receipt {
         matches!(self.status, StepStatus::Settled | StepStatus::Passed)
     }
 
-    /// The next step may run: this one is proved, or it is a requested
-    /// delivery whose own condition was met. That one stays UNPROVED.
+    /// A proved step can advance. A requested delivery can advance after
+    /// its own verified condition or into the explicitly wait-only suffix.
     pub fn goes_on(&self) -> bool {
         self.proved()
             || self.status == StepStatus::Unproved
                 && self.delivered()
-                && self.wait_outcome.as_deref() == Some("verified")
+                && (self.wait_outcome.as_deref() == Some("verified") || self.reason == "wait_only")
     }
 
     pub(crate) fn delivered(&self) -> bool {
@@ -1160,15 +1250,24 @@ impl Receipt {
         )?;
         use StepStatus::*;
         require(
-            self.matched.as_ref().is_none_or(|found| {
-                self.status != Settled
-                    && self.goes_on()
-                    && self.wait_outcome.as_deref() == Some("verified")
-                    && match found {
-                        Matched::Appears { .. } => true,
-                        Matched::TextStable { sha256, .. } => digest_form(sha256, 64),
-                    }
-            }),
+            self.matched.as_ref().is_none_or(|sample| {
+                sample.quiet_ms.is_some() == sample.page_busy.is_some()
+                    && (sample.quiet_ms.is_none()
+                        || matches!(self.status, Passed | Deviated)
+                            && matches!(self.wait_outcome.as_deref(), Some("verified" | "unmet")))
+            }) && self
+                .matched
+                .as_ref()
+                .and_then(|sample| sample.matched.as_ref())
+                .is_none_or(|found| {
+                    self.status != Settled
+                        && self.goes_on()
+                        && self.wait_outcome.as_deref() == Some("verified")
+                        && match found {
+                            Matched::Appears { .. } => true,
+                            Matched::TextStable { sha256, .. } => digest_form(sha256, 64),
+                        }
+                }),
             "invalid_receipt",
         )?;
         if self.goes_on() {

@@ -12,6 +12,7 @@ from importlib.metadata import PackageNotFoundError, version
 import json
 from pathlib import Path
 import re
+from secrets import token_hex
 import select
 import sys
 from threading import Condition, Event, Lock, Thread
@@ -104,8 +105,8 @@ _REFUSALS = {
     "queue_overflow": f"This call did not run because {_MAX_PENDING} calls are waiting; wait for a reply, then send it "
                       "again.",
     "cancelled": "This call was cancelled before it ran and sent no input; send it again if you still need it.",
-    "deadline": "timeout_ms ended before this call ran, so it sent no input; send it again with a larger timeout_ms, "
-                "up to 30000.",
+    "deadline": "timeout_ms ended before this call ran, so it sent no input; send it again with a larger timeout_ms "
+                "within the tool's limit.",
     "disconnected": "The connection closed before this call ran, so it sent no input; connect again and send it again.",
     "unsupported_dispatcher": "This server cannot run tool calls over MCP; start it with `standpoint mcp`.",
     -32600: f'Expected one JSON-RPC 2.0 request per line of at most {MAX_LINE} bytes, with jsonrpc "2.0", id, method '
@@ -140,11 +141,13 @@ class _Call:
         self.is_proposal = name == "standpoint_propose" and isinstance(arguments, dict)
         timeout = arguments.get("timeout_ms") if isinstance(arguments, dict) else None
         # A zero-duration legacy wait is a poll.
-        self.deadline_ns = ingress_ns + timeout * 1_000_000 if type(timeout) is int and 0 < timeout <= 30_000 else None
+        limit = 55_000 if name == RUN_TOOL else 30_000
+        self.deadline_ns = ingress_ns + timeout * 1_000_000 if type(timeout) is int and 0 < timeout <= limit else None
         self.interrupted_ns = None
         self._lock = Lock()
         self._reason = None
         self._control = None
+        self._child = None
         self._bound = False
         self._finished = False
         self._owner = None
@@ -207,8 +210,27 @@ class _Call:
             self.interrupted_ns = when
             self._reason = reason
             self._proposal_changed.notify_all()
-            if self._control is not None:
+            child = self._child
+            if child is None and self._control is not None:
                 return self._wake(self._control, reason)
+        if child is not None:
+            return lambda: child.wake(reason, when)
+
+    def wake(self, reason, when):
+        wake = self.interrupt(reason, when)
+        if wake is not None:
+            wake()
+
+    def attach_child(self, child):
+        with self._lock:
+            if self._refusal(monotonic_ns()) is not None:
+                return False
+            self._child = child
+            return True
+
+    def detach_child(self):
+        with self._lock:
+            self._child = None
 
     def follow(self, owner):
         # ACCEPTED ends the RPC, but the actor can still be waiting to bind
@@ -254,6 +276,12 @@ class _Call:
             if self._owner is None:
                 self._control = None
             return self._owner
+
+    def fresh_run(self):
+        with self._lock:
+            control = self._control
+        measurements = getattr(control, "measurements", None)
+        return measurements is not None and json.loads(measurements).get("fresh_execute") is True
 
 
 class _InputGate:
@@ -504,7 +532,10 @@ def _argument_error_data(data, arguments, dispatcher, name=None, identity=None):
     if not isinstance(dispatcher, Dispatcher):
         return data
     if (data["path"], data["reason"]) == ("/context", "invalid_context"):
-        data = data | {"expected": "top-level context string of a new standpoint_observe reply"}
+        expected = "top-level context string of a new standpoint_observe reply"
+        if name == RUN_TOOL:
+            expected += " or successor.context of a live compact Run reply"
+        data = data | {"expected": expected}
     return dispatcher.correct(name, data, arguments, identity)
 
 
@@ -859,6 +890,68 @@ def _tool_reply(message_id, dispatcher, name, arguments, identity, started, *, c
         return _render_tool_reply(message_id, dispatcher, name, arguments, identity, started, call=call)
 
 
+def _run_wait_view(dispatcher, dispatch, arguments, identity, call, reply):
+    """Use the ordinary observation path and the time left on the original Run."""
+    lease, result = reply.get("context"), reply["result"]
+    if not isinstance(lease, dict) or not reply["ok"] or arguments.get("mode", "execute") != "execute":
+        return reply
+    step = arguments["steps"][-1]
+    wait = step.get("wait_until", {})
+    if step["action"]["kind"] != "wait" or wait.get("kind") not in {"appears", "text_stable"}:
+        return reply
+    compact = arguments.get("return") == "compact"
+    unmet = result["status"] == "STOPPED" and result["stop_index"] == len(arguments["steps"]) - 1 \
+        and result["receipts"][-1]["reason"] == "wait_unmet"
+    if not (unmet or compact and result["status"] == "COMPLETED"):
+        return reply
+    now = monotonic_ns()
+    if call.refusal(now) is not None or call.deadline_ns is None or not call.fresh_run():
+        return reply
+    if successor := reply.get("successor"):
+        observed = {key: value for key, value in successor.items() if key != "observation"}
+        observed["result"] = successor["observation"]
+        reply = {key: value for key, value in reply.items() if key != "successor"}
+    else:
+        observed = _observe_run_wait(dispatcher, dispatch, lease, identity, call, now)
+        if observed is None:
+            return reply
+    view = {key: value for key, value in observed["result"].items() if key not in {"context", "next_context"}}
+    reply = reply | {"result": result | {"observation": view}} | {
+        key: observed[key] for key in ("context", "context_ttl_ms", "_endpoint_image", "next_cursor") if key in observed
+    }
+    if unmet:
+        resume = "Continue the same wait with the returned context and a new run_id."
+        reply["next_action"] = reply.get("next_action", "Look first.").replace("Look first.", resume, 1)
+    return reply
+
+
+def _observe_run_wait(dispatcher, dispatch, lease, identity, call, now):
+    remaining = (call.deadline_ns - now) // 1_000_000
+    if remaining < 1:
+        return None
+    params = dict(lease, request_id=token_hex(24), dry_run=False, include=["image", "targets"],
+                  timeout_ms=min(remaining, 30_000))
+    child = _Call(now, {"name": "standpoint_observe", "arguments": params})
+    if not call.attach_child(child):
+        return None
+    scope = getattr(type(dispatcher), "_mcp_reply_scope", None)
+    try:
+        with scope(dispatcher, params) if scope is not None else nullcontext():
+            observed = dispatch("standpoint_observe", params, identity, child)
+            if not observed["ok"] or not isinstance(observed.get("context"), str):
+                return None
+            if "_endpoint_image" not in observed and observed["result"].get("image", {}).get("evidence") is not None:
+                observed, image = _observation_content(observed, dispatcher, identity)
+                if image is not None:
+                    observed = observed | {"_endpoint_image": image}
+    except InvalidRequest:
+        return None
+    finally:
+        call.detach_child()
+        child.finish()
+    return observed if call.refusal(monotonic_ns()) is None else None
+
+
 def _render_tool_reply(message_id, dispatcher, name, arguments, identity, started, *, call):
     # The cooperative dispatcher binds only an authenticated, request-scoped
     # owner and carries this clock through its last pre-input check.
@@ -871,6 +964,8 @@ def _render_tool_reply(message_id, dispatcher, name, arguments, identity, starte
     try:
         if cooperative is not None:
             reply = cooperative(name, arguments, identity, call)
+            if name == RUN_TOOL:
+                reply = _run_wait_view(dispatcher, cooperative, arguments, identity, call, reply)
         elif call is not None:
             dispatch = getattr(dispatcher, "dispatch_mcp", None)
             if getattr(dispatch, "__func__", None) is not Dispatcher.dispatch_mcp:

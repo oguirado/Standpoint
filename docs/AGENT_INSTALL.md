@@ -4,6 +4,19 @@ Install in a private prefix, connect your MCP client and verify an application e
 
 ## Check the host and clone the source
 
+**Needed**
+
+- A supported Linux host and system CPython. Owned graphical sessions use Xvfb (Ubuntu package `xvfb`). Standpoint starts private session buses with `dbus-daemon` (Ubuntu package `dbus-daemon`).
+- For the source procedure below, have Git, jq, pip, CPython headers, a C compiler, Rust and the locked Cargo cache. The smoke procedure also uses xauth, D-Bus utilities, AT-SPI and gedit.
+
+**Needed for specific features**
+
+- Reading text in pictures and labeling visual marks uses Tesseract. On Ubuntu, use `apt install tesseract-ocr tesseract-ocr-eng` for English. Install the matching `tesseract-ocr-<language>` package for each additional language you request.
+- The managed private viewer uses Openbox, xdotool and xmessage. On Ubuntu the packages are `openbox`, `xdotool` and `x11-utils`. The current prepared graphical VM route uses Xvfb and a private D-Bus session.
+- Browser sessions use packaged Google Chrome (`google-chrome-stable` where available). Program sessions can open the installed application directly.
+
+Run `standpoint doctor` to see which checked capabilities are unavailable and their Ubuntu package hints.
+
 Use Bash. Set `SOURCE` to the approved Standpoint repository location, `REVISION` to the selected ref, `PYTHON` to the absolute path of the system CPython interpreter, and `WHEELHOUSE` to the absolute path of the approved offline dependency wheels.
 
 ```bash
@@ -131,7 +144,8 @@ The published dependency matrix retains NumPy 2.2.6 and Pillow 11.3.0 for CPytho
 | Ubuntu 26.04.1 x86_64 host, 3.12.16 | Published release installer | Public v0.0.40 with pinned NumPy 2.2.6 and Pillow 11.3.0 | Installed, passed the probes and cleaned up [CITED]. |
 | Ubuntu 26.04.1 x86_64 host, 3.14.4 | Published release installer | Public v0.0.40 abi3 wheel with NumPy and Pillow pins for CPython 3.12 | Install returned `artifact_drift` on the dependency wheels [CITED]. |
 | Ubuntu 26.04.1 x86_64 host, 3.12.16 | Native matrix installer | PYVER1 candidate for v0.0.41 with NumPy 2.2.6 and Pillow 11.3.0 | Installed, opened a private GTK Program, delivered an MCP click and closed with owned objects absent [CITED]. |
-| Ubuntu 26.04.1 x86_64 host, 3.14.4 | Native matrix installer | PYVER1 candidate for v0.0.41 with locally pinned NumPy 2.5.5 and Pillow 13.0.0 | Installed, passed doctor, opened a private GTK Program, delivered an MCP click and saved a file before cleanup [CITED]. Installed evidence for the published NumPy 2.3.2 and Pillow 11.3.0 pair is absent. |
+| Ubuntu 26.04.1 x86_64 host, 3.14.4 | Public install guide | Published v0.0.41 with NumPy 2.3.2 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 27 s [CITED]. An outside user also confirmed the CPython 3.14.4 path on a GitHub-hosted runner. [Runner result](https://github.com/beingDurgesh/Standpoint/actions/runs/51251977786) |
+| Ubuntu 26.04.1 x86_64 host, 3.12.16 | Public install guide | Published v0.0.41 with NumPy 2.2.6 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 22 s [CITED]. |
 | Linux aarch64, 3.12.3 and 3.14.6 | Native install and verify | Prior local abi3 wheel and separately pinned wheelhouses | Installed and verified on both interpreters. CPython 3.11.15 returned `python_abi_mismatch` [CITED]. |
 
 In both PYVER1 Program runs, the GTK fixture confirmed activation by writing a file. Standpoint returned `UNPROVED` with `region_change_unproved` and both sessions closed with their owned objects absent [CITED]. Installed CPython 3.13 evidence is absent on both architectures. [PYVER1 release notes](../CHANGELOG.md#0041--2026-12-23)

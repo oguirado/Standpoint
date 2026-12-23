@@ -183,6 +183,11 @@
         "cost": {"$ref": "#/$defs/Text"},
         "refusal_tests": {"$ref": "#/$defs/Texts", "minItems": 1},
         "lifecycle": {"enum": ["active", "compatibility"]},
+        "normalized_actions": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {"$ref": "#/$defs/Texts", "minItems": 1}
+        },
         "branches": {
           "type": "object",
           "minProperties": 1,

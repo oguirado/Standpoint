@@ -8,7 +8,7 @@ Python owns session custody, MCP recovery and observations, including live-frame
 
 ## Support
 
-Version 0.0.41 adds owned Browser downloads, held keys and pointer motion, and clearer feedback when a Program click changes the window. Full installed exact-pair qualification is pending. [Release notes](CHANGELOG.md#0041--2026-12-23)
+Version 0.0.42 lets agents act from a picture alone, ask for experimental numbered choices, and continue Browser Runs while inner frames load. Full installed exact-pair qualification is pending. [Release notes](CHANGELOG.md#0042--2026-12-23)
 
 | Surface | Evidence |
 |---|---|

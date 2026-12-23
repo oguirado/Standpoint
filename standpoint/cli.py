@@ -43,7 +43,7 @@ from standpoint.coordinator import (
 )
 from standpoint.effects import box_in_bounds, delivery_evidence
 from standpoint.goal_readback import ReadbackUnavailable
-from standpoint.observation import public_target
+from standpoint.observation import OCR_PACKAGE_HINTS, public_target
 from standpoint.prepared_vm import PreparedVmError, PreparedVmRegistry, _runtime_pin, serial_action_allowed
 from standpoint.prepared_vm import _json as _vm_json
 from standpoint.program import LaunchUnavailable, ProgramActionRefused, _execute_edit, program_window
@@ -2768,6 +2768,18 @@ def _doctor_directory_errors():
         raise WireError("runs directory changed. Provide an existing owner-only directory.") from exc
 
 
+def _doctor_dependencies(runtime):
+    try:
+        if runtime is not None:
+            runtime.host.check_current()
+        host = _host_binary() if runtime is None else runtime.host.path
+        report = json.loads(subprocess.check_output(
+            [host, "--discover-dependencies"], env=ENV, timeout=5, stderr=subprocess.DEVNULL))
+    except OPERATION_ERRORS:
+        return {}
+    return report if isinstance(report, dict) else {}
+
+
 def _doctor(_args, root, runs):
     from standpoint.control import _host_calibration
 
@@ -2799,6 +2811,7 @@ def _doctor(_args, root, runs):
             run = Path(scratch_paths.enter_context(tempfile.TemporaryDirectory(prefix=prefix, dir=runs)))
         with _owned_host(run, runtime=runtime, doctor_fds=doctor_fds):
             pass
+        dependencies = _doctor_dependencies(runtime)
     capabilities = {tool: shutil.which(tool, path=os.defpath) is not None
                     for tool in dict.fromkeys(("git", "tesseract", *VIEWER_TOOLS, *GRAPHICAL_VM_TOOLS))}
     missing = ["missing_" + tool.lower().replace("-", "_") for tool in GRAPHICAL_VM_TOOLS if not capabilities[tool]]
@@ -2808,9 +2821,35 @@ def _doctor(_args, root, runs):
         capabilities["standpoint-viewer"] = False
     else:
         capabilities["standpoint-viewer"] = True
+    hints = {
+        "git": "Install Ubuntu package git to work with a source checkout.",
+        "Xvfb": "Install Ubuntu package xvfb for private X11 displays.",
+        "dbus-daemon": "Install Ubuntu package dbus-daemon for private session buses.",
+        "openbox": "Install Ubuntu package openbox for the managed private viewer.",
+        "xdotool": "Install Ubuntu package xdotool for focus and placement in the managed viewer.",
+        "xmessage": "Install Ubuntu package x11-utils for the managed private viewer's focus sentinel.",
+        "standpoint-viewer": "Restore standpoint-viewer from the selected Standpoint release for live viewing.",
+        "tesseract": OCR_PACKAGE_HINTS["ocr_binary_unavailable"],
+        "tesseract-data": OCR_PACKAGE_HINTS["ocr_data_unavailable"],
+        "chrome": "Use the google-chrome-stable package on Ubuntu for owned Browser sessions.",
+    }
+    ocr = dependencies.get("ocr")
+    if isinstance(ocr, dict):
+        if ocr.get("status") == "resolved":
+            capabilities["tesseract-data"] = True
+        elif ocr.get("reason") == "ocr_data_unavailable":
+            capabilities["tesseract-data"] = False
+        if "tesseract-data" in capabilities:
+            capabilities["tesseract"] = True
+        elif ocr.get("reason") == "ocr_binary_unavailable":
+            capabilities["tesseract"] = False
+    chrome = dependencies.get("chrome")
+    if isinstance(chrome, dict) and chrome.get("status") in ("resolved", "unavailable"):
+        capabilities["chrome"] = chrome["status"] == "resolved"
     print(json.dumps({"pins_checked": ["planner_output_schema", "native_extension", "resident_peer"],
                       "runtime": "available", "runtime_scope": scope, "extension": extension,
                       "capabilities": capabilities,
+                      "dependency_hints": {tool: hints[tool] for tool, present in capabilities.items() if not present},
                       "routes": {"prepared_graphical_vm": {"available": not missing, "reasons": missing}},
                       "host_calibration": _host_calibration()}))
     return OK

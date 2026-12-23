@@ -100,6 +100,8 @@
         "text": {"$ref": "#/$defs/PageText"},
         "structure": {"$ref": "#/$defs/Structure"},
         "targets": {"type": "array", "items": {"$ref": "#/$defs/Target"}},
+        "choices": {"type": "array", "minItems": 1, "maxItems": 26, "items": {"$ref": "#/$defs/Choice"}},
+        "choices_omitted": {"type": "integer", "minimum": 1},
         "inventory_sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
         "limitations": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "ax_readiness": {"enum": ["pending", "ready", "unavailable"]},
@@ -120,7 +122,7 @@
         },
         "visual_marks": {"$ref": "#/$defs/VisualMarks"},
         "program_popups": {
-          "description": "Popups of this Program, such as tool tips, that cover part of the frame. An input under one is refused unsent as program_popup_covers_input_move_pointer_then_observe. An input at another point moves the pointer.",
+          "description": "Popups of this Program, such as menus and tool tips, in the frame. An input at one goes to it.",
           "type": "array",
           "minItems": 1,
           "items": {"$ref": "control-v2.schema.json#/$defs/Box"}
@@ -135,6 +137,26 @@
           "items": {"$ref": "#/$defs/Download"}
         }
       }
+    },
+    "Choice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["n", "kind"],
+      "properties": {
+        "n": {"type": "integer", "minimum": 1, "maximum": 26},
+        "kind": {"enum": ["press", "type", "key"]},
+        "role": {"type": "string"},
+        "name": {"type": "string"},
+        "x": {"type": "integer", "minimum": 0},
+        "y": {"type": "integer", "minimum": 0},
+        "submits": {"const": true}
+      },
+      "oneOf": [
+        {"properties": {"kind": {"const": "press"}, "name": {"maxLength": 60}}, "required": ["role", "name", "x", "y"]},
+        {"properties": {"kind": {"const": "type"}},
+         "required": ["name"], "propertyNames": {"enum": ["n", "kind", "name"]}},
+        {"properties": {"kind": {"const": "key"}}, "propertyNames": {"enum": ["n", "kind"]}}
+      ]
     },
     "Download": {
       "type": "object",
@@ -254,7 +276,12 @@
         "width": {"type": "integer", "minimum": 1},
         "height": {"type": "integer", "minimum": 1},
         "sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
-        "coordinate_space": {"enum": ["surface", "document_viewport", "guest"]}
+        "coordinate_space": {"enum": ["surface", "document_viewport", "guest"]},
+        "placement": {
+          "description": "Where the picture lies when it is not the whole private screen. Boxes and points are always pixels of the picture.",
+          "type": "string",
+          "pattern": "^at [0-9]{1,5},[0-9]{1,5} on a [0-9]{1,5}x[0-9]{1,5} screen(?![\\s\\S])"
+        }
       }
     },
     "Surface": {
@@ -316,6 +343,16 @@
           "additionalProperties": false,
           "required": ["status"],
           "properties": {"status": {"enum": ["unavailable", "failed", "restricted", "omitted"]}}
+        },
+        {
+          "description": "This view shows the last picture that a reply of this session carried, so the picture is not sent again.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "sha256"],
+          "properties": {
+            "status": {"const": "same_picture"},
+            "sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"}
+          }
         }
       ]
     },

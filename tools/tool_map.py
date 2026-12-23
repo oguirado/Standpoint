@@ -26,9 +26,9 @@ SELECTORS = PROFILES.keys() | {"CLI"}
 VARIANT_FIELDS = (
     "profiles", "schema_refs", "handler", "guards", "prerequisites", "consent", "live_offers",
     "grant_spent", "proof", "remedies", "recovery", "cleanup_owner", "limits", "cost",
-    "refusal_tests", "lifecycle", "description", "input_sha256", "branches",
+    "refusal_tests", "lifecycle", "description", "input_sha256", "branches", "normalized_actions",
 )
-OPTIONAL_VARIANT_FIELDS = {"description", "input_sha256", "branches"}
+OPTIONAL_VARIANT_FIELDS = {"description", "input_sha256", "branches", "normalized_actions"}
 REQUIRED_VARIANT_FIELDS = set(VARIANT_FIELDS) - OPTIONAL_VARIANT_FIELDS
 OVERRIDABLE_FIELDS = {"cost", "grant_spent", "lifecycle", "limits"}
 PROJECTIONS = ("tools", "capabilities", "map", "runbook", "run-schema")
@@ -198,6 +198,14 @@ def run_input_schema():
 
     request = definitions["Request"]
     collect(request)
+    # MCP supplies omitted fields before encoding the strict native request.
+    for kind, defaults in (
+        ("Execute", {"schema", "mode", "evidence_policy", "timeout_ms"}),
+        ("Rejoin", {"schema"}),
+        ("Input", {"timeout_ms"}),
+        ("Read", {"timeout_ms"}),
+    ):
+        used[kind]["required"] = [name for name in used[kind]["required"] if name not in defaults]
     return {"$schema": document["$schema"], "type": "object", **request, "$defs": used}
 
 
@@ -557,7 +565,11 @@ def check_surface(data, surface):
                 if path in {"action", "decision.action"} and selector in {"D", "P", "P-viewer"}:
                     declared = {action["kind"] for action in data["operations"][op].get("actions", ())
                                 if action["status"] == "active" and selector in action["profiles"]}
-                    for kind in sorted(set(branches) ^ declared):
+                    normalized = variant.get("normalized_actions", {})
+                    for kind, underlying in normalized.items():
+                        if kind in declared or not set(underlying) <= declared:
+                            errors.append(f"{selector}: invalid normalized action {kind}")
+                    for kind in sorted(set(branches) ^ (declared | normalized.keys())):
                         errors.append(f"{selector}: action declaration drift for {kind}")
     return errors
 

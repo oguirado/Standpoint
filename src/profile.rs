@@ -13,9 +13,9 @@ use rustix::{
     process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     ffi::{CStr, CString, OsStr},
     fs,
@@ -1641,6 +1641,43 @@ impl Candidate {
         let mut candidate = Self::new(binary, root, &root.join("Default"), package)?;
         candidate.fresh = true;
         Ok(candidate)
+    }
+
+    /// Empty every zoom saved in this closed profile. No other byte changes, and the old
+    /// file is whole until the rename.
+    pub(crate) fn clear_zoom(&self) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Preferences<'a> {
+            #[serde(borrow, default)]
+            partition: HashMap<String, &'a RawValue>,
+        }
+        let directory = open_directory(&self.dir, OFlags::RDONLY)?;
+        let mut file = open_source(&directory, c"Preferences", OFlags::empty())?;
+        let entry = file.metadata()?;
+        require(entry.is_file() && entry.nlink() == 1, "profile_clone_entry")?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        let stored: Preferences = serde_json::from_str(&text)?;
+        let mut cleared = text.clone();
+        for key in ["default_zoom_level", "per_host_zoom_levels"] {
+            let zoom = stored.partition.get(key).map_or("", |raw| raw.get());
+            if zoom.starts_with('{') {
+                let (at, size) = (zoom.as_ptr() as usize - text.as_ptr() as usize, zoom.len());
+                cleared.replace_range(at..at + size, &format!("{:size$}", "{}"));
+            }
+        }
+        if cleared == text {
+            return Ok(());
+        }
+        // An interrupted update leaves this name. Never write through it.
+        let name = c".standpoint-preferences";
+        let _ = fd::unlinkat(&directory, name, AtFlags::empty());
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+        let mode = Mode::RUSR | Mode::WUSR;
+        let mut update = File::from(fd::openat(&directory, name, flags | OFlags::CLOEXEC, mode)?);
+        update.write_all(cleared.as_bytes())?;
+        update.sync_all()?;
+        Ok(fd::renameat(&directory, name, &directory, c"Preferences")?)
     }
 
     pub(crate) fn is_fresh(&self) -> bool {
@@ -3548,6 +3585,89 @@ mod unit_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clear_zoom_changes_only_the_saved_zooms() {
+        let scratch = Scratch::new("clear-zoom");
+        let default = scratch.join("Default");
+        private_dir(&default).unwrap();
+        let file = default.join("Preferences");
+        let candidate =
+            Candidate::new(&env::current_exe().unwrap(), &scratch, &default, None).unwrap();
+        let state = || {
+            let entry = fs::symlink_metadata(&file).unwrap();
+            (fs::read(&file).unwrap(), entry.ino(), entry.mode())
+        };
+        // Escapes, a number that a float cannot hold and a same-named key elsewhere stay.
+        let text = |default: &str, sites: &str| {
+            format!(
+                r#"{{"a":"\u00f1ñ","n":-1.22390108574154470001, "partition" : {{"default_zoom_level":{default},"x":[1 , 2],"per_host_zoom_levels":{sites}}},"default_zoom_level":{{"x":3}}}}"#
+            )
+        };
+        let (level, sites) = (r#"{"x":2.2}"#, r#"{"x":{"ñ.test":{"zoom_level":-1.2}}}"#);
+        private_write(file.clone(), text(level, sites).as_bytes()).unwrap();
+        // An interrupted earlier update is no obstacle, and another name of it keeps its text.
+        let rest = scratch.join("rest");
+        private_write(rest.clone(), b"rest of a longer text").unwrap();
+        fs::hard_link(&rest, default.join(".standpoint-preferences")).unwrap();
+        candidate.clear_zoom().unwrap();
+        assert_eq!(fs::read(&rest).unwrap(), b"rest of a longer text");
+        let blank = |old: &str| format!("{:1$}", "{}", old.len());
+        let cleared = state();
+        assert_eq!(cleared.0, text(&blank(level), &blank(sites)).as_bytes());
+        assert_eq!(cleared.2 & 0o777, 0o600);
+        assert!(!default.join(".standpoint-preferences").exists());
+        // Without a saved zoom the file is not written again.
+        candidate.clear_zoom().unwrap();
+        assert_eq!(state(), cleared);
+
+        let whole = text(level, sites);
+        for odd in [
+            &whole[..whole.len() - 9],
+            "[]",
+            r#"{"partition":3}"#,
+            r#"{}"#,
+            "",
+        ] {
+            fs::write(&file, odd).unwrap();
+            let before = state();
+            let _ = candidate.clear_zoom();
+            assert_eq!(state(), before, "{odd:?}");
+        }
+        fs::write(&file, &whole).unwrap();
+        // A file that cannot be replaced stays whole.
+        private_dir(&default.join("Preferences.d")).unwrap();
+        fs::rename(
+            default.join("Preferences.d"),
+            default.join(".standpoint-preferences"),
+        )
+        .unwrap();
+        let before = state();
+        candidate.clear_zoom().unwrap_err();
+        assert_eq!(state(), before);
+        fs::remove_dir(default.join(".standpoint-preferences")).unwrap();
+        // A second name and a symbolic link can belong to a person.
+        let other = scratch.join("everyday");
+        fs::hard_link(&file, &other).unwrap();
+        candidate.clear_zoom().unwrap_err();
+        assert_eq!(state(), before);
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&other, &file).unwrap();
+        candidate.clear_zoom().unwrap_err();
+        assert_eq!(fs::read(&other).unwrap(), before.0);
+        fs::remove_file(&file).unwrap();
+        candidate.clear_zoom().unwrap_err();
+        // So can a linked Default directory.
+        let everyday = scratch.join("everyday-profile");
+        fs::rename(&default, &everyday).unwrap();
+        private_write(everyday.join("Preferences"), whole.as_bytes()).unwrap();
+        std::os::unix::fs::symlink(&everyday, &default).unwrap();
+        candidate.clear_zoom().unwrap_err();
+        assert_eq!(
+            fs::read(everyday.join("Preferences")).unwrap(),
+            whole.as_bytes()
+        );
     }
 
     #[test]

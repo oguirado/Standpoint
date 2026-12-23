@@ -15,7 +15,7 @@
       "minItems": 1,
       "maxItems": 128,
       "prefixItems": [{"$ref": "#/$defs/Executable"}],
-      "description": "The combined UTF-8 argument lengths including one separator per argument must not exceed 8192 bytes."
+      "description": "The combined UTF-8 argument lengths including one separator per argument must not exceed 8192 bytes. In a gedit launch with a single absolute document path, its basename must use 1 to 255 UTF-8 bytes, with no slash, control character, leading dot or hyphen, or whitespace at either end."
     },
     "Program": {
       "type": "object",

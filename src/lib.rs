@@ -502,6 +502,7 @@ pub mod budget {
         ipc: Duration,
         response: Duration,
         limit: Option<Duration>,
+        max_timeout_ms: u32,
     }
 
     #[derive(Debug, Serialize)]
@@ -559,7 +560,21 @@ pub mod budget {
                 ipc,
                 response,
                 limit: None,
+                max_timeout_ms: MAX_TIMEOUT_MS,
             }
+        }
+
+        pub(crate) fn for_long_run(mut self) -> Self {
+            let max = crate::run_protocol::MAX_LONG_RUN_MS;
+            self.max_timeout_ms = max;
+            self.response = Duration::from_millis(max.into());
+            self.ipc = self.response;
+            self.operation = self.ipc - Duration::from_secs(1);
+            self
+        }
+
+        pub(crate) fn admit_wire(self, wire: &WireBudget) -> Self {
+            wire.admit(self.started, self.started_ns, self)
         }
 
         pub(crate) fn limit(mut self, span: Duration) -> Self {
@@ -598,7 +613,7 @@ pub mod budget {
 
         pub fn response_deadline(&self, timeout_ms: Option<u32>) -> Result<Instant> {
             let duration = if let Some(ms) = timeout_ms {
-                require(ms <= MAX_TIMEOUT_MS, "invalid_timeout_ms")?;
+                require(ms <= self.max_timeout_ms, "invalid_timeout_ms")?;
                 Duration::from_millis(u64::from(ms))
             } else {
                 self.response

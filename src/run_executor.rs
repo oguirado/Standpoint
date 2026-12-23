@@ -81,7 +81,9 @@ pub struct Shadow {
 
 #[derive(Debug)]
 pub struct Report {
+    pub(crate) fresh_execute: bool,
     pub reply: Reply,
+    pub fresh_graphical: bool,
     pub trace: Vec<StepTrace>,
     pub journal: Vec<JournalTiming>,
     pub shadow: Vec<Shadow>,
@@ -115,7 +117,9 @@ impl RasterObservation {
 impl Report {
     fn replay(reply: Reply) -> Self {
         Self {
+            fresh_execute: false,
             reply,
+            fresh_graphical: false,
             trace: Vec::new(),
             journal: Vec::new(),
             shadow: Vec::new(),
@@ -551,7 +555,9 @@ impl RunJob {
         reply.timing = writer.timing();
         reply.encode(&claim)?;
         let mut report = Report {
+            fresh_execute: true,
             reply,
+            fresh_graphical: plan.projection == run_protocol::Return::Compact,
             trace,
             journal,
             shadow: Vec::new(),
@@ -704,8 +710,10 @@ fn reason(fault: &Fault) -> String {
 
 fn stop(r: &mut Receipt, fault: &Fault, uncertain: bool) {
     r.custody = Custody::Released;
-    // A read that stops after its match reports no match.
-    r.matched = None;
+    // An unmet page wait can report its final sample without a match.
+    if fault.code != "wait_unmet" || uncertain {
+        r.matched = None;
+    }
     r.reason = reason(fault);
     r.status = if uncertain {
         r.custody = Custody::Fenced;
@@ -962,7 +970,13 @@ impl StepExecutor for GuiExecutor<'_, '_> {
         let mut replacement = None;
         let mut raster = None;
         let mut handover = None;
-        let last = usize::from(index) + 1 == self.journal.plan().steps.len();
+        let tail = &self.journal.plan().steps[usize::from(index) + 1..];
+        let last = tail.is_empty();
+        let wait_only = !last && tail.iter().all(|s| matches!(s.action, Command::Wait {}));
+        // A page-wait suffix reads the owned document directly. It needs no
+        // new control inventory, which a fast stream may never hold still.
+        let page_suffix =
+            wait_only && step.wait_until.is_none() && tail.iter().all(Step::page_wait);
         let ready = with_child_deadline(window.deadline(), || match local.as_ref() {
             Ok(mapped) => {
                 let step = mapped.as_ref().unwrap_or(step);
@@ -970,9 +984,22 @@ impl StepExecutor for GuiExecutor<'_, '_> {
             }
             Err(error) => Err(error.clone()),
         });
+        let next_page = if wait_only
+            && step.wait_until.is_none()
+            && matches!(step.expect, Some(Expect::Delivery {}))
+        {
+            self.journal.plan().steps[usize::from(index) + 1]
+                .wait_until
+                .as_ref()
+                .filter(|p| p.page_wait())
+                .map(|p| page_spec(p, &self.subjects))
+                .transpose()
+        } else {
+            Ok(None)
+        };
         let visual = matches!(step.expect, Some(Expect::Region { .. }));
         let region_read = matches!(ready, Ok(Ready::Region));
-        let page_read = page_wait(step).is_some();
+        let page_read = step.page_wait();
         let mut trace = StepTrace::new(
             index,
             if visual || region_read && !page_read {
@@ -998,7 +1025,9 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                     raster: &mut raster,
                     document_frame: None,
                     handover: &mut handover,
-                    last,
+                    delivery_handover: !last && !page_suffix,
+                    wait_only,
+                    next_page,
                 };
                 let result = with_child_deadline(action.window.deadline(), || {
                     reserve(action.r)?;
@@ -1030,7 +1059,12 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                         replacement = value;
                         r.custody = Custody::Released;
                         (r.status, r.reason) = if r.delivered() {
-                            (Unproved, "effect_unproved".into())
+                            let reason = if wait_only && step.wait_until.is_none() {
+                                "wait_only"
+                            } else {
+                                "effect_unproved"
+                            };
+                            (Unproved, reason.into())
                         } else if step.is_read() {
                             (Passed, "verified".into())
                         } else {
@@ -1091,14 +1125,20 @@ impl StepExecutor for GuiExecutor<'_, '_> {
             && (receipt.status == Settled
                 || cfg!(test)
                     && receipt.status == Unproved
-                    && receipt.reason == "region_change_unproved"
+                    && matches!(
+                        receipt.reason.as_str(),
+                        "region_change_unproved" | "changed_elsewhere"
+                    )
                     && step.wait_until.is_none())
         {
             self.raster.insert(index, evidence);
         }
         if matches!(step.expect, Some(Expect::Document {})) && receipt.status == Settled {
             self.stop = Some(Fault::refuse("rotated_document"));
-        } else if !region_read && receipt.goes_on() {
+        } else if !region_read
+            && receipt.goes_on()
+            && !(page_suffix && receipt.reason == "wait_only")
+        {
             // Cancellation after a sync cannot erase its durable result.
             // Retire J and stop the next ordinal without touching its target.
             // Only project after Run::step has checked and sealed the
@@ -2805,7 +2845,9 @@ struct Attempt<'a, 'w> {
     document_frame: Option<String>,
     /// Why the next step cannot start from the page a delivery left.
     handover: &'a mut Option<Fault>,
-    last: bool,
+    delivery_handover: bool,
+    wait_only: bool,
+    next_page: Result<Option<(Option<&'a Anchor>, Want)>>,
 }
 
 impl Attempt<'_, '_> {
@@ -2835,13 +2877,21 @@ impl Attempt<'_, '_> {
                     .wait_until
                     .as_ref()
                     .ok_or_else(|| Fault::refuse("invalid_read_step"))?;
-                let proof = if let Some(anchor) = page_anchor(step, self.subjects)? {
-                    let armed = arm_page(run.binding, state, anchor, window, false)?;
-                    let found = poll_page(run.binding, armed, window)?;
-                    let proof = json!({"predicate":frame::digest(&serde_json::to_vec(state)?),
-                        "matched":found});
-                    r.matched = Some(found);
-                    proof
+                let proof = if step.page_wait() {
+                    let spec = page_spec(state, self.subjects)?;
+                    let armed = arm_page(run.binding, spec, window, false)?;
+                    let mut sample = None;
+                    let result = poll_page(run.binding, armed, window, &mut sample);
+                    let (quiet_ms, page_busy) = sample.unzip();
+                    r.matched = Some(run_protocol::WaitEvidence {
+                        matched: result.as_ref().ok().cloned(),
+                        quiet_ms,
+                        page_busy,
+                    });
+                    if result.as_ref().is_err_and(|e| e.code == "wait_unmet") {
+                        r.wait_outcome = Some("unmet".into());
+                    }
+                    json!({"predicate":frame::digest(&serde_json::to_vec(state)?), "matched":result?})
                 } else {
                     wait(
                         run.binding,
@@ -2949,7 +2999,12 @@ impl Attempt<'_, '_> {
                     *self.raster = trial.and_then(|t| t.successor(run.binding));
                 }
                 #[cfg(test)]
-                if record["status"] == "unproved" && record["reason"] == "region_change_unproved" {
+                if record["status"] == "unproved"
+                    && matches!(
+                        record["reason"].as_str(),
+                        Some("region_change_unproved" | "changed_elsewhere")
+                    )
+                {
                     *self.raster = extra;
                 }
                 result?;
@@ -3147,9 +3202,8 @@ impl Attempt<'_, '_> {
 
 impl Attempt<'_, '_> {
     /// Press a control whose effect nothing proves, because the caller asked
-    /// for it. The step stays UNPROVED. Only the caller's own condition, unmet
-    /// before the click, lets the Run go on in the same document. It names a
-    /// state of the page, never what caused it.
+    /// for it. A delivered click stays UNPROVED. Its own condition retains
+    /// its existing behavior. A bare click can leave a read-only wait suffix.
     fn deliver(
         &mut self,
         run: &mut Grounding<'_>,
@@ -3165,16 +3219,21 @@ impl Attempt<'_, '_> {
         precondition(b, step, Some(&subject), self.subjects, window)?;
         let until = step.wait_until.as_ref();
         let (mut page, mut selected) = (None, None);
-        if let Some(predicate) = until {
-            if let Some(anchor) = page_anchor(step, self.subjects)? {
-                // Too little room refuses before the condition touches the page.
-                window.prepare_input(Input::Browser)?;
-                page = Some(arm_page(b, predicate, anchor, window, true)?);
-            } else {
+        let spec = match until {
+            Some(predicate) if predicate.page_wait() => Some(page_spec(predicate, self.subjects)?),
+            Some(predicate) => {
                 selected = predicate_target(step, predicate, Some(&subject), self.subjects)?;
                 let met = sample(b, predicate, selected, window)?;
                 require(!met, "condition_already_met")?;
+                None
             }
+            None => self.next_page.clone()?,
+        };
+        if let Some(spec) = spec {
+            // Take the baseline before pressing, including when a page
+            // renders the next wait's match in the click handler itself.
+            window.prepare_input(Input::Browser)?;
+            page = Some(arm_page(b, spec, window, true)?);
         }
         let sent = (|| {
             let (effect, _) = Delivery {
@@ -3188,35 +3247,45 @@ impl Attempt<'_, '_> {
             let reason = match effect["kind"].as_str() {
                 Some("document_changed") => "rotated_document",
                 Some("modal_opened") => "js_dialog_open",
-                Some("unproved") if until.is_none() => {
+                Some("unproved") if until.is_none() && !self.wait_only => {
                     effect["reason"].as_str().unwrap_or("effect_unproved")
                 }
                 _ => "effect_unproved",
             };
-            let Some(predicate) = until.filter(|_| reason == "effect_unproved") else {
-                return Err(Fault::refuse(reason));
-            };
-            run.succeed(&guard, window).map(|()| predicate)
+            require(
+                reason == "effect_unproved" && (until.is_some() || self.wait_only),
+                reason,
+            )?;
+            run.succeed(&guard, window)
         })();
         let b = &mut *run.binding;
         // A condition that is never polled ends with its click.
         if let (Err(_), Some((document, _)), Some(browser)) = (&sent, &page, &mut b.owned_browser) {
             browser.port.end_wait(document, r.dispatch_count == Some(0));
         }
-        let predicate = sent?;
-        let result = match page {
-            Some(armed) => poll_page(b, armed, window).map(Some),
-            None => wait(b, predicate, selected, self.owner, window, false).map(|_| None),
-        };
-        r.matched = result.inspect_err(|e| {
-            if e.code == "wait_unmet" {
-                r.wait_outcome = Some("unmet".into());
-            }
-        })?;
-        r.wait_outcome = Some("verified".into());
-        // The condition was met, whatever the page does next. Only a following
-        // step needs the page to hold still.
-        if !self.last {
+        sent?;
+        if let Some(predicate) = until {
+            let result = match page {
+                Some(armed) => poll_page(b, armed, window, &mut None).map(Some),
+                None => wait(b, predicate, selected, self.owner, window, false).map(|_| None),
+            };
+            r.matched = result
+                .inspect_err(|e| {
+                    if e.code == "wait_unmet" {
+                        r.wait_outcome = Some("unmet".into());
+                    }
+                })?
+                .map(|matched| run_protocol::WaitEvidence {
+                    matched: Some(matched),
+                    quiet_ms: None,
+                    page_busy: None,
+                });
+            r.wait_outcome = Some("verified".into());
+        } else if page.is_some() {
+            let control = b.control;
+            page_port(b)?.carry_wait(control);
+        }
+        if self.delivery_handover {
             *self.handover = run.finish_delivery(guard, &proposal, window).err();
         }
         self.trace.successor_id = run.frame().ok().map(|f| f.frame_id.clone());
@@ -3348,23 +3417,29 @@ fn precondition(
     w.check()
 }
 
-/// The issued ID of a page wait's container.
-fn page_wait(step: &Step) -> Option<&str> {
-    match step.wait_until.as_ref()?.container()? {
-        Locator::Id { id } => Some(id),
-        _ => None,
-    }
-}
-
-fn page_anchor<'a>(
-    step: &Step,
+fn page_spec<'a>(
+    predicate: &Predicate,
     subjects: &'a HashMap<String, Subject>,
-) -> Result<Option<&'a Anchor>> {
-    match page_wait(step).map(|id| subjects.get(&container_key(id))) {
-        None => Ok(None),
-        Some(Some(Subject::Container(anchor))) => Ok(Some(anchor)),
-        Some(_) => Err(Fault::refuse("invalid_anchor")),
-    }
+) -> Result<(Option<&'a Anchor>, Want)> {
+    let anchor = match predicate.container() {
+        None => None,
+        Some(Locator::Id { id }) => match subjects.get(&container_key(id)) {
+            Some(Subject::Container(anchor)) => Some(anchor),
+            _ => return Err(Fault::refuse("invalid_anchor")),
+        },
+        _ => return Err(Fault::refuse("invalid_anchor")),
+    };
+    let want = match predicate {
+        Predicate::Appears { role, name, .. } => Want::Appears {
+            role: role.clone(),
+            name: name.clone(),
+        },
+        Predicate::TextStable { for_ms, .. } => Want::TextStable {
+            hold: Duration::from_millis(u64::from(*for_ms)),
+        },
+        _ => return Err(Fault::refuse("invalid_read_step")),
+    };
+    Ok((anchor, want))
 }
 
 /// A plan can name one issued ID as a control and as a container. Issued IDs
@@ -3402,11 +3477,11 @@ impl Subject {
                     ..
                 } => Self::from_binding(b, id).ok().map(|s| (id.clone(), s)),
                 Predicate::Appears {
-                    container: Locator::Id { id },
+                    container: Some(Locator::Id { id }),
                     ..
                 }
                 | Predicate::TextStable {
-                    container: Locator::Id { id },
+                    container: Some(Locator::Id { id }),
                     ..
                 } => {
                     let frame = &current(b).ok()?.frame_id;
@@ -4097,21 +4172,10 @@ type PageWait = (crate::cdp::OwnedDocument, Progress);
 /// baseline that an earlier unmet wait left, and puts it aside.
 fn arm_page(
     b: &mut Binding,
-    predicate: &Predicate,
-    anchor: &Anchor,
+    (anchor, want): (Option<&Anchor>, Want),
     window: &StepWindow<'_>,
     fresh: bool,
 ) -> Result<PageWait> {
-    let want = match predicate {
-        Predicate::Appears { role, name, .. } => Want::Appears {
-            role: role.clone(),
-            name: name.clone(),
-        },
-        Predicate::TextStable { for_ms, .. } => Want::TextStable {
-            hold: Duration::from_millis(u64::from(*for_ms)),
-        },
-        _ => return Err(Fault::refuse("invalid_read_step")),
-    };
     b.refresh()?;
     current(b)?;
     let document = PageProbe::document(b, window)?;
@@ -4128,16 +4192,19 @@ fn poll_page(
     b: &mut Binding,
     (document, progress): PageWait,
     window: &mut StepWindow<'_>,
+    sample: &mut Option<(u32, bool)>,
 ) -> Result<run_protocol::Matched> {
     // The click that a wait was armed for is part of its chain.
     let control = b.control;
     page_port(b)?.carry_wait(control);
-    let result = window.observe(&mut PageProbe {
-        b: &mut *b,
-        document: document.clone(),
+    let mut probe = PageProbe {
+        b,
+        document,
         progress,
-    });
-    end_page(b, &document, result)
+    };
+    let result = window.observe(&mut probe);
+    *sample = probe.progress.sample;
+    end_page(probe.b, &probe.document, result)
 }
 
 fn end_page<T>(
@@ -4184,7 +4251,9 @@ fn capture(b: &Binding, area: Rect) -> Result<Vec<u8>> {
         } else {
             x11::unobscured(&b.x, &b.w)?;
         }
-        timed("observe_capture", || x11::captured_region(&b.x, &b.w, area))
+        timed("observe_capture", || {
+            x11::captured_region(&b.x, &b.seen.picture, area)
+        })
     })
 }
 
@@ -4657,14 +4726,14 @@ impl Delivery<'_, '_> {
             edit.click(frame, &self.b.w, id).cloned()
         {
             let target = ax::Target::from(&control);
-            let area = program_area(target.bounds)?;
+            let area = self.b.framed(program_area(target.bounds)?)?;
             let mut independent = reader(self.b)?;
             let scope = ax_scope(self.b)?;
             let issued = independent.read(&scope, Some(&target), self.window.deadline())?;
             issued.admit(&target)?;
             let gesture = match &step.action {
                 Command::Click {} => {
-                    let (x, y) = control.point()?;
+                    let (x, y) = self.b.framed_point(control.point()?)?;
                     Gesture::Click(x, y)
                 }
                 Command::Key { keysym } => {
@@ -4712,6 +4781,7 @@ impl Delivery<'_, '_> {
                 .clone();
             let view = before.view("");
             let area = program_area(serde_json::from_value(view["bounds"].clone())?)?;
+            let area = self.b.framed(area)?;
             let target = ProgramTarget::Editable(&before);
             let gesture = match &step.action {
                 Command::Type { text }

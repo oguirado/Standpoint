@@ -969,7 +969,16 @@ fn run_id(request: &run::Request) -> &str {
     }
 }
 
-fn run_budget(budget: RequestBudget, request: &run::Request) -> RequestBudget {
+fn run_budget(
+    budget: RequestBudget,
+    request: &run::Request,
+    wire: Option<&WireBudget>,
+) -> RequestBudget {
+    let budget = match request {
+        run::Request::Execute(plan) if plan.long_page_wait() => budget.for_long_run(),
+        _ => budget,
+    };
+    let budget = wire.map_or(budget, |wire| budget.admit_wire(wire));
     match request {
         run::Request::Execute(plan) => budget.limit(Duration::from_millis(plan.timeout_ms.into())),
         run::Request::Rejoin { .. } => budget,
@@ -1517,8 +1526,11 @@ impl RunTiming {
 struct RunSeal {
     sha256: String,
     seal: String,
+    fresh_execute: bool,
     timing: RunTiming,
     shadow: Vec<ShadowVerdict>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fresh_graphical: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1531,14 +1543,23 @@ struct ShadowVerdict {
 
 impl RunSeal {
     fn digest(&self, id: &str, ready: &RunReady, size: usize) -> Result<String> {
-        Ok(frame::digest(&serde_json::to_vec(&(
+        let terminal = frame::digest(&serde_json::to_vec(&(
             id,
             ready,
             size,
             &self.sha256,
+            self.fresh_execute,
             &self.timing,
             &self.shadow,
-        ))?))
+        ))?);
+        if self.fresh_graphical {
+            Ok(frame::digest(&serde_json::to_vec(&(
+                terminal,
+                "fresh_graphical",
+            ))?))
+        } else {
+            Ok(terminal)
+        }
     }
 
     fn seal(id: &str, ready: &RunReady, report: &Report) -> Result<(Self, Vec<u8>)> {
@@ -1547,8 +1568,10 @@ impl RunSeal {
         let mut result = Self {
             sha256: frame::digest(&body),
             seal: String::new(),
+            fresh_execute: report.fresh_execute,
             timing: RunTiming::capture()?,
             shadow: serde_json::from_value(json!(report.shadow))?,
+            fresh_graphical: report.fresh_graphical,
         };
         result.seal = result.digest(id, ready, body.len())?;
         Ok((result, body))
@@ -1581,6 +1604,14 @@ impl RunSeal {
             "invalid_run_seal",
         )?;
         let reply = ready.verify_reply(body, claim)?;
+        require(
+            !self.fresh_execute || matches!(ready.admission, RunAdmission::Execute { .. }),
+            "invalid_run_seal",
+        )?;
+        require(
+            !self.fresh_graphical || matches!(ready.admission, RunAdmission::Execute { .. }),
+            "invalid_run_freshness",
+        )?;
         self.timing.validate(ready.ingress_ns)?;
         require(
             reply.timing.queue_ms <= reply.timing.elapsed_ms
@@ -1604,11 +1635,13 @@ impl RunSeal {
             "binding":ready.binding, "seal":self.seal,
             "plan_digest": reply.plan_digest, "request_sha256": ready.sha256,
             "reply_sha256": self.sha256, "reply_bytes": body.len(),
+            "fresh_execute": self.fresh_execute,
             "_native_timing": self.timing, "shadow": self.shadow,
         });
         Ok(RunResult {
             reply,
             measurements,
+            fresh_graphical: self.fresh_graphical,
         })
     }
 }
@@ -1617,6 +1650,7 @@ impl RunSeal {
 pub struct RunResult {
     pub reply: run::Reply,
     pub measurements: Value,
+    pub fresh_graphical: bool,
 }
 
 struct PreparedRun {
@@ -1637,9 +1671,10 @@ impl PreparedRun {
         offer: &RunOffer,
         body: Vec<u8>,
         budget: RequestBudget,
+        wire: Option<&WireBudget>,
     ) -> Result<Self> {
         let request = offer.decode(&body)?;
-        let budget = run_budget(budget, &request);
+        let budget = run_budget(budget, &request, wire);
         let end = budget.operation_deadline();
         let mut guard = queued_state(shared, end)?;
         if let Some(pending) = guard.1.opening.get(&offer.session).cloned() {
@@ -1796,15 +1831,19 @@ fn handle_run(
     stop: &AtomicBool,
     request: Request,
     p: UnixCredentials,
-    budget: RequestBudget,
+    intake: RequestBudget,
 ) -> Result<()> {
     let id = &request.request_id;
+    let wire = request.budget.as_ref();
+    // Bound the opaque offer by its wire clock and the largest Run budget.
+    // Once decoded, prepare applies the exact cap for the admitted plan.
+    let budget = wire.map_or(intake, |wire| intake.for_long_run().admit_wire(wire));
     let prepared = crate::authority::timed("dispatch", || {
         let (offer, body) = read_run_offer(&request, budget, |buf| {
             socket.read_bytes(buf, budget.operation_deadline())
         })?;
         let principal = run_principal(&p)?;
-        let plan = PreparedRun::prepare(shared, stop, &principal, &offer, body, budget)?;
+        let plan = PreparedRun::prepare(shared, stop, &principal, &offer, body, intake, wire)?;
         Ok((plan, principal))
     });
     let (plan, principal) = match prepared {
@@ -2117,7 +2156,7 @@ impl<S: RunChannel> RunClient<S> {
         budget: RequestBudget,
     ) -> Result<Self> {
         let request = run::Request::decode(body)?;
-        let budget = run_budget(budget, &request);
+        let budget = run_budget(budget, &request, None);
         let mut socket = connect(&budget)?;
         let end = budget.ipc_deadline();
         let id = token()?;
@@ -2269,7 +2308,9 @@ impl SerialAttempt {
             .map_err(terminal_error)?,
         };
         let report = Report {
+            fresh_execute: false,
             reply,
+            fresh_graphical: false,
             trace: vec![],
             journal: vec![],
             shadow: vec![],
@@ -2590,7 +2631,11 @@ impl SerialSession {
             ingress_ns,
         };
         let input = offer.decode(body)?;
-        let budget = run_budget(ingress_budget(Some(ingress_ns), Kind::Ordinary)?, &input);
+        let budget = run_budget(
+            ingress_budget(Some(ingress_ns), Kind::Ordinary)?,
+            &input,
+            None,
+        );
         remaining(budget.operation_deadline())?;
         let state = self.state()?;
         require(
@@ -3376,7 +3421,7 @@ fn handle_at(
         budget = wire.admit(began, began_ns, budget);
     }
     if req.op == "run" {
-        return handle_run(&mut s, &shared, &stop, req, p, budget);
+        return handle_run(&mut s, &shared, &stop, req, p, intake);
     }
     let operation_end = budget.operation_deadline();
     let guard = match queued_state(&shared, operation_end) {
@@ -3763,6 +3808,15 @@ fn handle_queued<'a>(
     {
         let _flight = flights.enter(&session);
         let reservation = state.reserve(&session, &host);
+        if reservation
+            .as_ref()
+            .is_err_and(|error| error.code == "session_busy")
+            && let Some(binding) = flights.runs.get(&session)
+            && let Ok(owner) = state.run_job(&binding.principal, &session, budget).owner()
+        {
+            // The viewer's normal busy retry can acquire once the read yields.
+            owner.yield_page_wait();
+        }
         drop(guard);
         let (lease, epoch) = match reservation.and_then(|lease| lease.acquire(geometry, epoch)) {
             Ok(pair) => pair,

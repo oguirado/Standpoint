@@ -933,10 +933,15 @@ pub fn captured(x: &X, w: &Witness) -> Result<(Vec<u8>, u8, u64, u64)> {
         x,
         w,
         w.xid,
-        (0, 0),
+        drawable_origin(x, w),
         (w.width, w.height),
         (w.depth, w.visual),
     )
+}
+
+/// Where the pixels of `w` begin inside its drawable. A picture of the screen is cut from the root.
+fn drawable_origin(x: &X, w: &Witness) -> (i16, i16) {
+    if w.xid == root(x) { (w.x, w.y) } else { (0, 0) }
 }
 
 pub(crate) fn captured_region(
@@ -952,9 +957,12 @@ pub(crate) fn captured_region(
                 .is_some_and(|bottom| bottom <= w.height),
         "invalid_expectation_region",
     )?;
-    let coordinate =
-        |value| i16::try_from(value).map_err(|_| Fault::refuse("invalid_expectation_region"));
-    let origin = (coordinate(left)?, coordinate(top)?);
+    let (x0, y0) = drawable_origin(x, w);
+    let coordinate = |base, value| {
+        i16::try_from(i32::from(base) + i32::from(value))
+            .map_err(|_| Fault::refuse("invalid_expectation_region"))
+    };
+    let origin = (coordinate(x0, left)?, coordinate(y0, top)?);
     // GetImage samples the drawable without the X server cursor sprite.
     Ok(capture_rectangle(x, w, w.xid, origin, (width, height), (w.depth, w.visual))?.0)
 }
@@ -1442,6 +1450,11 @@ pub(crate) struct Hit {
 }
 
 impl Hit {
+    /// The top-level window under a point of the screen, if there is one.
+    pub(crate) fn top(&self, x: &X) -> Option<u32> {
+        self.windows.iter().copied().find(|&id| id != root(x))
+    }
+
     pub(crate) fn geometry(&self, x: &X) -> Result<Vec<[i32; 5]>> {
         self.windows
             .iter()
@@ -3358,7 +3371,8 @@ pub(crate) fn program_hit(
     owned: impl Fn(u32) -> bool,
 ) -> Result<Hit> {
     let hit = hit_path(x, w, px, py)?;
-    for &id in &hit.windows {
+    // The bare root belongs to nobody. An input there reaches no window.
+    for &id in hit.windows.iter().filter(|&&id| id != root(x)) {
         require(client_pid(x, id)?.is_some_and(&owned), "foreign_receiver")?;
     }
     Ok(hit)
@@ -3383,6 +3397,10 @@ fn hit_path(x: &X, w: &Witness, px: u16, py: u16) -> Result<Hit> {
             .child;
         if child == 0 {
             require(!windows.is_empty(), "foreign_receiver")?;
+            if windows.len() > 1 && windows[0] == root(x) {
+                // A picture of the screen names the window under the point, not the root.
+                windows.remove(0);
+            }
             return Ok(Hit {
                 point: pos,
                 windows,
@@ -3889,7 +3907,7 @@ pub(crate) struct HoldInput {
     held: Vec<(u8, u8)>,
     plan: Vec<Planned>,
     length: Duration,
-    has_path: bool,
+    needs_placement: bool,
     focused: u32,
     grabbed: bool,
     backstop: Backstop,
@@ -3934,7 +3952,7 @@ impl HoldInput {
         };
         let points = at.into_iter().chain(hold.path.iter().map(|p| (p.x, p.y)));
         let points = points.map(place).collect::<Result<Vec<_>>>()?;
-        if let Some(by) = hold.by {
+        if let Some(by) = hold.by.filter(|_| !hold.still()) {
             let part = |whole: i16, i: i32, n: i32| {
                 let sum = |i: i32| (i32::from(whole) * i).div_euclid(n);
                 (sum(i) - sum(i - 1)) as i16
@@ -3999,7 +4017,7 @@ impl HoldInput {
             held,
             plan,
             length: millis(hold.ms.into()),
-            has_path: !hold.path.is_empty(),
+            needs_placement: !hold.path.is_empty() || hold.still(),
             focused: 0,
             grabbed: false,
         })
@@ -4013,9 +4031,11 @@ impl HoldInput {
         focused: u32,
         owned: impl Fn(u32) -> bool,
     ) -> Result<[u16; 4]> {
-        // A program that took the pointer or the keyboard for itself still reads them.
-        let ([a, b], _) = keyboard_probe(x, focused)?;
-        let ([c, d], grabbed) = pointer_probe(x, focused)?;
+        // A program that took the pointer or the keyboard for itself still reads them. No window
+        // may have the keyboard.
+        let receiver = if focused > 1 { focused } else { root(x) };
+        let ([a, b], _) = keyboard_probe(x, receiver)?;
+        let ([c, d], grabbed) = pointer_probe(x, receiver)?;
         (self.focused, self.grabbed) = (focused, grabbed);
         let hit = |(px, py): (i16, i16)| {
             let local = |p, origin| u16::try_from(i32::from(p) - i32::from(origin));
@@ -4025,7 +4045,7 @@ impl HoldInput {
             }
         };
         if grabbed {
-            require(!self.has_path, "pointer_grabbed")?;
+            require(!self.needs_placement, "pointer_grabbed")?;
             self.start = None;
         }
         if let Some(start) = self.start {
@@ -4048,6 +4068,14 @@ impl HoldInput {
                 .map_err(|_| Fault::refuse("pointer_outside_window"))?;
         }
         Ok([a, b, c, d])
+    }
+
+    /// Where it presses its button, in the pixels of the picture `w`.
+    pub(crate) fn press(&self, w: &Witness) -> Option<(u16, u16)> {
+        let (x, y) = self.start?;
+        let local = |p: i16, origin: i16| u16::try_from(i32::from(p) - i32::from(origin)).ok();
+        let button = self.held.iter().any(|held| held.0 == BUTTON_PRESS_EVENT);
+        button.then_some((local(x, w.x)?, local(y, w.y)?))
     }
 
     /// Press, move and let go. `first` runs before the first event and `live` before every one.
@@ -4087,10 +4115,12 @@ impl HoldInput {
             let wait = |until: Duration| -> Result<()> {
                 loop {
                     crate::ipc::proposal_input(&live)?;
+                    // The keyboard goes to the bare root when its program dies.
                     let focus = x.get_input_focus()?.reply()?.focus;
+                    let window = focus > 1 && focus != root(x);
                     require(
-                        focus == self.focused
-                            || focus > 1 && client_pid(x, focus)?.is_some_and(&owned),
+                        window
+                            && (focus == self.focused || client_pid(x, focus)?.is_some_and(&owned)),
                         "stale_focus",
                     )?;
                     let left = until.saturating_sub(start.elapsed());
@@ -4173,46 +4203,78 @@ pub fn deliver(x: &X, strokes: &[Stroke]) -> Result<()> {
     Ok(())
 }
 
-fn clipboard(x: &X) -> Result<(Atom, Window)> {
+/// The clipboard and the window that owns it, or none. `ours` tells our programs from those of
+/// another session on the same display, whose clipboard is not touched. It asks on this connection,
+/// which may hold the server.
+fn clipboard_owner(x: &X, ours: impl FnOnce(&X, Window) -> Result<bool>) -> Result<(Atom, Window)> {
     let atom = x.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
-    Ok((atom, x.get_selection_owner(atom)?.reply()?.owner))
+    let owner = x.get_selection_owner(atom)?.reply()?.owner;
+    require(
+        owner == x11rb::NONE || ours(x, owner)?,
+        "foreign_clipboard_owner",
+    )?;
+    Ok((atom, owner))
 }
 
-pub(crate) fn clipboard_vacant(x: &X) -> Result<bool> {
-    Ok(clipboard(x)?.1 == 0)
+pub(crate) fn clipboard_vacant(
+    x: &X,
+    ours: impl FnOnce(&X, Window) -> Result<bool>,
+) -> Result<bool> {
+    Ok(clipboard_owner(x, ours)?.1 == x11rb::NONE)
 }
 
-/// A newer copy replaces what a program of the same session still offers.
-pub(crate) fn clear_clipboard(x: &X) -> Result<()> {
-    x.set_selection_owner(0u32, clipboard(x)?.0, 0u32)?
-        .check()?;
+/// Empty the clipboard of our own screen. What a program left in it gives way to the next copy.
+pub(crate) fn clear_clipboard(x: &X, ours: impl FnOnce(&X, Window) -> Result<bool>) -> Result<()> {
+    x.set_selection_owner(
+        x11rb::NONE,
+        clipboard_owner(x, ours)?.0,
+        x11rb::CURRENT_TIME,
+    )?
+    .check()?;
     Ok(())
 }
 
-/// The text that a program of an owned display offers. The connection is only for this transfer.
-pub(crate) fn clipboard_text(x: X) -> Result<String> {
+/// The text that a program has in the clipboard of our own screen, or None while nobody owns it.
+/// Give it a connection of its own, whose events it reads, and no server grab: the owner has to
+/// answer.
+pub(crate) fn clipboard_text(
+    x: &X,
+    ours: impl FnOnce(&X, Window) -> Result<bool>,
+) -> Result<Option<String>> {
     let unproved = "clipboard_source_unproved";
+    let (atom, owner) = clipboard_owner(x, ours)?;
+    if owner == x11rb::NONE {
+        return Ok(None);
+    }
     let utf8 = x.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
     let window = x.generate_id().map_err(Fault::runtime)?;
-    let class = WindowClass::INPUT_ONLY;
-    let options = CreateWindowAux::new();
-    x.create_window(0, window, root(&x), 0, 0, 1, 1, 0, class, 0, &options)?
+    let (class, options) = (WindowClass::INPUT_ONLY, CreateWindowAux::new());
+    x.create_window(0, window, root(x), 0, 0, 1, 1, 0, class, 0, &options)?
         .check()?;
-    x.convert_selection(window, clipboard(&x)?.0, utf8, utf8, 0u32)?
+    x.convert_selection(window, atom, utf8, utf8, x11rb::CURRENT_TIME)?
         .check()?;
     let until = Instant::now() + Duration::from_millis(650);
     let property = loop {
         match x.poll_for_event()? {
-            Some(Event::SelectionNotify(reply)) => break reply.property,
-            _ => require(crate::authority::retry_poll(until), unproved)?,
+            Some(Event::SelectionNotify(reply)) if reply.requestor == window => {
+                break reply.property;
+            }
+            _ if crate::authority::retry_poll(until) => {}
+            _ => {
+                // The end of the request says nothing about the owner.
+                crate::authority::authority_live()?;
+                return Err(Fault::refuse(unproved));
+            }
         }
     };
     require(property == utf8, unproved)?;
     let text = x
         .get_property(true, window, utf8, utf8, 0, 1 << 14)?
         .reply()?;
+    // A longer text would come in pieces of another type.
     require(text.type_ == utf8 && text.bytes_after == 0, unproved)?;
-    String::from_utf8(text.value).map_err(|_| Fault::refuse(unproved))
+    let text = String::from_utf8(text.value).map_err(|_| Fault::refuse(unproved))?;
+    Ok(Some(text))
 }
 
 /// A separate authenticated connection owns the selection only for this transfer.
@@ -4226,7 +4288,7 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
-    pub(crate) fn offer(x: X) -> Result<Self> {
+    pub(crate) fn offer(x: X, ours: impl FnOnce(&X, Window) -> Result<bool>) -> Result<Self> {
         let atom = |name| Ok::<_, Fault>(x.intern_atom(false, name)?.reply()?.atom);
         let (clipboard, targets, utf8, plain) = (
             atom(b"CLIPBOARD")?,
@@ -4236,6 +4298,7 @@ impl Selection {
         );
         let window = x.generate_id().map_err(Fault::runtime)?;
         grabbed(&x, || {
+            clipboard_owner(&x, ours)?;
             x.create_window(
                 0,
                 window,
@@ -4373,8 +4436,7 @@ impl Selection {
         grabbed(&self.x, || {
             let still_owned = self.check(&self.x);
             self.x.destroy_window(self.window)?.check()?;
-            still_owned?;
-            require(clipboard_vacant(&self.x)?, "clipboard_owner_changed")
+            still_owned
         })
     }
 }
@@ -5503,24 +5565,26 @@ pub(crate) fn program_popups(
         Ok(popups.len() <= 16)
     })?;
     if !popups.is_empty() {
-        // A grab on an unmapped window never activates, so no client sees an event. The server
-        // answers AlreadyGrabbed first if another client holds the device.
-        let (probe, mode) = (x.generate_id().map_err(Fault::runtime)?, GrabMode::ASYNC);
-        let (events, now) = (EventMask::NO_EVENT, x11rb::CURRENT_TIME);
-        let (class, aux) = (WindowClass::INPUT_ONLY, CreateWindowAux::new());
-        x.create_window(0, probe, root(x), 0, 0, 1, 1, 0, class, 0, &aux)?
-            .check()?;
-        let keyboard = x.grab_keyboard(false, probe, now, mode, mode)?.reply()?;
-        let pointer = x
-            .grab_pointer(false, probe, events, mode, mode, 0u32, 0u32, now)?
-            .reply()?;
-        x.destroy_window(probe)?.check()?;
-        require(
-            [keyboard.status, pointer.status] == [GrabStatus::NOT_VIEWABLE; 2],
-            "drawable_obscured",
-        )?;
+        require(!grabbed_input(x)?, "drawable_obscured")?;
     }
     Ok(popups)
+}
+
+/// Whether a client holds the keyboard or the pointer. A grab on an unmapped window never
+/// activates, so no client sees an event. The server answers AlreadyGrabbed first if another
+/// client holds the device.
+fn grabbed_input(x: &X) -> Result<bool> {
+    let (probe, mode) = (x.generate_id().map_err(Fault::runtime)?, GrabMode::ASYNC);
+    let (events, now) = (EventMask::NO_EVENT, x11rb::CURRENT_TIME);
+    let (class, aux) = (WindowClass::INPUT_ONLY, CreateWindowAux::new());
+    x.create_window(0, probe, root(x), 0, 0, 1, 1, 0, class, 0, &aux)?
+        .check()?;
+    let keyboard = x.grab_keyboard(false, probe, now, mode, mode)?.reply()?;
+    let pointer = x
+        .grab_pointer(false, probe, events, mode, mode, 0u32, 0u32, now)?
+        .reply()?;
+    x.destroy_window(probe)?.check()?;
+    Ok([keyboard.status, pointer.status] != [GrabStatus::NOT_VIEWABLE; 2])
 }
 
 /// Validate the browser rectangle under a server grab. Resource ownership comes from
@@ -5684,6 +5748,145 @@ pub(crate) fn capture_browser(
         *popups = browser_surface(x, w)?;
         captured_screen(x, w)
     })
+}
+
+/// One mapped window of a screen, in root coordinates and cut to the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub(crate) id: u32,
+    /// It asked to be placed without a window manager, as menus and tool tips do.
+    pub(crate) popup: bool,
+    /// It belongs to this session, and not to another one on the same display.
+    pub(crate) ours: bool,
+    pub(crate) rect: SurfaceRect,
+    /// The same with its border, which hides what is below too.
+    pub(crate) outer: SurfaceRect,
+}
+
+/// The mapped windows of a screen from the lowest to the highest, under the caller's server grab.
+pub(crate) fn shown(x: &X, mut ours: impl FnMut(u32) -> Result<bool>) -> Result<Vec<Shown>> {
+    let screen = &x.setup().roots[0];
+    let mut windows = Vec::new();
+    for id in x.query_tree(screen.root)?.reply()?.children {
+        let Some(a) = sibling_reply(id, x.get_window_attributes(id)?.reply())? else {
+            continue;
+        };
+        if a.map_state != MapState::VIEWABLE || a.class != WindowClass::INPUT_OUTPUT {
+            continue;
+        }
+        let Some(g) = sibling_reply(id, x.get_geometry(id)?.reply())? else {
+            continue;
+        };
+        let edge = i64::from(g.border_width);
+        let (left, top) = (i64::from(g.x), i64::from(g.y));
+        let (right, bottom) = (
+            left + i64::from(g.width) + 2 * edge,
+            top + i64::from(g.height) + 2 * edge,
+        );
+        let within = |border: i64| {
+            [
+                (left + border).max(0),
+                (top + border).max(0),
+                (right - border).min(screen.width_in_pixels.into()),
+                (bottom - border).min(screen.height_in_pixels.into()),
+            ]
+        };
+        // A picture has always left out the border of a program's own window.
+        let (rect, outer) = (
+            within(if a.override_redirect { 0 } else { edge }),
+            within(0),
+        );
+        if rect[0] < rect[2] && rect[1] < rect[3] {
+            windows.push(Shown {
+                id,
+                popup: a.override_redirect,
+                ours: ours(id)?,
+                rect,
+                outer,
+            });
+        }
+    }
+    Ok(windows)
+}
+
+/// The popups of a stack that lie over the window `id`.
+pub(crate) fn popups_over(windows: &[Shown], id: u32) -> impl Iterator<Item = &Shown> {
+    let below = windows.iter().position(|window| window.id == id);
+    windows[below.map_or(0, |at| at + 1)..]
+        .iter()
+        .filter(|window| window.popup)
+}
+
+/// The picture of a screen as a drawable: its root, cut to the box around the session's windows, or
+/// all of it while none is mapped. `w` still names the program that the picture is taken for.
+pub(crate) fn screen_picture(x: &X, w: &Witness, windows: &[Shown]) -> Witness {
+    let screen = &x.setup().roots[0];
+    let whole = [
+        0,
+        0,
+        i64::from(screen.width_in_pixels),
+        i64::from(screen.height_in_pixels),
+    ];
+    let [left, top, right, bottom] = windows
+        .iter()
+        .filter(|window| window.ours)
+        .map(|window| window.rect)
+        .reduce(|a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        })
+        .unwrap_or(whole);
+    // Every edge lies inside a screen, whose sides fit i16.
+    Witness {
+        x: left as i16,
+        y: top as i16,
+        width: (right - left) as u16,
+        height: (bottom - top) as u16,
+        ..on_root(x, w)
+    }
+}
+
+/// The part of the screen where `w` is, as the drawable of a picture.
+pub(crate) fn on_root(x: &X, w: &Witness) -> Witness {
+    let screen = &x.setup().roots[0];
+    Witness {
+        xid: screen.root,
+        depth: screen.root_depth,
+        visual: screen.root_visual,
+        ..w.clone()
+    }
+}
+
+/// Raise a window and give it the keyboard, as a window manager does for a click. A client that
+/// holds a grab keeps the keyboard, and a window that vanished meanwhile needs neither.
+pub(crate) fn give_keyboard(x: &X, id: u32) -> Result<()> {
+    let focus = x.get_input_focus()?.reply()?.focus;
+    if focus > 1 && focus != root(x) && top(x, focus).is_ok_and(|top| top == id) {
+        return Ok(());
+    }
+    let Some(a) = sibling_reply(id, x.get_window_attributes(id)?.reply())? else {
+        return Ok(());
+    };
+    if a.override_redirect || a.map_state != MapState::VIEWABLE || grabbed_input(x)? {
+        return Ok(());
+    }
+    let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+    sibling_reply(id, x.configure_window(id, &above)?.check())?;
+    let set = x.set_input_focus(InputFocus::PARENT, id, x11rb::CURRENT_TIME)?;
+    sibling_reply(id, set.check()).map(drop)
+}
+
+/// The top-level window that has the keyboard, if any.
+pub(crate) fn keyboard(x: &X) -> Result<Option<u32>> {
+    let focus = x.get_input_focus()?.reply()?.focus;
+    if focus <= 1 || focus == root(x) {
+        return Ok(None);
+    }
+    top(x, focus).map(Some)
 }
 
 /// The screen where `w` is, with the popups above it.

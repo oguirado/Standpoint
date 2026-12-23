@@ -25,8 +25,7 @@ RASTER_ACTIONS = ("click_at", "key_visible", "type_visible", *POINTER_ACTIONS, "
 CLICK_AT_FALLBACK = "click_at_fallback:"
 TEXT_RECEIVER_EFFECTS = {"single_line": "exact-text-single-line", "multiline": "exact-text-multiline"}
 CLIPBOARD_EFFECTS = {kind: f"private-clipboard-{kind}" for kind in sorted(CLIPBOARD_ACTIONS)}
-TEXT_RECEIVER_LIMITS = {"literal_tab_unsupported", "multiline_text_unsupported",
-                        "text_keymap_only", "text_receiver_unproved"}
+TEXT_RECEIVER_LIMITS = {"literal_tab_unsupported", "multiline_text_unsupported", "text_receiver_unproved"}
 BROWSER_FIRST_PAINT_PENDING = "browser_first_paint_pending"
 # A joined native witness found an initial document barrier or a blank canvas.
 # OCR and visual labels wait for a successor frame while semantic targets remain available.
@@ -35,7 +34,14 @@ COMPACT_TARGET_LIMIT = 24
 _COMPACT_CALCULATOR_LIMIT = 12
 _COMPACT_EDITABLE_PROGRAM_LIMIT = 12
 _CALCULATOR_KEYPAD = frozenset("0123456789+=")
-_OCR_UNAVAILABLE = {"ocr_unavailable", "ocr_binary_unavailable", "ocr_data_unavailable"}
+OCR_PACKAGE_HINTS = {
+    "ocr_binary_unavailable": "Install Ubuntu package tesseract-ocr to read text in pictures.",
+    "ocr_data_unavailable": (
+        "Install Ubuntu package tesseract-ocr-eng for English OCR or tesseract-ocr-<language> "
+        "for the requested language."
+    ),
+}
+_OCR_UNAVAILABLE = {"ocr_unavailable", *OCR_PACKAGE_HINTS}
 _OCR_LIMITATIONS = _OCR_UNAVAILABLE | {"ocr_label_limit", "ocr_no_text", "ocr_timeout"}
 _OCR_BLOCK_AMBIGUOUS = "ocr_block_ambiguous"
 _OCR_MARK_TEXT_LIMIT = 128  # Match the native crop label bound.
@@ -167,7 +173,8 @@ def _read_program_witness(frame, meta):
     try:
         witness = json.loads(read())
         require(witness["frame_id"] == meta["frame_id"]
-                and all(_frame_box(box, meta) for box in witness.get("popups", ())), "foreign Program witness")
+                and all(_frame_box(box, meta) for key in ("popups", "untold") for box in witness.get(key, ())),
+                "foreign Program witness")
         ax = program_ax_state(witness)
         require(ax or "raster_input" not in witness, "missing Program raster readiness")
         if ax.get("ax_readiness") in ("pending", "unavailable"):
@@ -209,7 +216,7 @@ def _edit_witness(edit, reason, meta):
                 "invalid editable text")
         # Keep the existing editable snapshot independent of the click inventory.
         click_fields = {"click_targets", "click_budget_omitted", "click_budget_omitted_count",
-                        "click_inventory_changed", "ax_tree_cut", "ax_coverage", "popups"}
+                        "click_inventory_changed", "ax_tree_cut", "ax_coverage", "popups", "untold"}
         return {key: value for key, value in edit.items() if key not in click_fields}, None
     except (OSError, ValueError, KeyError, TypeError):
         return None, "ax_witness_unavailable"
@@ -219,27 +226,6 @@ def program_editable(frame, meta):
     """Read the resident's editable witness for this ordinary publication."""
     witness, reason, _ = _program_witness(frame, meta)
     return _edit_witness(witness, reason, meta)
-
-
-def _program_raster_actions(witness, ax, edit, *, editor):
-    readiness, reason = ax.get("ax_readiness"), ax.get("reason")
-    # Window-scoped AX can still be joined on an incomplete tree. The resident
-    # supplies a separate raster grant for unregistered non-editors and legacy captures.
-    scoped = readiness == "unavailable" and witness.get("ax_scope") in ("window", "spreadsheet")
-    fallback = not editor and (readiness, reason) in (
-        ("pending", "ax_app_unregistered"), ("unavailable", "ax_bridge_unavailable"),
-    )
-    if readiness != "ready" and not scoped and not fallback:
-        return set()
-    raster = witness.get("raster_input")
-    if not isinstance(raster, dict):
-        return set()
-    actions = {"click_at", *POINTER_ACTIONS} if raster.get("pointer") is True else set()
-    if raster.get("key") is True:
-        actions.update(("key_visible", "hold") if actions else ("key_visible",))
-    if raster.get("text") is True and (not editor or edit is not None and edit["focused"]):
-        actions.add("type_visible")
-    return actions
 
 
 def _program_click_targets(witness, meta, input_available, click_filter, refusals):
@@ -341,6 +327,10 @@ def _image(frame, evidence):
         return {"mime_type": PNG, "sha256": ref["sha256"], "evidence": ref}
     except (OSError, ValueError):
         return {"status": "failed"}
+
+
+def _ocr_package_limitations(reasons):
+    return {f"{reason}: {hint}" for reason, hint in OCR_PACKAGE_HINTS.items() if reason in reasons}
 
 
 def _ocr_failure(error):
@@ -583,7 +573,7 @@ class CompactTargetPages:
             return None
         result = {"targets": _compact_names(rows), "targets_omitted": len(self.rows) - start - len(rows)}
         if limitations:
-            result["limitations"] = sorted(limitations)
+            result["limitations"] = sorted(limitations | _ocr_package_limitations(limitations))
         return rows, result
 
 
@@ -595,15 +585,53 @@ def _target_order(row, calculator):
             not (calculator_button and row["name"] in _CALCULATOR_BUTTONS))
 
 
+def shows_view(include, compact):
+    """Whether a look carries the picture or controls needed for input."""
+    return compact or include is None or not {"image", "targets", "choices"}.isdisjoint(include)
+
+
+def _numbered_choices(targets, submits):
+    presses = sorted((row for row in targets if row["source"] in {"cdp", "atspi"} and row["enabled"]
+                      and "click" in row["actions"] and row["name"].strip()),
+                     key=lambda row: (row["box"]["y"] // 12, row["box"]["x"]))
+    choices, bindings, retained = [], [], []
+    for row in presses[:24]:
+        box = row["box"]
+        choice = {"n": len(choices) + 1, "kind": "press", "role": row["role"], "name": row["name"][:60],
+                  "x": box["x"] + box["w"] // 2, "y": box["y"] + box["h"] // 2}
+        if row["id"] in submits:
+            choice["submits"] = True
+        choices.append(choice)
+        bindings.append({"kind": "click", "target": row["id"]})
+        retained.append(row)
+    # CDP excludes sensitive fields by native type. The current Program editable
+    # witness carries the buffer value, with no field name or password type.
+    field = next((row for row in targets if row["source"] == "cdp" and row["focused"] and row["enabled"]
+                  and row["editable"] and "type" in row["actions"] and row["role"] != "slider"
+                  and "select" not in row), None)
+    if field is not None:
+        choices.append({"n": len(choices) + 1, "kind": "type", "name": field["name"] or field["role"]})
+        bindings.append({"kind": "type"})
+        if field not in retained:
+            retained.append(field)
+    choices.append({"n": len(choices) + 1, "kind": "key"})
+    bindings.append({"kind": "key"})
+    retained.extend(row for row in targets if row["focused"] and "key" in row["actions"] and row not in retained)
+    return choices, bindings, retained, max(0, len(presses) - 24)
+
+
 def public_observation(context, identity, meta, frame, evidence, *, kind, modal=False, include=None,
                        targets=(), source="none", input_available=False, ocr_text=None, limitations=(),
                        program_save=None, calculator=False, raster=False, compact=False, retained_targets=None,
                        retained_raster_actions=None,
                        click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None,
-                       first_paint_pending=False, visual_pending=False, program_editor=False, visual_lane=False,
-                       untold=None, popups=(), text_receiver=None, clipboard=False, target_pages=None, retained_click_refusals=None):
+                       first_paint_pending=False, visual_pending=False, visual_lane=False,
+                       untold=None, popups=(), text_receiver=None, clipboard=False, target_pages=None,
+                       retained_click_refusals=None, choice_bindings=None, submits=()):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
-    clipboard = clipboard and (compact or "targets" in include)
+    choices_only = "choices" in include and not ({"targets", "labels"} & include)
+    workable = shows_view(include, compact)
+    clipboard = clipboard and workable
     # Only the positive native witness on an owned, unmodal CDP document counts.
     # Painted-empty and unknown documents keep the ordinary visual path.
     visual_pending = (kind == "browser" and source == "cdp" and not modal
@@ -613,13 +641,11 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     coverage = None
     cut_limitations = []
     click_omission_count = None
-    focused_edit = False
     clipboard_ready = clipboard and kind == "browser" and not modal and not visual_pending
-    raster_actions = set(RASTER_ACTIONS) if raster and kind != "program" and (
-        compact or kind == "browser" and visual_lane and "targets" in include) else set()
-    # Include shapes the reply. With visual_lane, the Program raster grant is offered on every
-    # target-bearing form. A partial view without targets stays reviewer-side.
-    program_raster = kind == "program" and raster and (compact or visual_lane and "targets" in include)
+    # A private screen takes mouse and keyboard input independently of its accessibility tree.
+    raster_actions = set(RASTER_ACTIONS) if raster and (
+        compact or kind in ("browser", "program") and visual_lane and workable) else set()
+    program_raster = kind == "program" and bool(raster_actions)
     if kind == "program" and (source == "none" or program_raster):
         witness, semantic_witness, reason, ax = _read_program_witness(frame, meta)
         edit, reason = _edit_witness(semantic_witness, reason, meta)
@@ -628,13 +654,13 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             semantic_witness = None
         elif witness is not None:
             popups = witness.get("popups", ())
+            # The tree describes one window. The picture shows all of them.
+            untold = [dict(zip("xywh", box, strict=True)) for box in witness.get("untold", ())]
             cut_count, cut_limitations = _program_tree_cut(witness, meta)
             coverage = _program_coverage(witness, ax, cut_count)
             if clipboard and not modal and edit is not None and edit["focused"]:
                 clipboard_ready = witness.get("text_receiver") in TEXT_RECEIVER_EFFECTS
             if program_raster:
-                raster_actions = _program_raster_actions(witness, ax, edit, editor=program_editor)
-                focused_edit = edit is not None and edit["focused"]
                 text_receiver = witness.get("text_receiver")
     click_refusals = {}
     if kind == "program" and source == "none" and (input_available or {"structure", "targets"} & include):
@@ -674,7 +700,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         compact = True
     window_shortcuts = bool(raster_actions)
     # Visual marks belong to the compact inventory. The full form keeps its AX rows.
-    scan_marks = compact and "click_at" in raster_actions
+    scan_marks = compact and "click_at" in raster_actions and not choices_only
     limit = _COMPACT_CALCULATOR_LIMIT if calculator else COMPACT_TARGET_LIMIT
     if kind == "program" and any("type" in target["actions"] for target in targets):
         # Leave room for the editor value and its focus and readiness fields.
@@ -723,7 +749,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     image_reason = None
     if "image" in include:
         image_reason = "requested"
-    elif compact and raster_actions and not visual and not any(target["actions"] for target in targets):
+    elif compact and not choices_only and raster_actions and not visual and not any(target["actions"] for target in targets):
         image_reason = "no_actionable_target"
     image = _image(frame, evidence) if image_reason else {"status": "omitted"}
     if image_reason and "sha256" not in image:
@@ -750,7 +776,10 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             if target["source"] != "atspi" or target["actions"] or target["editable"]
             or not any(_box_iou(target["box"], box) >= 0.5 for box in visual_boxes)
         ]
-    inventory = [*compact_targets, *visual] if compact else list(targets) if "targets" in include else []
+    if compact:
+        inventory = [] if choices_only else [*compact_targets, *visual]
+    else:
+        inventory = list(targets) if "targets" in include else []
     omitted = 0
     tail = []
     if compact:
@@ -847,14 +876,27 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         mark_limits["truncated"] |= not mark_limits["scan_complete"] or mark_limits["omitted"] > 0
     if reason in _OCR_LIMITATIONS:
         ocr_reasons.add(reason)
+    ocr_reasons.update(_ocr_package_limitations(ocr_reasons))
     limitations.extend(sorted(ocr_reasons.difference(limitations)))
     if "structure" not in include:
         limitations.append("structure_omitted")
     elif source == "none":
         limitations.append("structure_unavailable")
+    choice_fields = {}
+    choice_targets = ()
+    if "choices" in include:
+        choices, bindings, choice_targets, left = _numbered_choices(targets if input_available else (), submits)
+        choice_fields["choices"] = choices
+        if left:
+            choice_fields["choices_omitted"] = left
+        if choice_bindings is not None:
+            choice_bindings.extend(bindings)
     if retained_targets is not None:
         # The marks left out of the reply still resolve on this frame.
         retained_targets.extend([*inventory, *left_out])
+        if choice_targets:
+            known = {row["id"] for row in retained_targets}
+            retained_targets.extend(row for row in choice_targets if row["id"] not in known)
     if compact and "targets" not in include:
         inventory = _compact_names(inventory)
     inventory_sha = digest(json_bytes(inventory))
@@ -872,7 +914,9 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     if visual_pending:
         limitations.append(BROWSER_VISUAL_PENDING)
     actions = {action for target in inventory for action in target["actions"]}
-    if windows and window_input and (compact or "targets" in include):
+    if choice_targets:
+        actions.update(action for target in choice_targets for action in target["actions"])
+    if windows and window_input and (compact or not {"image", "targets"}.isdisjoint(include)):
         actions.add("select_window")
         if compact and window_shortcuts:
             actions.add("key_visible")
@@ -901,8 +945,6 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     if "type_visible" in raster_actions and kind in ("program", "browser"):
         if isinstance(text_receiver, str) and text_receiver in TEXT_RECEIVER_EFFECTS:
             effects.append(TEXT_RECEIVER_EFFECTS[text_receiver])
-        elif kind == "program" and not focused_edit:
-            limitations.append("text_keymap_only")
         else:
             limitations.append("text_receiver_unproved")
         if text_receiver != "multiline":
@@ -913,12 +955,18 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         effects.append("program-window-focus")
     if clipboard_ready:
         effects.extend(CLIPBOARD_EFFECTS.values())
+    # The next aim at such a place needs no matching pixels.
+    limitations.extend("moving_place:" + ",".join(map(str, place)) for place in meta.get("moving", ()))
+    frame_view = {"id": meta["frame_id"], "sequence": meta["sequence"], "generation": meta["sequence"],
+                  "geometry_epoch": meta["geometry_epoch"], "width": meta["width"], "height": meta["height"],
+                  "sha256": meta["sha256"], "coordinate_space": "guest" if kind == "vm" else "surface"}
+    if place := meta.get("screen"):
+        # Every box and point stays in the pixels of the picture.
+        frame_view["placement"] = "at {},{} on a {}x{} screen".format(*place)
     result = {
         "schema": SCHEMA, "session_id": context["session_id"], "observation_id": identity, "context": context,
         # The frame digest is SHA-256 of packed RGB24. The PNG and inventory have separate digests.
-        "frame": {"id": meta["frame_id"], "sequence": meta["sequence"], "generation": meta["sequence"],
-                  "geometry_epoch": meta["geometry_epoch"], "width": meta["width"], "height": meta["height"],
-                  "sha256": meta["sha256"], "coordinate_space": "guest" if kind == "vm" else "surface"},
+        "frame": frame_view,
         "surface": {"kind": kind, "mode": {"browser": "private_profile", "vm": "guest_viewer"}.get(kind, "owned"),
                     "window_id": str(meta["xid"]), "modal": modal},
         "capabilities": {"image": "sha256" in image, "ocr": "ocr" in include and ocr["status"] == "available",
@@ -929,7 +977,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                          "effects": effects},
         "image": image, "ocr": ocr, "structure": structure, "targets": inventory,
         "inventory_sha256": inventory_sha, "limitations": limitations,
-        **ax,
+        **ax, **choice_fields,
     }
     if windows is not None:
         result["windows"] = windows
@@ -951,4 +999,6 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                 result.pop(key)
         result["capabilities"]["atspi"] = source == "atspi"
         result["capabilities"]["cdp"] = source == "cdp"
+    elif "choices" in include and source in {"atspi", "cdp"}:
+        result["capabilities"][source] = True
     return result

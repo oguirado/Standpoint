@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.0.42 — 2026-12-23
+
+### What you will notice
+
+- Clicks and drags by position were about a third faster in recorded page tests.
+- Act from a picture alone and get the same kind of view back after each action.
+- Ask for a numbered list of actions in a Browser or Program.
+- Keep control when a Program opens a menu or another window, or its caret blinks.
+- Get quicker feedback when a Browser click or drag changes something elsewhere.
+- Continue a Browser Run while frames load, and wait longer for a page to answer.
+- Copy, cut and paste in Chrome using the page’s normal clipboard events.
+- Open a saved Chrome profile at normal page zoom.
+
+### Browser
+
+- **FAST1** A click or drag can return sooner once the page is still, with `result.changed` naming changed areas when the press remains `UNPROVED`. In 139 recorded runs without a model on one quiet x86_64 container, mean position clicks went from 1.71 to 1.07 s, mean drags from 1.63 to 1.30 s, and total action time from 422 to 325 s, with the same runs solved in both execution orders (Product `e4bbba4`, Lab `edb009f`).
+- **RCLK1** Right-clicks in a Browser and double-clicks in a Program now need evidence tied to the press, and a stable Browser colour change from a trusted press can settle. On published v0.0.41 the inert fixtures returned `SETTLED` on all 20 presses each and the live Browser fixture settled on 0 of 30 presses, while on the writer’s machine after the repair, none of the dead fixtures settled and every live fixture settled with 10 presses each (Product `deeb1ca`, Lab `a9395a5`).
+- **PASTE1** Chrome editors receive trusted `copy`, `cut` and `paste` events and can verify the resulting value and caret. Lab checked `input`, `textarea` and `contenteditable`, and foreign clipboard input was refused before any key was sent (timing not measured, Product `db185fe`, Lab `3b3f24d`).
+- **ZOOMP1** Owned Chrome opens with page zoom reset to 100%, so saved zoom leaves controls and positions usable. Before the port, an independent examiner found that 60 of 60 sessions with a saved page zoom from 67% to 150% opened at 100%, and all 240 boxes were within one pixel (Product `c457d72`, Lab `e55aa8e`).
+- **REAL1** Lab runs Browser and Run fixtures on both plain pages and pages with hover styles, frames and a clock, with observed regressions tracked as expected failures (user-facing effects not measured, Lab `9116132`).
+
+### Programs
+
+- **LAW2** A private Program view now follows the session’s windows, menus and dialogs, and ignores a blinking caret when checking the place of a press (Product `02e72e4`, Lab `d39daff`). In a separate trial of 18 sessions with 18 previously uncalibrated programs, lost sessions fell from 9 to 2 and nearby-motion refusals from 80 to 0 in the same 220 presses.
+- **NAME1** Agents can open and save gedit documents with spaces, accents and non-Latin characters in the filename. Lab verified Unicode filenames on disk and rejection of invalid basenames (timing not measured, Product `e3f9681`, Lab `0001517`).
+- **ISSPRG1** Spreadsheet views retain window menus, and unregistered Programs report `ax_readiness: unavailable` while keeping picture-based input available. Lab checked menu retention and the raster-only path (timing not measured, Product `e7e7ff3`, Lab `a09ebca`).
+- **TYPE1** Typing in a Program can verify the new text across caret blinks. On one x86_64 machine with ten trials per case and build, published v0.0.41 to this change went from 659 to 643 ms for a Tk entry, 345 to 333 ms for a GTK entry and 674 to 666 ms for multiline Tk text, all `SETTLED` (Product `178b348`, Lab `1009450`).
+- **STILL1** A stationary `hold` can open a hover menu or tooltip, and a Run stopped by `look_first` gives a `next_action` for inspecting a successor or observing again. Lab verified tooltip and menu effects and unsent refusals for invalid holds (timing not measured, Product `b16dc30`, Lab `6e57c91`).
+
+### Runs
+
+- **FRAME1** Browser Runs can keep working in the main page while inner frames load. Lab verified that a frame covering the target or holding focus could still refuse input with `foreign_frame` or `stale_browser_target` and `dispatch_count: 0` (timing not measured, Product `1426e48`, Lab `0e9b5d5`).
+- **C02B** A fresh released graphical Run can return a picture, targets and a new action context with `return: "compact"`. Lab acted from the returned context and verified that replay did not issue another grant and that a spent grant returned `STALE_FRAME` (timing not measured, Product `cc303f8`, Lab `3d22a74`).
+- **RUNTXT1** A Run request can omit the schema, mode, evidence policy and ordinary timeouts. Lab verified minimal requests and refusals for unsupported or invalid fields (timing not measured, Product `05b2dc4`, Lab `92747bd`).
+- **WAIT2** Agents can watch the whole Browser page, use a final wait of up to 50 seconds in a Run of up to 55 seconds, and resume the same predicate from the view returned on `wait_unmet`. Lab exercised a match across Runs and checked that a timeout refusal keeps the field path and admission minimum (comparative timing not measured, Product `ffd56ec`, Lab `d451ba3`).
+- **SENT1** The `inputs` field above the receipts of an unfinished Run says which steps arrived, which have unknown delivery and which were never sent. Lab verified an `UNPROVED` edit that arrived once and an interrupted step that read `unknown` (timing not measured, Product `df84c6b`, Lab `24b4410`).
+
+### Replies
+
+- **WAY2** Opt-in experimental numbered choices let an agent send `choose` for a listed action, and the list takes under 0.1 ms to build (Product `d825e13`, Lab `582d9d6`). With one small local model alone on one GPU, the client’s own numbered list cut median task time to 0.54 of the ordinary method over two rounds on 15 known-solvable web tasks, with all tasks solved both ways, and a later two-round comparison on those same tasks solved all tasks using either list, with 70 of 70 chosen actions `SETTLED` and 16.4 s per task for Standpoint’s list against 14.9 s for the client’s list, within the variation between rounds using the same list.
+- **LOOK1** A picture-only look now supplies a context for position actions, proposals inherit the last view if no successor is requested explicitly, and identical pictures can return as `same_picture`. In 20 hard visual tasks on v0.0.40, 146 of 469 turns only looked again, compared with 79 of 621 when the client imitated this rule, with 4 of 20 solved each way (Product `a404855`, Lab `88b932f`).
+
+On a shared model server, three alternating passes through all 95 web tasks using published v0.0.41 yielded 271 of 285 solved and 2,187 model turns with the ordinary method, versus 277 of 285 solved and 1,216 turns with the client’s numbered choices (44% fewer turns). The difference in solved tasks may be chance. Elapsed time, pages in languages other than English and models that supply no probabilities were not measured.
+
+### Installation
+
+- **TESS1** Doctor reports optional OCR dependencies, and a view can explain missing Tesseract or requested language data while still returning its picture. Lab checked those diagnostics (timing not measured, Product `4695f7d`, Lab `4376640`).
+
+### For agents that already use 0.0.41
+
+Use `include: ["image"]` for a picture with position actions. An omitted `successor_include` inherits the last look, whereas `successor_include: []` skips the view. Keep the prior picture when the reply gives `image.status: "same_picture"`. To use numbered choices, add `"choices"` to `include`, `ready_include` or `successor_include`, and send `action: {"kind":"choose","n":...}` against the issuing context with `text` or `keysym` where called for. Read `result.chosen` for the resolved action.
+
+For a Run, send the view’s `context`, a new `run_id` and `steps`. With `return: "compact"`, use `successor.context` for input when present. A final `wait_unmet` can return `result.observation` and a top-level continuation `context` for the same predicate with a new `run_id`. Omit `container` to watch the main page and set the step’s `timeout_ms` explicitly for a long wait. Read `quiet_ms` and `page_busy` separately. After `look_first`, follow `next_action` and send the pending press as the first step of a new Run. [Request and reply examples](docs/RUNBOOK.md#run-a-bounded-plan)
+
+### Known issues
+
+- When Chrome’s own suggestions are open for a `datalist` field, choosing a suggestion can return `unproved_browser_popup`, and presses elsewhere in a Run can repeatedly return `stale_browser_target`. Press `Escape` first. This occurred in 2 of 3 passes of one web task on v0.0.41, and a repair is in progress.
+- A position click whose effect lands outside its region can still return `UNPROVED`. Read `result.changed` when present.
+- A blinking caret can still cause `stale_region` in a Browser Run.
+- Input aimed at a frame can still be refused, and a frame that takes the point or focus between the last check and dispatch can leave the step `UNPROVED`.
+- The visual-editor comparison still solved 4 of 20 tasks with either client method. The solve rate on this release was not measured.
+
+### Release evidence
+
+The Product integration range is `ce1570a..deeb1ca`. `lab.lock` matches the Lab revision for this cut, `072d328efc1352152dd6909f604e50c99ee6a209`, and satisfies the exact-pair revision rule for that pair. Full installed exact-pair qualification is absent. [Release qualification](docs/RUNBOOK.md#release-qualification)
+
 ## 0.0.41 — 2026-12-23
 
 ### What you will notice
@@ -54,6 +120,8 @@ Keep sending `context` and `action` to `standpoint_propose`. For `key` or `key_v
 - A small model solved 4 of 20 hard visual-editor tasks with v0.0.40 [CITED]. Performance on this cut was not measured.
 
 ### Release evidence
+
+Eter compared the published v0.0.41 and v0.0.40 files in paired runs with passing controls. The click in a Tk window whose effect landed away from the pointer went from 2.73 to 0.78 s, a proved click there took 6 ms longer, and the other measured actions showed no difference. Across three passes the web suite solved 271 of 285 tasks on v0.0.41 and 270 of 285 on v0.0.40.
 
 The Product integration range is `b3b4283..ce1570a`. `lab.lock` pins Lab HEAD `34ff56d21776d4efc0efc3a4403bf998bcacf011` [MEASURED], satisfying the exact-pair revision rule. Full installed exact-pair qualification is absent. [Release qualification](docs/RUNBOOK.md#release-qualification)
 

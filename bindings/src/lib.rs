@@ -53,6 +53,7 @@ struct Client {
 struct RunCall {
     call: ipc::RunCall,
     measurements: OnceLock<String>,
+    fresh_graphical: OnceLock<bool>,
 }
 
 #[pymethods]
@@ -61,6 +62,7 @@ impl RunCall {
     fn execute(&self, py: Python<'_>) -> PyResult<String> {
         let result = py.detach(|| self.call.execute()).map_err(error)?;
         let _ = self.measurements.set(result.measurements.to_string());
+        let _ = self.fresh_graphical.set(result.fresh_graphical);
         serde_json::to_string(&result.reply).map_err(|e| error(e.into()))
     }
 
@@ -68,6 +70,11 @@ impl RunCall {
     #[getter]
     fn measurements(&self) -> Option<&str> {
         self.measurements.get().map(String::as_str)
+    }
+
+    #[getter]
+    fn fresh_graphical(&self) -> bool {
+        self.fresh_graphical.get() == Some(&true)
     }
 
     fn cancel(&self, py: Python<'_>) {
@@ -141,6 +148,7 @@ impl SerialSession {
         Ok(RunCall {
             call,
             measurements: OnceLock::new(),
+            fresh_graphical: OnceLock::new(),
         })
     }
 
@@ -821,6 +829,7 @@ impl Session {
         Ok(RunCall {
             call,
             measurements: OnceLock::new(),
+            fresh_graphical: OnceLock::new(),
         })
     }
 
@@ -1527,6 +1536,7 @@ fn native_run_call_interrupts_queued_execution_from_another_python_thread() -> P
                         RunCall {
                             call,
                             measurements: OnceLock::new(),
+                            fresh_graphical: OnceLock::new(),
                         },
                     )
                 })?;

@@ -933,8 +933,13 @@ class ComputerUse:
 
 
 def _program_filename(filename):
-    return bool(filename and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}", filename)
-                and ".." not in filename)
+    if (not isinstance(filename, str) or filename.startswith((".", "-"))
+            or filename != filename.strip() or re.search(r"[/\x00-\x1f\x7f-\x9f]", filename)):
+        return False
+    try:
+        return 1 <= len(filename.encode("utf-8")) <= 255
+    except UnicodeEncodeError:
+        return False
 
 
 _PROGRAM_READ_LIMIT = 1024 * 1024

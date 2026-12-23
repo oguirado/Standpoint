@@ -2,8 +2,8 @@
 //! browser instance. Decisions never contain an endpoint, method or script.
 use crate::{
     Fault, Result,
-    action::{PointerAction, mono_ns},
-    authority::{Gesture, browser_click_focus_deadline, child_deadline},
+    action::{Hold, PointerAction, mono_ns},
+    authority::{Gesture, REPAINT, browser_click_focus_deadline, child_deadline},
     profile::{FRESH_BROWSER_BACKGROUNDING, FreshRenderer},
     require,
     run_reactor::{AppLiveness, HoverQualifier, Input, InputTransport, Stamp, StepWindow},
@@ -397,17 +397,20 @@ fn timed_out(fault: &Fault) -> bool {
     fault.code == "child_deadline" || fault.code == "cdp_read_failed" && fault.detail == "timeout"
 }
 
-// Repeatable reads and page setup that every full document sample redoes.
+// Repeatable reads and setup, including the optional network request watch.
 fn resumable(method: &str) -> bool {
     matches!(
         method,
         "Accessibility.getFullAXTree"
             | "Accessibility.getPartialAXTree"
             | "Browser.getWindowForTarget"
+            | "DOM.describeNode"
             | "DOM.getNodeForLocation"
             | "DOM.resolveNode"
             | "DOMSnapshot.captureSnapshot"
             | "Emulation.setFocusEmulationEnabled"
+            | "Network.disable"
+            | "Network.enable"
             | "Page.createIsolatedWorld"
             | "Page.getFrameTree"
             | "Page.getLayoutMetrics"
@@ -669,6 +672,9 @@ struct Clicked {
     named: Vec<String>,
     /// Links that the page clicked at another time, and when.
     other: Vec<(String, u64)>,
+    /// One of the named links saves a file. No navigation announces it.
+    #[serde(default)]
+    saves: bool,
 }
 
 #[derive(Default)]
@@ -919,13 +925,17 @@ impl Downloads {
         })
     }
 
-    /// An answer to the last input is still on its way.
-    fn awaited(&self, clicked: &Clicked) -> bool {
+    /// A document or a tab that the last input asked for is still on its way.
+    fn asked(&self) -> bool {
         self.asks
             .iter()
             .any(|ask| ask.frame.is_some() && !ask.ended)
             || self.popups.iter().any(|(_, shown)| !shown)
-            || !clicked.named.is_empty()
+    }
+
+    /// An answer to the last input is still on its way.
+    fn awaited(&self, clicked: &Clicked) -> bool {
+        self.asked() || !clicked.named.is_empty()
     }
 
     /// The bytes of the finished files.
@@ -1024,8 +1034,14 @@ struct Port {
     dialog_serial: u64,
     dialog: Option<JavaScriptDialog>,
     downloads: Downloads,
+    /// The requests under way that the page made since an input that can ask for a
+    /// document. `None` while nobody counts them.
+    requests: Option<HashSet<String>>,
     owned_world: Option<OwnedWorld>,
     world_revision: u64,
+    // The page has shown an inner frame since its last full sample. One can
+    // cover a control or hold the focus, so input takes one more look.
+    framed: bool,
     view: PageView,
     // The `(world_revision, context)` on which a positive paint barrier was
     // witnessed. Clearing the barrier does not prove the pixels painted.
@@ -1057,12 +1073,21 @@ struct PageView {
     scroll: [f64; 2],
     /// Read with every document check.
     live: [f64; 2],
+    /// The page has another zoom than 100 %, so its boxes are no pixels of the window.
+    zoomed: bool,
 }
 
 impl PageView {
     fn held(&self) -> bool {
         (0..2).all(|i| (self.scroll[i] - self.live[i]).abs() < 0.5)
     }
+}
+
+/// A loading page can send any number of these. Only the clock bounds them.
+fn network_event(message: &Value) -> bool {
+    message["method"]
+        .as_str()
+        .is_some_and(|method| method.starts_with("Network."))
 }
 
 fn page_scroll(status: &Value) -> [f64; 2] {
@@ -1732,8 +1757,10 @@ impl Port {
             dialog_serial: 0,
             dialog: None,
             downloads: Downloads::default(),
+            requests: None,
             owned_world: None,
             world_revision: 0,
+            framed: false,
             view: PageView::default(),
             paint_barrier_world: None,
             canvas_paint_world: None,
@@ -1813,6 +1840,7 @@ impl Port {
 
     fn bind_target(&mut self, target: &str, root_only: bool) -> Result<()> {
         self.dialog = None;
+        self.requests = None;
         self.clear_owned_world();
         self.session = Some(self.attach_page(target)?);
         let res = self.call("Target.getTargetInfo", json!({}))?;
@@ -1875,13 +1903,12 @@ impl Port {
 
     // The setup is reusable only on this live attachment. Document trees,
     // visibility, fields and pixels are still read by their normal brackets.
-    fn owned_world(&mut self, target: &str, root: &Document, single_frame: bool) -> Result<i64> {
+    fn owned_world(&mut self, target: &str, root: &Document) -> Result<i64> {
         let session = self
             .session
             .as_deref()
             .ok_or_else(|| Fault::refuse("stale_target"))?;
-        if single_frame
-            && let Some(world) = &self.owned_world
+        if let Some(world) = &self.owned_world
             && world.session == session
             && world.target == target
             && world.root == *root
@@ -1901,7 +1928,7 @@ impl Port {
             .filter(|id| *id > 0)
             .ok_or_else(invalid_cdp_reply)?;
         require(self.generation == root.generation, "rotated_document")?;
-        if single_frame && self.world_revision == revision {
+        if self.world_revision == revision {
             self.owned_world = Some(OwnedWorld {
                 session,
                 target: target.to_owned(),
@@ -2113,7 +2140,9 @@ impl Port {
                 };
                 let reply: Value = serde_json::from_str(&message)?;
                 let interrupted = self.consume_interrupted(&reply)?;
-                count += u32::from(!matches!(interrupted, Some(InterruptedReply::Gpu)));
+                count += u32::from(
+                    !matches!(interrupted, Some(InterruptedReply::Gpu)) && !network_event(&reply),
+                );
                 if reply.get("id").is_none() {
                     self.receive_event(field(&reply, "/method")?, &reply)?;
                 } else {
@@ -2190,6 +2219,25 @@ impl Port {
         }
     }
 
+    /// Whether a frame event of this page is about one of its inner frames.
+    /// Those come, load and go while the page stays the same.
+    fn inner_frame_event(&self, event: &str, params: &Value) -> bool {
+        let frame = match event {
+            // A new main frame has another ID and no parent.
+            "Page.frameNavigated" if params["frame"]["parentId"].is_string() => {
+                &params["frame"]["id"]
+            }
+            "Page.frameAttached"
+            | "Page.frameDetached"
+            | "Page.frameStartedLoading"
+            | "Page.navigatedWithinDocument" => &params["frameId"],
+            _ => return false,
+        };
+        self.root_frame
+            .as_deref()
+            .is_some_and(|root| frame.as_str().is_some_and(|frame| frame != root))
+    }
+
     fn receive_event(&mut self, event: &str, res: &Value) -> Result<Option<JavaScriptDialog>> {
         if let Some(watch) = &mut self.lifecycle {
             watch.event(res);
@@ -2205,6 +2253,7 @@ impl Port {
         if event == "Target.detachedFromTarget" && res.get("sessionId").is_none() {
             let id = res["params"]["sessionId"].as_str();
             if id.is_none_or(|id| Some(id) == self.session.as_deref()) {
+                self.requests = None;
                 require(self.owned && id.is_some(), "attachment_lost")?;
                 self.session = None;
                 self.root_frame = None;
@@ -2219,7 +2268,29 @@ impl Port {
             && res["sessionId"].as_str() == self.session.as_deref()
         {
             self.downloads.page_event(event, &res["params"]);
+            if let Some(requests) = &mut self.requests {
+                let params = &res["params"];
+                let id = params["requestId"].as_str().unwrap_or_default();
+                match event {
+                    // What a script can wait for before it moves the page on.
+                    "Network.requestWillBeSent"
+                        if matches!(
+                            params["type"].as_str(),
+                            Some("Document" | "Fetch" | "XHR")
+                        ) =>
+                    {
+                        requests.insert(id.to_owned());
+                    }
+                    "Network.loadingFinished" | "Network.loadingFailed" => {
+                        requests.remove(id);
+                    }
+                    _ => {}
+                }
+            }
+            let inner = self.inner_frame_event(event, &res["params"]);
+            self.framed |= inner;
             match event {
+                _ if inner => {}
                 "Page.frameNavigated"
                 | "Page.navigatedWithinDocument"
                 | "Page.frameAttached"
@@ -2474,7 +2545,7 @@ impl Port {
             if matches!(interrupted, Some(InterruptedReply::Gpu)) {
                 continue;
             }
-            count += 1;
+            count += usize::from(!network_event(&reply));
             if reply.get("id").is_none() {
                 self.receive_event(field(&reply, "/method")?, &reply)?;
                 let interruption = if self.session.as_deref() != Some(session) {
@@ -2580,7 +2651,7 @@ impl Port {
                 if matches!(interrupted, Some(InterruptedReply::Gpu)) {
                     continue;
                 }
-                count += 1;
+                count += usize::from(!network_event(&reply));
                 if reply.get("id").is_none() {
                     self.receive_event(field(&reply, "/method")?, &reply)?;
                 } else {
@@ -2678,7 +2749,7 @@ impl Port {
             if matches!(interrupted, Some(InterruptedReply::Gpu)) {
                 continue;
             }
-            count += 1;
+            count += usize::from(!network_event(&res));
             if res.get("id").is_none() {
                 let event = field(&res, "/method")?;
                 if event == "Target.detachedFromTarget" && res.get("sessionId").is_none() {
@@ -3147,13 +3218,16 @@ fn canonical_navigation_url(url: &str) -> String {
     url.to_owned()
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(crate) struct OwnedDocument {
     target: String,
     window: i64,
     context: String,
     root: Document,
     frames: Value,
+    framed: bool,
+    // The tab and history commands proved before this sample.
+    moves: u64,
     world: i64,
     visibility: u64,
     pub(crate) tab_selected: bool,
@@ -3175,9 +3249,99 @@ pub(crate) struct TabOffer {
     navigate: bool,
 }
 
+/// Whether the page lists an inner frame. Chrome lists a frame of another site
+/// as a target of its own instead.
+fn framed(frames: &Value) -> bool {
+    frames["frameTree"].get("childFrames").is_some()
+}
+
+fn remote_frame(row: &Value) -> bool {
+    row["type"] == "iframe"
+}
+
+/// Whether a node that Chrome described shows another page.
+fn embeds(node: &Value) -> bool {
+    node["nodeName"].as_str().is_some_and(|name| {
+        ["iframe", "frame", "object", "embed", "fencedframe"]
+            .iter()
+            .any(|embed| name.eq_ignore_ascii_case(embed))
+    })
+}
+
+/// Levels read below a focused host. A shadow host adds four levels of JSON for
+/// one of the tree, and a reply may nest 128.
+const HOST_DEPTH: i64 = 24;
+
+/// Whether a described node holds a frame, or can hold one below the cut.
+fn holds_frame(node: &Value) -> bool {
+    embeds(node)
+        || node.get("children").is_none() && node["childNodeCount"].as_u64() > Some(0)
+        || ["children", "shadowRoots"]
+            .iter()
+            .filter_map(|part| node[part].as_array())
+            .flatten()
+            .any(holds_frame)
+}
+
+/// Where a hold puts the pointer: its start, the corners of its way, and a step
+/// each 8 ms between them, which is how `x11::HoldInput` sends it.
+fn hold_places(hold: &Hold, start: Option<(u16, u16)>) -> Vec<(i32, i32)> {
+    let path = hold.path.iter().map(|point| (point.x, point.y));
+    let path = start.into_iter().chain(path);
+    let mut way: Vec<(f64, f64)> = path.map(|(x, y)| (x.into(), y.into())).collect();
+    if let (Some(by), Some(&(x, y))) = (hold.by, way.last()) {
+        way.push((x + f64::from(by.dx), y + f64::from(by.dy)));
+    }
+    let long = |leg: &[(f64, f64)]| (leg[1].0 - leg[0].0).hypot(leg[1].1 - leg[0].1);
+    let steps = hold.by.and_then(|by| by.ms).unwrap_or(hold.ms).div_ceil(8);
+    let step = way.windows(2).map(long).sum::<f64>() / f64::from(steps);
+    let mut places = way.clone();
+    let mut next = step;
+    for leg in way.windows(2) {
+        let long = long(leg);
+        while next < long {
+            let part = |from: f64, to: f64| from + (to - from) * next / long;
+            places.push((part(leg[0].0, leg[1].0), part(leg[0].1, leg[1].1)));
+            next += step;
+        }
+        next -= long;
+    }
+    let whole = |(x, y): (f64, f64)| (x.round() as i32, y.round() as i32);
+    let mut places: Vec<_> = places.into_iter().map(whole).collect();
+    places.sort_unstable();
+    places.dedup();
+    places
+}
+
+/// The main page alone is the identity: its tab, main frame, load and address.
+/// Inner frames come, load and go. A load of theirs adds an entry to the
+/// history of the page, which counts only while the page has no frame.
+impl PartialEq for OwnedDocument {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_page(other)
+            && self.root == other.root
+            && (self.framed || other.framed || self.same_history(other))
+            && self.moves == other.moves
+            && self.frames["frameTree"]["frame"] == other.frames["frameTree"]["frame"]
+            && (self.world, self.visibility, self.tab_selected)
+                == (other.world, other.visibility, other.tab_selected)
+    }
+}
+
 impl OwnedDocument {
     pub(crate) fn handoff_eligible(&self) -> bool {
-        self.world > 0 && self.tab_selected && self.frames["frameTree"].get("childFrames").is_none()
+        self.world > 0 && self.tab_selected
+    }
+
+    fn same_history(&self, other: &Self) -> bool {
+        self.history_entry == other.history_entry
+            && self.history_back == other.history_back
+            && self.history_forward == other.history_forward
+    }
+
+    /// Whether this is still the document of another reading, whatever URL its script shows.
+    pub(crate) fn same_loader(&self, other: &Self) -> bool {
+        self.same_page(other) && self.root.loader == other.root.loader
     }
 
     fn same_page(&self, other: &Self) -> bool {
@@ -3502,6 +3666,10 @@ impl BrowserField {
 
     fn multiline(&self) -> bool {
         self.text_receiver() == Some("multiline")
+    }
+
+    pub(crate) fn rich_editor(&self) -> bool {
+        self.node.kind == BrowserControl::Rich
     }
 
     pub(crate) fn edit_key(&self, keysym: &str) -> bool {
@@ -4206,6 +4374,9 @@ trait EditSurface: Copy {
         admit: impl FnOnce() -> Result<()>,
     ) -> Result<x11::HoverMotion>;
     fn check_document(self, port: &mut ProfilePort, doc: &OwnedDocument) -> Result<()>;
+    fn clipboard_key(self, _paste: bool, _attempted: &mut bool) -> Result<()> {
+        Err(unsupported_capability())
+    }
     fn guard(
         self,
         field: &BrowserField,
@@ -4265,6 +4436,24 @@ impl EditSurface for OwnedSurface<'_> {
 
     fn check_document(self, port: &mut ProfilePort, doc: &OwnedDocument) -> Result<()> {
         port.check_owned_document(self.0, self.1, self.2, doc)
+    }
+
+    fn clipboard_key(self, paste: bool, attempted: &mut bool) -> Result<()> {
+        let (_, x, w) = self;
+        x11::grabbed(x, || {
+            require(
+                x11::browser_surface(x, w)?.is_empty(),
+                "unproved_browser_popup",
+            )?;
+            let vacant = x11::clipboard_vacant(x, |x, owner| browser_clipboard_owner(x, w, owner))?;
+            require(!paste || !vacant, "clipboard_source_unproved")?;
+            let stroke = x11::chord(x, &[0xffe3, if paste { 0x76 } else { 0x63 }])?;
+            crate::ipc::proposal_input(|| {
+                crate::authority::authority_live()?;
+                *attempted = true;
+                x11::deliver(x, &[stroke])
+            })
+        })
     }
 
     fn guard(
@@ -4348,6 +4537,93 @@ impl EditSurface for OwnedSurface<'_> {
     fn successor(self, port: &mut ProfilePort, doc: &OwnedDocument) -> Result<OwnedDocument> {
         port.navigation_successor(self.0, self.1, self.2, doc)
     }
+}
+
+pub(crate) fn browser_clipboard_owner(x: &x11::X, w: &x11::Witness, owner: u32) -> Result<bool> {
+    Ok(x11::client_pid(x, owner)? == Some(w.pid) && x11::start(w.pid)? == w.start_time)
+}
+
+/// Read Chrome's own UTF-8 selection up to the bound of its UTF-16 field witness.
+pub(crate) fn browser_clipboard_text(x: &x11::X, w: &x11::Witness) -> Result<Option<String>> {
+    let unproved = "clipboard_source_unproved";
+    let clipboard = x.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+    let utf8 = x.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+    // Bind the owner and send the conversion on one grab, then let Chrome answer.
+    let mut requestor = None;
+    let selection = x11::grabbed(x, || {
+        let owner = x.get_selection_owner(clipboard)?.reply()?.owner;
+        if owner == x11rb::NONE {
+            return Ok(None);
+        }
+        require(
+            browser_clipboard_owner(x, w, owner)?,
+            "foreign_clipboard_owner",
+        )?;
+        let window = x.generate_id().map_err(Fault::runtime)?;
+        x.create_window(
+            0,
+            window,
+            x11::root(x),
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new(),
+        )?
+        .check()?;
+        requestor = Some(window);
+        x.convert_selection(window, clipboard, utf8, utf8, x11rb::CURRENT_TIME)?
+            .check()?;
+        Ok(Some((owner, window)))
+    });
+    let read = selection.and_then(|selection| {
+        let Some((owner, window)) = selection else {
+            return Ok(None);
+        };
+        let until = Instant::now() + Duration::from_millis(450);
+        loop {
+            match x.poll_for_event()? {
+                Some(Event::SelectionNotify(reply)) if reply.requestor == window => {
+                    require(
+                        reply.selection == clipboard
+                            && reply.target == utf8
+                            && reply.property == utf8,
+                        unproved,
+                    )?;
+                    break;
+                }
+                _ if crate::authority::retry_poll(until) => {}
+                _ => {
+                    crate::authority::authority_live()?;
+                    return Err(Fault::refuse(unproved));
+                }
+            }
+        }
+        let text = x
+            .get_property(true, window, utf8, utf8, 0, FIELD_UNITS as u32)?
+            .reply()?;
+        Ok(Some((owner, text)))
+    });
+    let cleanup = requestor.map_or(Ok(()), |window| -> Result<()> {
+        x.destroy_window(window)?.check()?;
+        Ok(())
+    });
+    let read = read?;
+    cleanup?;
+    let Some((owner, text)) = read else {
+        return Ok(None);
+    };
+    require(
+        x.get_selection_owner(clipboard)?.reply()?.owner == owner,
+        "clipboard_owner_changed",
+    )?;
+    require(text.type_ == utf8 && text.bytes_after == 0, unproved)?;
+    String::from_utf8(text.value)
+        .map(Some)
+        .map_err(|_| Fault::refuse(unproved))
 }
 
 fn guard_owned(
@@ -5001,6 +5277,7 @@ enum BrowserRasterEffect {
     Menu {
         before: Vec<[i64; 4]>,
         region: [i64; 4],
+        changed: std::cell::Cell<bool>,
         exposed: std::cell::Cell<bool>,
     },
     Scroll {
@@ -5221,6 +5498,14 @@ impl BrowserRasterReadback {
             BrowserRasterEffect::Text(field, ..) => Some(field),
             _ => None,
         }
+    }
+
+    pub(crate) fn navigates(&self) -> bool {
+        matches!(self.effect, BrowserRasterEffect::Navigation)
+    }
+
+    pub(crate) fn publishes_state(&self) -> bool {
+        matches!(self.effect, BrowserRasterEffect::Control { .. })
     }
 
     pub(crate) fn text_value_sha256(&self) -> Option<String> {
@@ -5622,6 +5907,7 @@ pub(crate) struct ProfilePort {
     lifecycle_events: bool,
     pending_doc: Option<(OwnedDocument, Option<u64>)>,
     clipboard: Option<(OwnedDocument, u64, String)>,
+    rich_copy: Option<(OwnedDocument, String, String)>,
     edit: Option<BrowserEdit>,
     tab_view: Vec<Value>,
     tab_destinations: Vec<(String, String)>,
@@ -5637,6 +5923,13 @@ pub(crate) struct ProfilePort {
     /// Session and world where an insertion guard may still be listening.
     armed_insert: Option<(String, i64)>,
     wait: Option<page_wait::Baseline>,
+    /// The last frame tree of the page. The view of the same page can be older.
+    frames: Value,
+    moves: u64,
+    /// Where the pixel step of a Run will land: its points, and whether it has
+    /// keys for the focus. Until it is sent, every check of the page keeps it
+    /// out of frames.
+    run_step: Option<(Vec<(i32, i32)>, bool)>,
 }
 
 impl HoverQualifier for ProfilePort {
@@ -5911,6 +6204,7 @@ impl ProfilePort {
             lifecycle_events: false,
             pending_doc: None,
             clipboard: None,
+            rich_copy: None,
             edit: None,
             tab_view: Vec::new(),
             tab_destinations: Vec::new(),
@@ -5925,6 +6219,9 @@ impl ProfilePort {
             published: None,
             armed_insert: None,
             wait: None,
+            frames: Value::Null,
+            moves: 0,
+            run_step: None,
         }
     }
     pub(crate) fn invalidate(&mut self) {
@@ -6042,12 +6339,8 @@ impl ProfilePort {
             && self.owned_domains_ready
             && self.port.session.is_some()
         {
-            let (frames, root) = self.owned_root()?;
-            let world = self.port.owned_world(
-                target,
-                &root,
-                frames["frameTree"].get("childFrames").is_none(),
-            )?;
+            let (_, root) = self.owned_root()?;
+            let world = self.port.owned_world(target, &root)?;
             let evaluation = self.port.call(
                 "Runtime.evaluate",
                 json!({"contextId":world,"expression":"document.visibilityState",
@@ -6125,6 +6418,7 @@ impl ProfilePort {
         let rows = list["targetInfos"]
             .as_array()
             .ok_or_else(|| Fault::refuse("invalid_target_list"))?;
+        self.port.framed = rows.iter().any(remote_frame);
         let tabs = self.port.tabs.as_mut().expect("owned tab inventory");
         let window = tabs.window;
         tabs.targets
@@ -6410,7 +6704,35 @@ impl ProfilePort {
     }
 
     pub(crate) fn arm_downloads(&mut self, doc: &OwnedDocument) {
+        self.end_requests();
         self.port.downloads.arm(doc);
+    }
+
+    /// Count the requests that the page makes from now on.
+    pub(crate) fn watch_requests(&mut self) {
+        let counted = self.port.call("Network.enable", json!({})).is_ok();
+        self.port.requests = counted.then(HashSet::new);
+    }
+
+    pub(crate) fn end_requests(&mut self) {
+        if self.port.requests.take().is_some()
+            && self.port.valid
+            && self.port.session.is_some()
+            && self.port.dialog.is_none()
+        {
+            // The input's transport deadline may have expired. Keep cleanup inside
+            // the enclosing authority and Run budgets with its own transport cap.
+            let end = Instant::now() + Duration::from_millis(150);
+            let _ = self.bounded(end, |this| this.port.call("Network.disable", json!({})));
+        }
+    }
+
+    /// Whether the browser knows of an answer to the last input that is still on its way:
+    /// a document, a tab, a file, or a request whose reply can bring one.
+    pub(crate) fn input_awaited(&mut self) -> bool {
+        self.port.downloads.asked()
+            || self.port.requests.as_ref().is_some_and(|r| !r.is_empty())
+            || self.clicked().is_some_and(|clicked| clicked.saves)
     }
 
     /// The last input opened a tab, and this browser still answers.
@@ -6652,6 +6974,8 @@ impl ProfilePort {
             window,
             context: context.to_owned(),
             frames: json!({"frameTree":{"frame":{"id":frame,"url":url,"urlFragment":fragment}}}),
+            framed: self.port.framed,
+            moves: self.moves,
             root: Document {
                 generation: dialog.generation,
                 frame,
@@ -6680,7 +7004,9 @@ impl ProfilePort {
                 .as_ref()
                 .is_some_and(|(pending, serial)| pending == doc && *serial == Some(dialog.serial))
         } else {
-            frame_matches(&doc.frames["frameTree"], frame, &dialog.url)
+            [&doc.frames, &self.frames]
+                .into_iter()
+                .any(|frames| frame_matches(&frames["frameTree"], frame, &dialog.url))
         };
         require(
             self.port.session.is_some()
@@ -6707,6 +7033,8 @@ impl ProfilePort {
         surface: OwnedSurface<'_>,
         previous: Option<&OwnedDocument>,
     ) -> Result<OwnedDocument> {
+        // A pixel step takes its next frame only after it was sent.
+        self.run_step = None;
         if self.port.dialog.is_none() {
             match self.owned_document(surface.0, surface.1, surface.2) {
                 Err(error) if error.code == "js_dialog_open" => {}
@@ -6774,6 +7102,7 @@ impl ProfilePort {
         let mut readiness = PaintReadiness::default();
         let Some(world) = self.port.owned_world.as_ref().filter(|world| {
             doc.handoff_eligible()
+                && !framed(&doc.frames)
                 && http_navigation_url(&doc.root.url)
                 && self.port.session.as_ref() == Some(&world.session)
                 && world.context == doc.world
@@ -6992,6 +7321,15 @@ impl ProfilePort {
         w: &x11::Witness,
         document: &OwnedDocument,
     ) -> Result<()> {
+        self.live_document((p, x, w), document)?;
+        self.refuse_frame_step(document, w)
+    }
+
+    fn live_document(
+        &mut self,
+        (p, x, w): OwnedSurface<'_>,
+        document: &OwnedDocument,
+    ) -> Result<OwnedDocument> {
         let current = if self.can_fuse(document) {
             p.recheck()?;
             p.confirm(x, w, true)?;
@@ -7006,11 +7344,13 @@ impl ProfilePort {
                 .is_none_or(|tabs| tabs.contains(&document.target)),
             "stale_target",
         )?;
-        require(&current? == document, "rotated_document")
+        let current = current?;
+        require(current == *document, "rotated_document")?;
+        Ok(current)
     }
 
     // The full join is still authoritative for discovery, tab changes,
-    // subframes, pending births and attachment/world setup.
+    // pending births and attachment/world setup.
     fn can_fuse(&self, doc: &OwnedDocument) -> bool {
         !self.external
             && self.port.owned
@@ -7156,12 +7496,14 @@ impl ProfilePort {
         };
         let context = field(&contexts, "/defaultBrowserContextId")?;
         require(context == doc.context, "window_profile_unproved")?;
+        let infos = list(&targets, "targetInfos")?;
+        self.port.framed |= framed(&frames) || infos.iter().any(remote_frame);
+        self.frames.clone_from(&frames);
         let tabs = self
             .port
             .tabs
             .as_ref()
             .ok_or_else(|| Fault::refuse("stale_target"))?;
-        let infos = list(&targets, "targetInfos")?;
         let mut pages = infos.iter().filter(|row| row["targetId"] == doc.target);
         let page = pages.next().ok_or_else(|| Fault::refuse("stale_target"))?;
         require(
@@ -7174,7 +7516,7 @@ impl ProfilePort {
         require(window == tabs.window, "stale_target")?;
         let root = self
             .port
-            .document_from(&frames, true, self.port.root_frame.as_deref())?;
+            .document_from(&frames, false, self.port.root_frame.as_deref())?;
         let url = checked_frame_url(page, &root, &frames, self.local_document.as_ref())?;
         require(status["url"] == url, "rotated_document")?;
         let (history_entry, history_back, history_forward) =
@@ -7191,6 +7533,8 @@ impl ProfilePort {
             context: context.to_owned(),
             root,
             frames,
+            framed: self.port.framed,
+            moves: self.moves,
             world: world.context,
             visibility,
             tab_selected: tabs.targets[0].selected,
@@ -7204,6 +7548,8 @@ impl ProfilePort {
     fn owned_root(&mut self) -> Result<(Value, Document)> {
         let frames = self.port.read_query(ReadQuery::Frames)?;
         let root = self.port.document_from(&frames, false, None)?;
+        self.port.framed |= framed(&frames);
+        self.frames.clone_from(&frames);
         self.port.root_frame = Some(root.frame.clone());
         Ok((frames, root))
     }
@@ -7310,11 +7656,7 @@ impl ProfilePort {
         }
         let (frames, root) = self.owned_root()?;
         let frame_url = checked_frame_url(&page, &root, &frames, self.local_document.as_ref())?;
-        let world = self.port.owned_world(
-            target,
-            &root,
-            frames["frameTree"].get("childFrames").is_none(),
-        )?;
+        let world = self.port.owned_world(target, &root)?;
         let status = self.port.evaluate_in(
             world,
             &r#"(() => {
@@ -7328,17 +7670,20 @@ impl ProfilePort {
                         addEventListener("click", event => {
                             const link = event.composedPath().find(node => node.localName === "a" && typeof node.href === "string" && node.href);
                             if (event.isTrusted) {
-                                const own = last = {event, start: Date.now(), end: 0, href: link && cut(link.href)};
+                                const own = last = {event, start: Date.now(), end: 0, href: link && cut(link.href),
+                                    saves: !!link?.hasAttribute("download")};
                                 setTimeout(() => { own.end = Date.now(); });
                             } else if (link) {
-                                links.push({url: cut(link.href), at: Date.now(), cause: last?.event.eventPhase ? last : null});
+                                links.push({url: cut(link.href), at: Date.now(), cause: last?.event.eventPhase ? last : null,
+                                    event, saves: link.hasAttribute("download")});
                                 links.splice(0, links.length - 32);
                             }
                         }, true);
                         const clicked = () => last && {
                             start: last.start, end: last.end || Date.now(),
                             named: [last.href, ...links.filter(link => link.cause === last).map(link => link.url)].filter(Boolean),
-                            other: links.filter(link => !link.cause).map(link => [link.url, link.at])};
+                            other: links.filter(link => !link.cause).map(link => [link.url, link.at]),
+                            saves: [last, ...links.filter(link => link.cause === last)].some(link => link.saves && !link.event.defaultPrevented)};
                         Object.defineProperty(globalThis, key, {value: Object.assign(() => epoch, {context: $context, clicked})});
                     }
                     return {visible: document.visibilityState === "visible", epoch: globalThis[key](),
@@ -7379,6 +7724,8 @@ impl ProfilePort {
             context: context.to_owned(),
             root,
             frames,
+            framed: self.port.framed,
+            moves: self.moves,
             world,
             visibility,
             tab_selected,
@@ -7446,7 +7793,11 @@ impl ProfilePort {
             "tab_url":offer.navigate,
             "tab_selected":doc.tab_selected,
         });
+        if doc.tab_selected && self.port.view.zoomed {
+            projection["page_zoom"] = json!(true);
+        }
         if doc.handoff_eligible()
+            && !framed(&doc.frames)
             && let Some((world, CanvasPaint::Watching(watch))) = &self.port.canvas_paint_world
             && *world == (self.port.world_revision, doc.world)
             && *watch.frame.lock().unwrap() == CanvasFrame::Unpainted
@@ -7479,7 +7830,9 @@ impl ProfilePort {
             },
             "unsupported_capability",
         )?;
-        self.check_owned_document(p, x, w, doc)?;
+        // The offer names history entries, and an inner frame can add one.
+        let live = self.live_document(surface, doc)?;
+        require(live.same_history(doc), "rotated_document")?;
         require(
             offer.destinations == self.tab_destinations
                 && self.port.tabs.as_ref().is_some_and(|tabs| {
@@ -7496,7 +7849,12 @@ impl ProfilePort {
                 "unproved_browser_popup",
             )
         })?;
-        self.dispatch_tab_input(doc, input, attempted, |this| this.owned_document(p, x, w))
+        let (effect, mut after) =
+            self.dispatch_tab_input(doc, input, attempted, |this| this.owned_document(p, x, w))?;
+        // Going back can move an inner frame alone. That is a new view too.
+        self.moves += 1;
+        after.moves = self.moves;
+        Ok((effect, after))
     }
 
     fn dispatch_tab_input(
@@ -7787,7 +8145,9 @@ impl ProfilePort {
         let reply = self
             .port
             .evaluate_in(doc.world, "[window.innerWidth, window.innerHeight]")?;
-        viewport_with_inner(w, &metrics, &reply["result"]["value"])
+        let view = viewport_with_inner(w, &metrics, &reply["result"]["value"]);
+        self.port.view.zoomed = matches!(&view, Err(e) if e.code == "page_zoom");
+        view
     }
 
     /// Resolve a published control in a fresh projection, as `current_control`
@@ -7812,6 +8172,7 @@ impl ProfilePort {
         };
         for _ in 1..REDRAWS {
             // Between two nodes of a redraw the control has none.
+            require(!self.port.view.zoomed, "page_zoom")?;
             if current_control(published, &current).is_ok()
                 || self.published.is_none()
                 || !self.detached(doc, published.node.backend)?
@@ -7820,6 +8181,7 @@ impl ProfilePort {
             }
             current = self.owned_fields(doc, w, frame_id, sequence)?;
         }
+        require(!self.port.view.zoomed, "page_zoom")?;
         current_control(published, &current).map(|(field, replaced)| {
             let redrawn = self.live_node(field.node.backend) != field.node.backend;
             (field.clone(), replaced || redrawn)
@@ -7932,6 +8294,7 @@ impl ProfilePort {
                     return Ok((vec![row], false));
                 }
                 Ok(None) => {}
+                Err(e) if e.code == "page_zoom" => {}
                 Err(e) if self.port.valid && e.code == "foreign_or_failed_reply" => {}
                 // The page drew the field again. The whole document tells which
                 // node now holds it, if any does.
@@ -8023,7 +8386,19 @@ impl ProfilePort {
             string(list(&dom, "strings")?, &dom["documents"][0]["frameId"])? == doc.root.frame,
             "foreign_frame",
         )?;
-        let view = self.owned_viewport(doc, w)?;
+        let view = match self.owned_viewport(doc, w) {
+            // A look lists nothing, and input at a position goes without a listed field.
+            Err(e) if e.code == "page_zoom" => {
+                return Ok(FieldProjection {
+                    fields: Vec::new(),
+                    scope: None,
+                    untold: None,
+                    torn: false,
+                    truncated: false,
+                });
+            }
+            view => view?,
+        };
         // The snapshot holds the boxes and the scroll of one moment.
         self.port.view.scroll = ["scrollOffsetX", "scrollOffsetY"]
             .map(|k| dom["documents"][0][k].as_f64().unwrap_or(0.0));
@@ -8066,6 +8441,9 @@ impl ProfilePort {
                     torn |= node.activation["kind"] == "detached";
                     if !safe_activation(&node.activation) {
                         continue;
+                    }
+                    if node.activation["kind"] == "form" {
+                        row["submits"] = json!(true);
                     }
                 } else if node.kind == BrowserControl::Select {
                     #[cfg(test)]
@@ -8201,6 +8579,7 @@ impl ProfilePort {
             return Ok(None);
         }
         let [ax, metrics, hit] = read?;
+        check_page_zoom(&metrics)?;
         require(hit["frameId"] == doc.root.frame, "foreign_frame")?;
         require(hit["backendNodeId"] == backend, "stale_browser_target")?;
         let [x, y] = issued.point;
@@ -8775,10 +9154,15 @@ impl ProfilePort {
             if (globalThis[key] && hits(this, x, y)) globalThis[key] = new WeakSet([this]);
             return globalThis[key]?.has(this) === true;
         }
-        const canvas = operation === "watch_canvas_double";
-        if (canvas || ["watch_effect", "watch_raster", "watch_double", "watch_run_state"].includes(operation)) {
-            if (canvas && !(this instanceof HTMLCanvasElement)) return false;
-            const double = canvas || operation === "watch_double";
+        const canvasOnly = operation === "watch_canvas_double";
+        const pressDouble = operation === "watch_press_double";
+        const press = pressDouble || operation === "watch_press";
+        const canvas = (canvasOnly || pressDouble) && this instanceof HTMLCanvasElement;
+        const right = operation === "watch_context";
+        if (canvasOnly && !canvas) return false;
+        if (canvas || press || right || ["watch_effect", "watch_raster", "watch_double", "watch_run_state"].includes(operation)) {
+            const double = canvas || pressDouble || operation === "watch_double";
+            const watchDown = right || press && !canvas;
             const runState = operation === "watch_run_state";
             const flags = ["aria-checked", "aria-pressed", "aria-selected", "aria-expanded"];
             const flagsPresent = flags.some(flag => this.hasAttribute(flag));
@@ -8818,7 +9202,7 @@ impl ProfilePort {
                 held:null, direct:false,
                 own() {
                     const {held} = this;
-                    if (double || runState || !this.clicked || !held) return false;
+                    if (double || right || press || runState || !this.clicked || !held) return false;
                     const now = state(current());
                     return !!now && held.state === armed && now !== held.state ||
                         !!popup && popups(popup).some(node => !held.popups.includes(node)) ||
@@ -8828,9 +9212,15 @@ impl ProfilePort {
             // Attribute only records delivered while the trusted click still
             // dispatches. Microtasks of each listener run before its phase ends,
             // even when a handler stops propagation; later tasks run after it.
+            let down, beforeColor, pressedColor;
             const observer = new MutationObserver(records => {
+                if (down?.eventPhase && records.some(record => record.target === this &&
+                    (record.attributeName === "style" || record.attributeName === "class"))) {
+                    const color = getComputedStyle(this).backgroundColor;
+                    if (color !== beforeColor) pressedColor = color;
+                }
                 if (watch.click?.eventPhase) {
-                    if (canvas) return;
+                    if (canvas || press) return;
                     const node = current();
                     if (runState) {
                         const next = state(node);
@@ -8839,6 +9229,19 @@ impl ProfilePort {
                             watch.changedState = next;
                             watch.changed = true;
                         }
+                        return;
+                    }
+                    if (right) {
+                        watch.changed ||= records.some(record => {
+                            const changed = record.addedNodes.length ? [...record.addedNodes] : [record.target];
+                            return changed.some(value => {
+                                const element = value instanceof Text ? value.parentElement : value;
+                                if (!(element instanceof Element) || !shown(element)) return false;
+                                const box = element.getBoundingClientRect(), near = this.getBoundingClientRect();
+                                return box.left < near.right && box.right > near.left &&
+                                    box.top < near.bottom && box.bottom > near.top;
+                            });
+                        });
                         return;
                     }
                     watch.changed ||= !double || !!node && shown(node) &&
@@ -8851,6 +9254,8 @@ impl ProfilePort {
             signal.addEventListener("abort", () => observer.disconnect());
             const own = event => {
                 if (!event.isTrusted) return false;
+                if (watchDown &&
+                    (event.button !== (right ? 2 : 0) || event.clientX !== x || event.clientY !== y)) return false;
                 const node = current();
                 return !!node && (event.composedPath().includes(node) || node.contains(event.target));
             };
@@ -8860,12 +9265,28 @@ impl ProfilePort {
                 watch.held = {state:state(current()), popups:popup ? popups(popup) : [], menu:!!menu && shown(menu)};
                 watch.pressed = true;
             }, {capture:true, signal});
-            addEventListener(double ? "dblclick" : "click", event => {
+            if (watchDown) {
+                addEventListener("mousedown", event => {
+                    if (!watch.pressed || !own(event)) return;
+                    observer.takeRecords();
+                    beforeColor = getComputedStyle(this).backgroundColor;
+                    down = event;
+                }, {capture:true, signal});
+                watch.pressPaint = () => pressedColor !== undefined && shown(this) &&
+                    getComputedStyle(this).backgroundColor === pressedColor;
+            }
+            addEventListener(double ? "dblclick" : right ? "contextmenu" : "click", event => {
                 if (!watch.pressed || watch.clicked || !own(event)) return;
                 observer.takeRecords();
                 if (runState) watch.clickState = state(current());
                 watch.click = event;
                 watch.clicked = true;
+            }, {capture:true, signal});
+            if (right) addEventListener("beforetoggle", event => {
+                if (watch.click?.eventPhase && event.isTrusted && event.newState === "open" &&
+                    event.target instanceof HTMLElement && event.target.hasAttribute("popover")) {
+                    watch.contextPopover = event.target;
+                }
             }, {capture:true, signal});
             if (canvas) {
                 // A canvas can repaint beyond the requested crop. Sample its own
@@ -8903,7 +9324,7 @@ impl ProfilePort {
             let foreign;
             const guarded = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
             if (double) guarded.push("dblclick");
-            for (const type of runState ? [] : guarded)
+            for (const type of runState || watchDown ? [] : guarded)
                 addEventListener(type, event => {
                     if (!event.isTrusted) return;
                     if (type === "pointerdown" && foreign === undefined) foreign =
@@ -9889,6 +10310,128 @@ impl ProfilePort {
         })
     }
 
+    const IN_FRAME: &str = concat!(
+        "(point => {",
+        composed!(),
+        r#"
+        let node = point ? at(document, ...point) : document.activeElement;
+        while (!point && node?.shadowRoot?.activeElement) node = node.shadowRoot.activeElement;
+        return /^(iframe|frame|object|embed|fencedframe)$/.test(node?.localName);
+    })"#
+    );
+
+    /// The last look on a page that shows frames. The proof of the control is
+    /// some reads old, and a frame that came since would take the press at its
+    /// point or, without a point, the keys that go to the focus. `field` is the
+    /// one that those keys are for.
+    fn outside_frames(
+        &mut self,
+        doc: &OwnedDocument,
+        point: Option<[i64; 2]>,
+        field: Option<&BrowserField>,
+    ) -> Result<()> {
+        if !self.port.framed {
+            return Ok(());
+        }
+        self.outside_closed_frames(doc, point, field)?;
+        let look = format!("{}({})", Self::IN_FRAME, json!(point));
+        let inside = self.port.evaluate_in(doc.world, &look)?;
+        require(inside["result"]["value"] == false, "foreign_frame")
+    }
+
+    /// The script of the page sees a frame in a closed shadow root only as the
+    /// host of that root. Chrome itself names what the point hits, and what the
+    /// root of the focused host holds.
+    fn outside_closed_frames(
+        &mut self,
+        doc: &OwnedDocument,
+        point: Option<[i64; 2]>,
+        field: Option<&BrowserField>,
+    ) -> Result<()> {
+        let describe = |this: &mut Self, mut node: Value, depth: i64| {
+            node["depth"] = json!(depth);
+            node["pierce"] = json!(true);
+            this.port.call("DOM.describeNode", node)
+        };
+        if let Some(point) = point {
+            let hit = self.port.read_query(ReadQuery::Hit(point))?;
+            require(hit["frameId"] == doc.root.frame, "foreign_frame")?;
+            // A frame of another site answers with its element in this page.
+            let node = describe(self, json!({"backendNodeId":hit["backendNodeId"]}), 0)?;
+            return require(!embeds(&node["node"]), "foreign_frame");
+        }
+        let active = self.port.call(
+            "Runtime.evaluate",
+            json!({"contextId":doc.world,"objectGroup":"standpoint-owned-control","expression":
+                "(() => { let node = document.activeElement;
+                    while (node?.shadowRoot?.activeElement) node = node.shadowRoot.activeElement;
+                    return node; })()"}),
+        )?;
+        let Some(id) = active["result"]["objectId"].as_str() else {
+            return Ok(());
+        };
+        let inside = (|| {
+            let mut below = |depth| {
+                let host = describe(self, json!({"objectId":id}), depth)?;
+                let roots = host["node"]["shadowRoots"].as_array().into_iter().flatten();
+                let closed = roots.filter(|root| root["shadowRootType"] == "closed");
+                Ok::<_, Fault>(closed.cloned().collect::<Vec<_>>())
+            };
+            // Most hosts stop here. Only a closed root is read any deeper.
+            Ok(!below(0)?.is_empty() && below(HOST_DEPTH)?.iter().any(holds_frame))
+        })();
+        if !self.release_controls(inside)? {
+            return Ok(());
+        }
+        // A field can share its closed root with a frame. Then one has the focus.
+        let field = field
+            .map(|field| self.field_value(doc, field))
+            .transpose()?;
+        require(field.is_some_and(|field| field.focused), "foreign_frame")
+    }
+
+    /// A Run acts in the main page alone. A single action may still press the
+    /// pixels of a frame, so only a Run names its step here.
+    pub(crate) fn hold_to_main_page(&mut self, step: Option<&Gesture>) {
+        let at =
+            |points: &[(u16, u16)]| points.iter().map(|&(x, y)| (x.into(), y.into())).collect();
+        self.run_step = step.map(|gesture| match *gesture {
+            Gesture::Click(x, y) => (at(&[(x, y)]), false),
+            Gesture::Pointer(PointerAction::Drag(from, to)) => (at(&[from, to]), false),
+            Gesture::Pointer(action) => (at(&[action.destination()]), false),
+            Gesture::Hold(ref hold, start) => {
+                let mut taps = hold.taps.iter();
+                let keys = !hold.keys.is_empty() || taps.any(|tap| tap.key.is_some());
+                (hold_places(hold, start), keys)
+            }
+            _ => (Vec::new(), true),
+        });
+    }
+
+    fn refuse_frame_step(&mut self, doc: &OwnedDocument, w: &x11::Witness) -> Result<()> {
+        let Some((points, keys)) = self.run_step.clone().filter(|_| self.port.framed) else {
+            return Ok(());
+        };
+        if keys {
+            self.outside_frames(doc, None, None)?;
+        }
+        if points.is_empty() {
+            return Ok(());
+        }
+        let (vw, vh, left, top) = self.owned_viewport(doc, w)?;
+        for (x, y) in points {
+            // A turn stops the pointer at the edge of the screen.
+            let x = x.clamp(0, i32::from(w.width) - 1);
+            let y = y.clamp(0, i32::from(w.height) - 1);
+            let (x, y) = (f64::from(x) - left, f64::from(y) - top);
+            // No frame is outside the page, and Chrome names no node there.
+            if x >= 0.0 && y >= 0.0 && x < vw && y < vh {
+                self.outside_frames(doc, Some([x as i64, y as i64]), None)?;
+            }
+        }
+        Ok(())
+    }
+
     fn check_owned_text_frame(
         &mut self,
         doc: &OwnedDocument,
@@ -9977,6 +10520,67 @@ impl ProfilePort {
         Ok((moved || next != fields).then_some(next))
     }
 
+    fn refuse_zoomed_download(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        gesture: &Gesture,
+    ) -> Result<()> {
+        let points = match gesture {
+            Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) => {
+                Some(((*x, *y), None))
+            }
+            Gesture::Pointer(PointerAction::Drag(start, end)) => Some((*start, Some(*end))),
+            Gesture::Chord(keys) if matches!(keys.last(), Some(0xff0d | 0xff8d)) => None,
+            Gesture::VisualText(text) if text.contains('\n') => None,
+            _ => return Ok(()),
+        };
+        let (start, end) = points.map_or((None, None), |(start, end)| (Some(start), end));
+        // The live hit also covers descendants and links omitted from the AX inventory.
+        let expression = format!(
+            r#"((start, end) => {{
+                if (start === null && !document.hasFocus()) return false;
+                const getter = (type, key) => Object.getOwnPropertyDescriptor(type, key).get;
+                const shadow = getter(Element.prototype, "shadowRoot");
+                const slot = getter(Element.prototype, "assignedSlot");
+                const parent = getter(Node.prototype, "parentElement");
+                const host = getter(ShadowRoot.prototype, "host");
+                const up = node => {{
+                    const container = slot.call(node) || parent.call(node);
+                    if (container) return container;
+                    const root = Node.prototype.getRootNode.call(node);
+                    return root instanceof ShadowRoot ? host.call(root) : null;
+                }};
+                const anchorAt = point => {{
+                    // The page and the Chrome window share their lower edge.
+                    const local = point && [point[0] / devicePixelRatio,
+                        innerHeight - ({height} - point[1]) / devicePixelRatio];
+                    const pick = root => local === null ? root.activeElement : root.elementFromPoint(...local);
+                    let node = pick(document);
+                    for (let root; node && (root = shadow.call(node));) {{
+                        const inner = pick(root);
+                        if (!inner || inner === node) break;
+                        node = inner;
+                    }}
+                    for (; node; node = up(node)) {{
+                        if (Element.prototype.matches.call(node, "a[href][download]")) return node;
+                    }}
+                    return null;
+                }};
+                const anchor = anchorAt(start);
+                return anchor !== null && (end === null || anchor === anchorAt(end));
+            }})({}, {})"#,
+            json!(start),
+            json!(end),
+            height = w.height,
+        );
+        let reply = self.port.evaluate_in(doc.world, &expression)?;
+        let download = reply["result"]["value"]
+            .as_bool()
+            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+        require(!download, "download_unproved")
+    }
+
     fn prepare_raster_once(
         &mut self,
         doc: &OwnedDocument,
@@ -9986,20 +10590,11 @@ impl ProfilePort {
         gesture: &Gesture,
         region: (u16, u16, u16, u16),
     ) -> Result<Option<BrowserRasterReadback>> {
-        if matches!(gesture, Gesture::Pointer(PointerAction::RightClick(_))) {
-            let (_, _, left, top) = self.owned_viewport(doc, w)?;
-            let (x, y, width, height) = region;
-            let (x, y) = (i64::from(x) - left as i64, i64::from(y) - top as i64);
-            let region = [x, y, x + i64::from(width), y + i64::from(height)];
-            let before = self.visible_overlays(doc, region)?;
-            return Ok(Some(BrowserRasterReadback {
-                document: doc.clone(),
-                effect: BrowserRasterEffect::Menu {
-                    before,
-                    region,
-                    exposed: false.into(),
-                },
-            }));
+        let zoomed = self.port.view.zoomed;
+        if zoomed && matches!(gesture, Gesture::Pointer(PointerAction::Scroll(..))) {
+            // Scroll readback needs window pixels. Right-click readback checks
+            // the viewport when it arms after hover.
+            return Ok(None);
         }
         if matches!(gesture, Gesture::Chord(keys) if keys.as_slice() == [0xff1b])
             && self.has_dom_overlay(doc)?
@@ -10033,6 +10628,9 @@ impl ProfilePort {
                         dy,
                     },
                 }));
+        }
+        if zoomed {
+            self.refuse_zoomed_download(doc, w, gesture)?;
         }
         let matches_gesture = |field: &&BrowserField| match gesture {
             Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) => {
@@ -10308,11 +10906,12 @@ impl ProfilePort {
             .collect())
     }
 
-    pub(crate) fn arm_canvas_double(
+    pub(crate) fn arm_raster_press(
         &mut self,
         doc: &OwnedDocument,
         w: &x11::Witness,
         (x, y): (u16, u16),
+        watch: &str,
     ) -> Result<Option<BrowserRasterReadback>> {
         let (vw, vh, left, top) = self.owned_viewport(doc, w)?;
         let (x, y) = (f64::from(x) - left, f64::from(y) - top);
@@ -10327,7 +10926,7 @@ impl ProfilePort {
         else {
             return Ok(None);
         };
-        let watch = self.control_details(doc, backend, "watch_canvas_double", point);
+        let watch = self.control_details(doc, backend, watch, point);
         Ok(
             (self.release_controls(watch)? == true).then(|| BrowserRasterReadback {
                 document: doc.clone(),
@@ -10338,6 +10937,57 @@ impl ProfilePort {
                 },
             }),
         )
+    }
+
+    pub(crate) fn arm_context_menu(
+        &mut self,
+        doc: &OwnedDocument,
+        w: &x11::Witness,
+        point: (u16, u16),
+        region: (u16, u16, u16, u16),
+    ) -> Result<Option<BrowserRasterReadback>> {
+        let (vw, vh, left, top) = self.owned_viewport(doc, w)?;
+        let (x, y) = (f64::from(point.0) - left, f64::from(point.1) - top);
+        if !(0.0..vw).contains(&x) || !(0.0..vh).contains(&y) {
+            return Ok(None);
+        }
+        let point = [x as i64, y as i64];
+        let hit = self.port.read_query(ReadQuery::Hit(point))?;
+        let Some(backend) = hit["backendNodeId"]
+            .as_i64()
+            .filter(|_| hit["frameId"] == doc.root.frame)
+        else {
+            return Ok(None);
+        };
+        let (x, y, width, height) = region;
+        let (x, y) = (i64::from(x) - left as i64, i64::from(y) - top as i64);
+        let region = [x, y, x + i64::from(width), y + i64::from(height)];
+        let before = self.visible_overlays(doc, region)?;
+        let watch = self.control_details(doc, backend, "watch_context", point);
+        let armed = self.release_controls(watch)?;
+        Ok(
+            (armed == true || armed == "state").then(|| BrowserRasterReadback {
+                document: doc.clone(),
+                effect: BrowserRasterEffect::Menu {
+                    before,
+                    region,
+                    changed: false.into(),
+                    exposed: false.into(),
+                },
+            }),
+        )
+    }
+
+    fn read_control_effect(&mut self, doc: &OwnedDocument, run_state: bool) -> Result<bool> {
+        let read = format!("{READ_EFFECT}(false,{run_state})");
+        let read = self.port.evaluate_in(doc.world, &read)?;
+        Ok(matches!(
+            read["result"]["value"].as_array().map(Vec::as_slice),
+            Some(
+                [Value::Bool(true), Value::Bool(true), Value::Bool(true), ..,]
+                    | [Value::Bool(true), _, _, Value::Bool(true)]
+            )
+        ))
     }
 
     pub(crate) fn arm_run_state(
@@ -10366,6 +11016,8 @@ impl ProfilePort {
         after: &OwnedDocument,
         proof: &BrowserRasterReadback,
     ) -> Result<bool> {
+        // The input has left. What it opened may be a frame at the same point.
+        self.run_step = None;
         let before = &proof.document;
         if matches!(proof.effect, BrowserRasterEffect::Navigation) {
             return Ok(after.same_page(before)
@@ -10379,15 +11031,7 @@ impl ProfilePort {
         } = &proof.effect
         {
             if !proved.get() && after == before {
-                let read = format!("{READ_EFFECT}(false,{run_state})");
-                let read = self.port.evaluate_in(after.world, &read)?;
-                proved.set(matches!(
-                    read["result"]["value"].as_array().map(Vec::as_slice),
-                    Some(
-                        [Value::Bool(true), Value::Bool(true), Value::Bool(true), ..,]
-                            | [Value::Bool(true), _, _, Value::Bool(true)]
-                    )
-                ));
+                proved.set(self.read_control_effect(after, *run_state)?);
             }
             if proved.get() {
                 let (p, x, w) = surface;
@@ -10458,11 +11102,18 @@ impl ProfilePort {
             BrowserRasterEffect::Menu {
                 before,
                 region,
+                changed,
                 exposed,
-            } => self.visible_overlays(after, *region).map(|current| {
-                exposed.set(&current != before);
-                exposed.get() || current.is_empty()
-            }),
+            } => {
+                changed.set(changed.get() || self.read_control_effect(after, false)?);
+                if !changed.get() {
+                    return Ok(false);
+                }
+                self.visible_overlays(after, *region).map(|current| {
+                    exposed.set(current.iter().any(|rect| !before.contains(rect)));
+                    true
+                })
+            }
             BrowserRasterEffect::Dismiss => self.has_dom_overlay(after).map(|open| !open),
             BrowserRasterEffect::Scroll {
                 backend,
@@ -10508,17 +11159,36 @@ impl ProfilePort {
 
     pub(crate) fn clear_clipboard(&mut self) {
         self.clipboard = None;
+        self.rich_copy = None;
         self.edit = None;
+    }
+
+    /// Chrome's X11 plain-text flavor inserts extra line breaks around
+    /// paragraphs, while pasting its HTML flavor preserves the editor's lines.
+    pub(crate) fn confirm_copy(&mut self, text: String, rich: bool) -> bool {
+        let Some((document, _, selected)) = &self.clipboard else {
+            return false;
+        };
+        if *selected == text {
+            self.rich_copy = None;
+            return true;
+        }
+        if !rich
+            || !selected.split('\n').any(|line| !line.is_empty())
+            || !selected
+                .split('\n')
+                .filter(|line| !line.is_empty())
+                .eq(text.split('\n').filter(|line| !line.is_empty()))
+        {
+            return false;
+        }
+        self.rich_copy = Some((document.clone(), selected.clone(), text));
+        true
     }
 
     /// Hold `text` as a `copy` of this document at `generation` does.
     pub(crate) fn hold_clipboard(&mut self, doc: &OwnedDocument, generation: u64, text: String) {
         self.clipboard = Some((doc.clone(), generation, text));
-    }
-
-    pub(crate) fn held_clipboard(&self, doc: &OwnedDocument) -> Option<&str> {
-        let (owner, _, text) = self.clipboard.as_ref()?;
-        (owner == doc).then_some(text)
     }
 
     pub(crate) fn insert_raster_text(
@@ -10578,6 +11248,11 @@ impl ProfilePort {
                 }
                 ready => break ready?,
             }
+        }
+        if !guarded {
+            // The guard holds the focus of a rich editor. This one was read
+            // before the document, and a frame can have taken it since.
+            self.outside_frames(&proof.document, None, Some(field))?;
         }
         self.port
             .input_rpc("Input.insertText", json!({"text":text}), true, attempted)?;
@@ -11024,14 +11699,20 @@ impl ProfilePort {
         let mut key_readback = None;
         let insertion = match input {
             BrowserInput::Type { text, .. } => Some(text.clone()),
-            _ if paste => Some(
-                self.clipboard
+            _ if paste => {
+                let text = &self
+                    .clipboard
                     .as_ref()
                     .filter(|(owner, previous, _)| owner == doc && *previous < generation)
                     .ok_or_else(|| Fault::refuse("clipboard_source_unproved"))?
-                    .2
-                    .clone(),
-            ),
+                    .2;
+                let expected = self
+                    .rich_copy
+                    .as_ref()
+                    .filter(|(owner, _, native)| rich && owner == doc && native == text)
+                    .map_or(text, |(_, selected, _)| selected);
+                Some(expected.clone())
+            }
             _ => None,
         };
         let copied = if copy {
@@ -11149,6 +11830,7 @@ impl ProfilePort {
             let current = self.field_value(doc, field)?;
             require(Some(&current) == before.as_ref(), "stale_browser_target")?;
             surface.check_document(self, doc)?;
+            self.outside_frames(doc, None, Some(field))?;
             (surface.guard(field, input, true, pixels)?, false)
         } else if edit_key {
             let suggestion = self.field_suggestion(doc, field, before.as_ref())?;
@@ -11159,8 +11841,13 @@ impl ProfilePort {
         } else {
             (surface.guard(field, input, false, pixels)?, false)
         };
+        if clipboard.is_some() {
+            let result = surface.clipboard_key(paste, delivery.attempted);
+            self.port.unanswered = *delivery.attempted && result.is_err();
+            result?;
+            delivery.acknowledged = true;
+        }
         if let Some(text) = copied {
-            *delivery.attempted = true;
             let sha256 = crate::frame::digest(text.as_bytes());
             self.clipboard = Some((doc.clone(), generation, text));
             return Ok((
@@ -11203,11 +11890,15 @@ impl ProfilePort {
             } else {
                 None
             };
+            if before.is_none() && watch_effect.is_none() {
+                self.watch_requests();
+            }
             // Give the press/release exchange its own cap after target revalidation.
             self.owned_deadline();
             let script = watch_effect.is_some();
-            return self.with_lifecycle(watch, |this| {
+            let result = self.with_lifecycle(watch, |this| {
                 this.port.downloads.arm(doc);
+                this.outside_frames(doc, Some(field.point), None)?;
                 delivery.click(&mut this.port, field.point)?;
                 // Both mouse commands were acknowledged. Missing effect evidence must
                 // not erase known delivery or trigger a second dispatch.
@@ -11241,10 +11932,14 @@ impl ProfilePort {
                     result => result,
                 }
             });
+            self.end_requests();
+            return result;
         }
         if navigates {
-            return self.with_lifecycle(watch, |this| {
+            self.watch_requests();
+            let result = self.with_lifecycle(watch, |this| {
                 this.port.downloads.arm(doc);
+                this.outside_frames(doc, None, Some(field))?;
                 this.port
                     .dispatch_key(key.as_ref().expect("checked key"), delivery.attempted)?;
                 // As for a click, a missing successor keeps the known delivery.
@@ -11256,8 +11951,14 @@ impl ProfilePort {
                     result => result,
                 }
             });
+            self.end_requests();
+            return result;
         }
-        if let Some(text) = insertion.as_deref()
+        if !paste {
+            self.outside_frames(doc, None, Some(field))?;
+        }
+        if !paste
+            && let Some(text) = insertion.as_deref()
             && delivery.window.is_none()
             && (field.node.kind == BrowserControl::Rich || chunks(text).len() > 1)
         {
@@ -11283,20 +11984,19 @@ impl ProfilePort {
             if parked {
                 effect["pointer_park"] = json!(true);
             }
-            if paste {
-                effect["clipboard_sha256"] = json!(crate::frame::digest(text.as_bytes()));
-            }
             return Ok((effect, None));
         }
-        match input {
-            _ if insertion.is_some() => {
-                self.owned_deadline();
-                delivery.insert(&mut self.port, insertion.as_deref().unwrap())?;
+        if !paste {
+            match input {
+                BrowserInput::Type { text, .. } => {
+                    self.owned_deadline();
+                    delivery.insert(&mut self.port, text)?;
+                }
+                BrowserInput::Key { .. } => {
+                    delivery.key(&mut self.port, key.as_ref().expect("checked key"))?;
+                }
+                _ => unreachable!("checked browser input"),
             }
-            BrowserInput::Key { .. } => {
-                delivery.key(&mut self.port, key.as_ref().expect("checked key"))?;
-            }
-            _ => unreachable!("checked browser input"),
         }
         self.owned_deadline();
         let end = self
@@ -11675,6 +12375,9 @@ impl ProfilePort {
         let cutoff = self.service_deadline(Duration::from_secs(4));
         let end = cutoff - cutoff.saturating_duration_since(Instant::now()) / 4;
         let mut previous = None;
+        // A page that answers without a new document asks for none. It had its time once
+        // nothing has been on its way for as long as a page takes to paint.
+        let mut quiet = Instant::now();
         loop {
             require(Instant::now() < end, "unsettled_browser_input")?;
             // The click got a file. No document follows.
@@ -11689,6 +12392,10 @@ impl ProfilePort {
                         previous = Some(after);
                     } else {
                         previous = None;
+                        if self.port.requests.is_none() || self.input_awaited() {
+                            quiet = Instant::now();
+                        }
+                        require(quiet.elapsed() < REPAINT, "unsettled_browser_input")?;
                     }
                 }
                 Err(e)
@@ -11698,6 +12405,7 @@ impl ProfilePort {
                     ) =>
                 {
                     previous = None;
+                    quiet = Instant::now();
                 }
                 Err(e) => return Err(e),
             }
@@ -11861,12 +12569,13 @@ const READ_EFFECT: &str = r#"((finish, runState) => {
     if (!watch) return null;
     watch.since = watch.own() ? watch.since ?? performance.now() : null;
     const settled = watch.since !== null && (watch.direct || performance.now() - watch.since >= 150);
-    const changed = watch.changed && watch.accepts();
+    const pressed = watch.pressPaint?.() === true;
+    const changed = (pressed || watch.changed || watch.contextPopover?.matches(":popover-open") === true) && watch.accepts();
     if (finish || settled || watch.quiet && changed) {
         watch.abort.abort();
         delete globalThis[key];
     }
-    return [watch.clicked, watch.quiet, changed, settled];
+    return [watch.clicked || pressed, watch.quiet, changed, settled];
 })"#;
 
 const ACTIONS: [&str; 12] = [
@@ -12149,7 +12858,15 @@ fn element_row(n: &Value, id: &str, name: &str, bounds: [i64; 4], container: Val
            "container":container,"value_len":value_len})
 }
 
+fn check_page_zoom(metrics: &Value) -> Result<()> {
+    require(
+        metrics["cssVisualViewport"]["zoom"].as_f64().unwrap_or(1.0) == 1.0,
+        "page_zoom",
+    )
+}
+
 fn viewport(ww: f64, wh: f64, metrics: &Value, inner: Option<[f64; 2]>) -> Result<Viewport> {
+    check_page_zoom(metrics)?;
     let view = &metrics["cssVisualViewport"];
     let (vw, vh) = (
         finite(&view["clientWidth"])?,
@@ -13226,7 +13943,10 @@ mod raster_probe {
         fn neighbor(n: &HistoryNeighbor) -> (i64, &str) {
             (n.id, &n.url)
         }
-        require(profile.can_fuse(doc), "rotated_document")?;
+        require(
+            profile.can_fuse(doc) && !framed(&doc.frames),
+            "rotated_document",
+        )?;
         let session = profile
             .port
             .session
@@ -13821,7 +14541,7 @@ pub(crate) mod h1 {
             window: &'a StepWindow<'writer>,
         ) -> Result<Self> {
             window.check()?;
-            require(profile.can_fuse(doc), "rotated_document")?;
+            binding(profile, doc, witness)?;
             let revision = profile.port.world_revision;
             require(
                 profile.pending_hover.is_none() && profile.deferred_h1.is_none(),
@@ -13986,8 +14706,8 @@ pub(crate) mod page_wait {
         // The wait of a click that was never sent stays in front of the one it put aside.
         const held = token => [last, last?.aside].find(state => state?.token === token);
         const old = held(previous);
-        // Without a point, the caller named the container of the wait it continues.
-        const root = x === null ? old?.locate() :
+        // No point on a named pane means the caller continued an earlier wait.
+        const root = whole ? document.body : x === null ? old?.locate() :
             around(anchored ? up(anchor) : document.elementFromPoint(x, y));
         if (!root) return null;
         last?.stop();
@@ -14010,6 +14730,10 @@ pub(crate) mod page_wait {
         // took its place: the same ID or the same position among its peers.
         state.locate = () => {
             if (state.root.isConnected) return state.root;
+            if (whole) {
+                if (document.body) state.pin(document.body);
+                return document.body;
+            }
             let node = state.id ? document.getElementById(state.id) : null;
             if (node === null || label(node) !== state.label) {
                 let i = state.path.findIndex(step => step.parent.isConnected);
@@ -14032,8 +14756,8 @@ pub(crate) mod page_wait {
                 state.lost ??= now;
                 return;
             }
+            if (state.lost !== null) state.since = now;
             state.lost = null;
-            if (!text) return;
             const seen = root.innerText;
             state.sampled = performance.now();
             state.cost = state.sampled - now;
@@ -14042,7 +14766,8 @@ pub(crate) mod page_wait {
                 state.since = state.sampled;
             }
         };
-        state.held = () => state.lost === null && state.text !== state.base ? performance.now() - state.since : 0;
+        state.held = (now = performance.now()) =>
+            state.lost === null && state.text !== state.base ? now - state.since : 0;
         const changed = records => {
             const root = state.root;
             if (records && root.isConnected) {
@@ -14053,7 +14778,6 @@ pub(crate) mod page_wait {
             }
             state.revision++;
             if (!text) {
-                state.sample();
                 state.wake?.();
                 return;
             }
@@ -14070,8 +14794,13 @@ pub(crate) mod page_wait {
                 clearTimeout(state.timer);
                 state.wake = null;
                 if (!text || state.due || performance.now() - state.sampled > 10 * state.cost) state.sample();
-                resolve({revision: state.revision, held: state.held(), length: state.text?.length ?? 0,
-                         lost: state.lost === null ? 0 : Math.max(1, performance.now() - state.lost)});
+                const now = performance.now();
+                const busy = [...document.querySelectorAll('[aria-busy="true"],[role~="progressbar"],[role~="status"],progress')]
+                    .some(node => node.getClientRects().length > 0 &&
+                        node.checkVisibility({opacityProperty: true, visibilityProperty: true}));
+                resolve({revision: state.revision, held: state.held(now), length: state.text?.length ?? 0,
+                         quiet: now - state.since, busy,
+                         lost: state.lost === null ? 0 : Math.max(1, now - state.lost)});
             };
             if (!text && seen !== null && seen !== state.revision) return report();
             if (!text && seen !== null) state.wake = report;
@@ -14188,6 +14917,7 @@ pub(crate) mod page_wait {
         probed: Option<(u64, Instant)>,
         /// The slowest read of the matches so far.
         pub(crate) cost: Duration,
+        pub(crate) sample: Option<(u32, bool)>,
         candidate: Option<(Option<i64>, Instant)>,
     }
 
@@ -14354,7 +15084,7 @@ pub(crate) mod page_wait {
         pub(crate) fn begin_wait(
             &mut self,
             doc: &OwnedDocument,
-            anchor: &Anchor,
+            anchor: Option<&Anchor>,
             want: Want,
             control: u64,
             life: Duration,
@@ -14364,6 +15094,9 @@ pub(crate) mod page_wait {
             let mut previous = self.wait.take().filter(|old| {
                 old.control == control && (fresh || old.want == want) && old.document == doc.root
             });
+            if !fresh {
+                previous = previous.filter(|old| old.ids.is_empty() == anchor.is_none());
+            }
             if fresh {
                 self.wait = previous.take();
             }
@@ -14378,6 +15111,7 @@ pub(crate) mod page_wait {
                 reported: None,
                 probed: None,
                 cost: Duration::ZERO,
+                sample: None,
                 candidate: None,
             })
         }
@@ -14385,20 +15119,22 @@ pub(crate) mod page_wait {
         fn wait_baseline(
             &mut self,
             doc: &OwnedDocument,
-            anchor: &Anchor,
+            anchor: Option<&Anchor>,
             want: &Want,
             previous: Option<Baseline>,
             control: u64,
             life: Duration,
         ) -> Result<Baseline> {
             require(
-                anchor.control.is_some()
-                    || previous
-                        .as_ref()
-                        .is_some_and(|old| old.ids.contains(&anchor.id)),
+                anchor.is_none_or(|anchor| {
+                    anchor.control.is_some()
+                        || previous
+                            .as_ref()
+                            .is_some_and(|old| old.ids.contains(&anchor.id))
+                }),
                 "invalid_anchor",
             )?;
-            let issued = anchor.control.as_ref();
+            let issued = anchor.and_then(|anchor| anchor.control.as_ref());
             let node = match issued
                 .map(|at| self.port.resolve_node(at.backend, doc.world, GROUP))
                 .transpose()
@@ -14416,12 +15152,12 @@ pub(crate) mod page_wait {
                 "Runtime.callFunctionOn",
                 json!({"executionContextId":doc.world,"returnByValue":true,
                     "functionDeclaration":format!(
-                        "function (anchor, x, y, previous, aside, token, text, life) {{{CONTAINER}{BEGIN}}}"),
+                        "function (anchor, x, y, previous, aside, token, text, life, whole) {{{CONTAINER}{BEGIN}}}"),
                     "arguments":[node, {"value":point.map(|p| p[0])}, {"value":point.map(|p| p[1])},
                         {"value":previous.as_ref().map(|old| &old.token)},
                         {"value":self.wait.as_ref().map(|old| &old.token)}, {"value":token},
                         {"value":matches!(want, Want::TextStable { .. })},
-                        {"value":life.as_millis() as u64}]}),
+                        {"value":life.as_millis() as u64}, {"value":anchor.is_none()}]}),
             )?;
             self.wait_document(doc)?;
             let begun = &reply["result"]["value"];
@@ -14438,11 +15174,13 @@ pub(crate) mod page_wait {
                     "stale_browser_target",
                 )?;
             }
-            let mut ids = vec![anchor.id.clone()];
+            let mut ids: Vec<_> = anchor.map(|at| at.id.clone()).into_iter().collect();
             let known = match (want, previous) {
                 (_, Some(old)) if begun["resumed"] == true => {
-                    if old.ids[0] != anchor.id {
-                        ids.insert(0, old.ids[0].clone());
+                    if let Some(first) = old.ids.first()
+                        && ids.first() != Some(first)
+                    {
+                        ids.insert(0, first.clone());
                     }
                     old.known
                 }
@@ -14511,8 +15249,13 @@ pub(crate) mod page_wait {
             let revision = report["revision"].as_u64().ok_or_else(invalid_cdp_reply)?;
             at.reported = Some(revision);
             if lost > 0.0 {
+                at.sample = None;
                 return Ok(None);
             }
+            at.sample = Some((
+                finite(&report["quiet"])? as u32,
+                report["busy"].as_bool().ok_or_else(invalid_cdp_reply)?,
+            ));
             let Want::Appears { role, name } = at.want.clone() else {
                 return self.wait_text(doc, hold, &report);
             };
@@ -14552,16 +15295,18 @@ pub(crate) mod page_wait {
             }
             require(found.is_some(), "ambiguous_target")?;
             let (_, bounds) = new.remove(0);
-            let view = self.owned_viewport(doc, w)?;
-            let r#box = inward_box(finite_box(&bounds)?, view).and_then(|bounds| {
-                let [x, y, w, h] = bounds.map(|v| u32::try_from(v).ok());
-                Some(Rect {
-                    x: x?,
-                    y: y?,
-                    w: w?,
-                    h: h?,
-                })
-            });
+            let r#box = match self.owned_viewport(doc, w) {
+                Err(e) if e.code == "page_zoom" => None,
+                view => inward_box(finite_box(&bounds)?, view?).and_then(|bounds| {
+                    let [x, y, w, h] = bounds.map(|v| u32::try_from(v).ok());
+                    Some(Rect {
+                        x: x?,
+                        y: y?,
+                        w: w?,
+                        h: h?,
+                    })
+                }),
+            };
             Ok(Some(Matched::Appears { role, name, r#box }))
         }
 

@@ -162,6 +162,8 @@
       "pattern": "^[a-f0-9]{32}(?![\\s\\S])",
       "description": "Continue the compact targets of the issuing observation on the same live session binding."
     },
+    "McpObservationCursor": {"anyOf": [{"$ref": "#/$defs/ObservationCursor"},
+                                       {"type": "string", "pattern": "^p[a-z]{3}[0-9]+(?![\\s\\S])"}]},
     "Observe": {
       "type": "object",
       "additionalProperties": false,
@@ -739,9 +741,21 @@
         {
           "properties": {
             "stage": {"enum": ["browser_input", "browser_observe"]},
-            "covering": {"$ref": "#/$defs/BrowserCovering"}
+            "covering": {"$ref": "#/$defs/BrowserCovering"},
+            "position_hit": {
+              "description": "Named element at the last qualified pre-press hit of a delivered position gesture with unproved effect.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["role", "name"],
+              "properties": {
+                "role": {"type": "string", "minLength": 1},
+                "name": {"type": "string", "minLength": 1, "maxLength": 120}
+              }
+            }
           },
-          "not": {"required": ["next_action"]}
+          "not": {"required": ["next_action"]},
+          "if": {"required": ["position_hit"]},
+          "then": {"properties": {"stage": {"const": "browser_input"}}}
         },
         {
           "properties": {"stage": {"enum": [
@@ -825,6 +839,7 @@
         "status": {"enum": ["not_sent", "unknown", "delivered"]},
         "dispatch_count": {"enum": [null, 0, 1]},
         "native_terminal": {"enum": ["refused", "settled", "unknown", "unproved"]},
+        "keys_sent": {"$ref": "decision-v1.schema.json#/$defs/KeyCount"},
         "reason": {"$ref": "#/$defs/DiagnosticText"}
       },
       "allOf": [
@@ -845,6 +860,21 @@
       "properties": {
         "n": {"type": "integer", "minimum": 1, "maximum": 26},
         "kind": {"enum": ["click", "type", "key"]}
+      }
+    },
+    "DisplayOnlyResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id", "limitations", "image", "capabilities"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Id"},
+        "limitations": {"const": ["display_only"]},
+        "image": {"$ref": "observation-v1.schema.json#/$defs/Image", "required": ["mime_type"]},
+        "capabilities": {
+          "type": "object", "additionalProperties": false, "required": ["image", "input", "actions"],
+          "properties": {"image": {"const": true}, "input": {"const": false}, "actions": {"const": []}}
+        },
+        "next_action": {"$ref": "#/$defs/DiagnosticText"}
       }
     },
     "FailureResult": {
@@ -895,6 +925,8 @@
           "description": "Window or page areas that changed after a click or a pointer gesture. No proof that it caused them. repeats: the area also moves by itself.",
           "type": "array", "maxItems": 3, "items": {"type": "object", "required": ["x", "y", "w", "h", "after_ms"]}
         },
+        "scroll": {"description": "Distance scrolled and remaining room in the requested direction.",
+                   "$ref": "#/$defs/DiagnosticText"},
         "windows": {"type": "array", "items": {"type": "object"}}
       },
       "if": {"anyOf": [
@@ -929,9 +961,10 @@
         "op": {"type": "string", "minLength": 1},
         "ok": {"type": "boolean"},
         "code": {"type": "string", "minLength": 1},
-        "context": {"$ref": "#/$defs/OpaqueContext"},
+        "context": {"anyOf": [{"$ref": "#/$defs/OpaqueContext"},
+                               {"type": "string", "pattern": "^c[a-z]{3}[0-9]+(?![\\s\\S])"}]},
         "context_ttl_ms": {"type": "integer", "minimum": 0},
-        "next_cursor": {"$ref": "#/$defs/ObservationCursor"},
+        "next_cursor": {"$ref": "#/$defs/McpObservationCursor"},
         "retryable": {"type": "boolean"},
         "next_action": {"type": "string", "minLength": 1},
         "send_instead": {
@@ -986,6 +1019,15 @@
         }
       },
       "allOf": [
+        {
+          "if": {"properties": {"result": {
+            "required": ["limitations"], "properties": {"limitations": {"type": "array", "contains": {"const": "display_only"}}}
+          }}},
+          "then": {"properties": {
+            "op": {"const": "standpoint.observe"}, "ok": {"const": false}, "code": {"const": "STALE_FRAME"},
+            "result": {"$ref": "#/$defs/DisplayOnlyResult"}
+          }, "propertyNames": {"not": {"enum": ["context", "context_ttl_ms"]}}}
+        },
         {
           "if": {"required": ["next_cursor"]},
           "then": {"properties": {
@@ -1110,7 +1152,9 @@
         {"properties": {"code": {"const": "HOLD"}}}
       ]},
       "then": {
-        "properties": {"result": {"$ref": "#/$defs/FailureResult"}},
+        "properties": {"result": {"oneOf": [
+          {"$ref": "#/$defs/FailureResult"}, {"$ref": "#/$defs/DisplayOnlyResult"}
+        ]}},
         "allOf": [
           {
             "if": {"properties": {"op": {"enum": ["standpoint.wait_verify", "standpoint.wait.verify"]}}},

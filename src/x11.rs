@@ -29,7 +29,7 @@ use x11rb::{
     connection::{Connection, DiscardMode, RequestConnection, RequestKind, SequenceNumber},
     cookie::{Cookie, VoidCookie},
     errors::{ConnectionError, ReplyError},
-    protocol::{Event, res, xproto::*, xtest},
+    protocol::{Event, res, xkb, xproto::*, xtest},
     rust_connection::{DefaultStream, RustConnection},
 };
 use x11rb::{
@@ -1323,6 +1323,7 @@ fn pointer_probe(x: &X, id: u32) -> Result<([u16; 2], bool)> {
     let status = p.reply().map(|reply| reply.status);
     grab_probe(status, grab, x.ungrab_pointer(time)?)
 }
+#[derive(Clone)]
 pub struct Stroke {
     codes: Vec<u8>,
 }
@@ -1432,6 +1433,76 @@ fn keypad(sym: u32) -> Option<u32> {
     }
 }
 
+/// Core keymap columns can name a symbol that the active XKB group or key type would not send.
+fn check_symbol(x: &X, symbol: u32, key: u8, held: &[u8], capital: bool) -> Result<()> {
+    use xkb::ConnectionExt as _;
+    let unsupported = || Fault::refuse("unsupported_key");
+    require(
+        x.xkb_use_extension(1, 0)?.reply()?.supported,
+        "unsupported_key",
+    )?;
+    let device = xkb::ID::USE_CORE_KBD.into();
+    let map = x.xkb_get_map(
+        device,
+        xkb::MapPart::KEY_TYPES | xkb::MapPart::MODIFIER_MAP,
+        xkb::MapPart::KEY_SYMS,
+        0,
+        0,
+        key,
+        1,
+        0,
+        0,
+        0,
+        0,
+        xkb::VMod::default(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )?;
+    let state = x.xkb_get_state(device)?.reply()?;
+    let map = map.reply()?.map;
+    let modifiers = map.modmap_rtrn.ok_or_else(unsupported)?;
+    let mut added = ModMask::default();
+    for code in held {
+        added |= modifiers
+            .iter()
+            .find(|row| row.keycode == *code)
+            .ok_or_else(unsupported)?
+            .mods;
+    }
+    let group = usize::from(u8::from(state.group));
+    let keys = map
+        .syms_rtrn
+        .as_deref()
+        .and_then(|rows| rows.first())
+        .ok_or_else(unsupported)?;
+    require(
+        group < usize::from(keys.group_info & 0x0f),
+        "unsupported_key",
+    )?;
+    let types = map.types_rtrn.ok_or_else(unsupported)?;
+    let key_type = types
+        .get(usize::from(keys.kt_index[group]))
+        .ok_or_else(unsupported)?;
+    let mods = (state.lookup_mods | added) & key_type.mods_mask;
+    let level = key_type
+        .map
+        .iter()
+        .find(|entry| entry.active && entry.mods_mask == mods)
+        .map_or(0, |entry| usize::from(entry.level));
+    let width = usize::from(keys.width);
+    require(level < width, "unsupported_key")?;
+    let actual = keys.syms.get(group * width + level).copied();
+    require(
+        actual.is_some_and(|sym| sym == symbol || Some(sym) == keypad(symbol))
+            && (!capital || added.contains(ModMask::SHIFT) && !state.mods.contains(ModMask::LOCK)),
+        "unsupported_key",
+    )
+}
+
 /// One chord pressed in order and released in reverse, with the keys that reach its level.
 pub fn chord(x: &X, keysyms: &[u32]) -> Result<Stroke> {
     let find = keycode(x)?;
@@ -1444,7 +1515,15 @@ pub fn chord(x: &X, keysyms: &[u32]) -> Result<Stroke> {
             key = find(sym).or(key);
         }
         let (key, level) = key?;
-        for code in held(&find, level)?.into_iter().chain([key]) {
+        let held = held(&find, level)?;
+        let capital = (sym <= 0xff || sym >> 24 == 1)
+            && char::from_u32(sym & 0x00ff_ffff).is_some_and(char::is_uppercase);
+        if keysyms.len() == 1
+            && (capital || level > 0 || u8::try_from(sym).is_ok_and(|c| c.is_ascii_punctuation()))
+        {
+            check_symbol(x, sym, key, &held, capital)?;
+        }
+        for code in held.into_iter().chain([key]) {
             if !codes.contains(&code) {
                 codes.push(code);
             }

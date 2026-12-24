@@ -11,6 +11,8 @@ from pathlib import Path
 import re
 from unicodedata import normalize
 
+from standpoint.mcp_aliases import advertised_schema
+
 
 # A message says what is accepted in more words than the expected of its data.
 _PLAIN = {
@@ -139,7 +141,7 @@ RUN_INPUT = json.loads(r'''{
         "Relation":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","anchor","role","name"],"properties":{"kind":{"const":"child"},"anchor":{"$ref":"#/$defs/Anchor"},"role":{"$ref":"#/$defs/Token"},"name":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["kind","anchor"],"properties":{"kind":{"enum":["controlled_by","labelled_by","focus_successor"]},"anchor":{"$ref":"#/$defs/Anchor"}}}]},
         "Anchor":{"description":"An issued context ID or the index of an earlier successful step.","oneOf":[{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["step"],"properties":{"step":{"$ref":"#/$defs/Index"}}}]},
         "Index":{"type":"integer","minimum":0,"maximum":15},
-        "Expect":{"description":"Select the proof route. The server derives value and region evidence. Unsupported combinations fail with unsupported_expectation. delivery asks for no proof: it clicks a Browser button, link or other control that is not a text field, and the step is always UNPROVED. The Run stops there unless the step's wait_until, unmet before the click, is met after it in the same document.","oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["state","value","document","delivery"]}}},{"type":"object","additionalProperties":false,"required":["kind","box"],"properties":{"kind":{"const":"region"},"box":{"$ref":"#/$defs/Box"}}}]},
+        "Expect":{"description":"Select the proof route. The server derives value and region evidence. Unsupported action and proof combinations fail with unsupported_expectation. When a first Browser click on an issued control cannot use its requested state or document proof, the server uses the same checks as a click without expect and stops UNPROVED unless those checks prove the requested result. delivery asks for no proof: it clicks a Browser button, link or other control that is not a text field, and the step is always UNPROVED. The Run stops there unless the step's wait_until, unmet before the click, is met after it in the same document.","oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["state","value","document","delivery"]}}},{"type":"object","additionalProperties":false,"required":["kind","box"],"properties":{"kind":{"const":"region"},"box":{"$ref":"#/$defs/Box"}}}]},
         "Predicate":{"oneOf":[{"description":"Digest must have been issued for this box in the bound observation.","type":"object","additionalProperties":false,"required":["kind","box","sha256"],"properties":{"kind":{"const":"region"},"box":{"$ref":"#/$defs/Box"},"sha256":{"$ref":"#/$defs/Digest"}}},{"type":"object","additionalProperties":false,"required":["kind","target","property","equals"],"properties":{"kind":{"const":"node"},"target":{"$ref":"#/$defs/Locator"},"property":{"$ref":"#/$defs/Token"},"equals":{"type":["string","boolean"]}}},{"type":"object","additionalProperties":false,"required":["kind","target","exact"],"properties":{"kind":{"const":"text"},"target":{"$ref":"#/$defs/Locator"},"exact":{"type":"string"}}}]},
         "Digest":{"type":"string","pattern":"^[0-9a-f]{64}(?![\\s\\S])"},
         "WaitUntil":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"description":"Require an event after the watermark and a live non-event predicate.","type":"object","additionalProperties":false,"required":["kind","source","type","scope","state"],"properties":{"kind":{"const":"event"},"source":{"$ref":"#/$defs/Token"},"type":{"$ref":"#/$defs/Token"},"scope":{"$ref":"#/$defs/Token"},"state":{"$ref":"#/$defs/Predicate"}}}]},
@@ -148,7 +150,7 @@ RUN_INPUT = json.loads(r'''{
         "IssuedControl":{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}},
         "PageWaitTimeout":{"type":"integer","minimum":1,"maximum":50000,"description":"Only the final Browser page wait may exceed 15000 ms."},
         "Read":{"description":"Assert samples once. A successful wait or assert yields PASSED.","type":"object","additionalProperties":false,"required":["action","wait_until"],"properties":{"action":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["wait","assert"]}}},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/PageWait"}]},"timeout_ms":{"type":"integer","minimum":1}},"if":{"properties":{"wait_until":{"$ref":"#/$defs/PageWait"}}},"then":{"properties":{"action":{"properties":{"kind":{"const":"wait"}}},"timeout_ms":{"$ref":"#/$defs/PageWaitTimeout"}}},"else":{"properties":{"timeout_ms":{"$ref":"#/$defs/StepTimeout"}}},"allOf":[{"if":{"properties":{"timeout_ms":{"$ref":"#/$defs/StepTimeout"}}},"then":{"properties":{"wait_until":{"properties":{"for_ms":{"$ref":"#/$defs/StepTimeout"}}}}}}]},
-        "ShortStep":{"description":"Profile D MCP only. Supply an issued target to focus it before typing, or omit it to use the current text field.","oneOf":[{"type":"object","additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"const":"click"},"target":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"text":{"type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"target":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"type":"object","additionalProperties":false,"required":["kind","x","y","region"],"properties":{"kind":{"const":"click_at"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"}}},{"type":"object","additionalProperties":false,"required":["kind","x","y","region"],"properties":{"kind":{"const":"right_click"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"}}},{"type":"object","additionalProperties":false,"required":["kind","x","y","region","dx","dy"],"properties":{"kind":{"const":"scroll"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16}}},{"type":"object","additionalProperties":false,"required":["kind","text","region"],"properties":{"kind":{"const":"type_visible"},"text":{"type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"region":{"$ref":"#/$defs/Box"}}},{"type":"object","additionalProperties":false,"required":["kind","keysym","region"],"properties":{"kind":{"const":"key_visible"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"region":{"$ref":"#/$defs/Box"}}}]},
+        "ShortStep":{"description":"Profile D MCP only. A target can be an issued ID string or an id locator. Omit a type or key target to use the focused field. Short Browser type can focus a named field. Explicit expect and wait_until use the extended step semantics. If supplied, action must match the short action and target_id must match target.","oneOf":[{"type":"object","additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"const":"click"},"target":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}}]},"target_id":{"$ref":"#/$defs/Id"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"dependentRequired":{"target_id":["target"]},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"text":{"type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"target":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}}]},"target_id":{"$ref":"#/$defs/Id"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"dependentRequired":{"target_id":["target"]},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"count":{"type":"integer","minimum":1,"maximum":100},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"target":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}}]},"target_id":{"$ref":"#/$defs/Id"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"properties":{"keysym":{"pattern":"(?:^|\\+)[Tt][Aa][Bb]$"}}},"then":{"properties":{"count":{"maximum":1}}}},{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}],"dependentRequired":{"target_id":["target"]}},{"type":"object","additionalProperties":false,"required":["kind","x","y","region"],"properties":{"kind":{"const":"click_at"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","x","y","region"],"properties":{"kind":{"const":"right_click"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","x","y","region","dx","dy"],"properties":{"kind":{"const":"scroll"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","text","region"],"properties":{"kind":{"const":"type_visible"},"text":{"type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"region":{"$ref":"#/$defs/Box"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","keysym","region"],"properties":{"kind":{"const":"key_visible"},"count":{"type":"integer","minimum":1,"maximum":1},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"region":{"$ref":"#/$defs/Box"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]}]},
         "Skill":{"description":"Reserved for signed templates. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["id","sha256","params"],"properties":{"id":{"$ref":"#/$defs/Id"},"sha256":{"$ref":"#/$defs/Digest"},"params":{"type":"object","additionalProperties":false,"patternProperties":{"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])":{"type":["boolean","integer","string"]}}}}},
         "Chain":{"description":"Reserved for the predecessor run and expected prefix. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["run_id","verified_prefix"],"properties":{"run_id":{"$ref":"#/$defs/Id"},"verified_prefix":{"$ref":"#/$defs/Prefix"}}},
         "Prefix":{"type":"integer","minimum":0,"maximum":16},
@@ -169,6 +171,11 @@ class RunOperation:
     capabilities: dict
 
 
+def _run_schema_matches(pin):
+    schema = advertised_schema(RUN_TOOL, RUN_INPUT)
+    return sha256(_schema_key(schema).encode()).hexdigest() == pin
+
+
 def negotiated_run(witness, revision):
     """Join the installed map, peer branch and build before publishing the D variant."""
     from tools.check_pins import digest
@@ -185,7 +192,7 @@ def negotiated_run(witness, revision):
     if (not isinstance(variant, dict) or variant.get("profiles") != ["D"]
             or not isinstance(variant.get("description"), str) or not variant["description"]):
         return None
-    if sha256(_schema_key(RUN_INPUT).encode()).hexdigest() != variant.get("input_sha256"):
+    if not _run_schema_matches(variant.get("input_sha256")):
         return None
     caps = witness.get("capabilities")
     if not isinstance(caps, dict):
@@ -201,6 +208,48 @@ def negotiated_run(witness, revision):
             or any(type(ms) is not int or ms <= 0 for ms in rooms.values())):
         return None
     return RunOperation(variant["description"], RUN_INPUT, deepcopy(caps))
+
+
+def _run_step_fields(value, schema, path):
+    """Report unknown fields without taking step admission away from native."""
+    if "$ref" in schema:
+        schema = RUN_INPUT["$defs"][schema["$ref"].rsplit("/", 1)[-1]]
+    if isinstance(value, list) and "items" in schema:
+        for index, item in enumerate(value):
+            _run_step_fields(item, schema["items"], f"{path}/{index}")
+    if not isinstance(value, dict):
+        return
+    for part in schema.get("allOf", ()):
+        _run_step_fields(value, part, path)
+    properties = schema.get("properties")
+    if properties is None:
+        anchor = value.keys() & {"id", "step"}
+        for form in schema.get("oneOf", ()):
+            fields = form.get("properties", {})
+            if (not fields or value.get("kind") in _literal_values(fields.get("kind", {}))
+                    or anchor == fields.keys()):
+                _run_step_fields(value, form, path)
+        return
+    for key in value:
+        field = f"{path}/{key.replace('~', '~0').replace('/', '~1')}"
+        if key not in properties and schema.get("additionalProperties") is False:
+            raise InvalidRequest(-32602, field, "unknown_field", " | ".join(properties))
+        _run_step_fields(value[key], properties.get(key, {}), field)
+
+
+def _check_short_run_duplicates(step, path):
+    expect = step.get("expect")
+    if "region" in step and isinstance(expect, dict) and "box" in expect and expect["box"] != step["region"]:
+        raise InvalidRequest(-32602, path + "/expect/box", "contradictory_field",
+                             f"the same box as {path}/region")
+    kind = {"type_visible": "type", "key_visible": "key"}.get(step["kind"], step["kind"])
+    action = {"kind": kind} | {key: step[key] for key in ("text", "keysym", "dx", "dy") if key in step}
+    if "action" in step and step["action"] != action:
+        raise InvalidRequest(-32602, path + "/action", "contradictory_field", "the same action as the short step")
+    if "target_id" in step:
+        target = step.get("target")
+        if step["target_id"] != (target["id"] if isinstance(target, dict) else target):
+            raise InvalidRequest(-32602, path + "/target_id", "contradictory_field", "the same ID as target")
 
 
 def validate_run(params):
@@ -232,7 +281,29 @@ def validate_run(params):
                 path = f"/steps/{index}"
                 if form is None:
                     raise InvalidRequest(-32602, path + "/kind", "unsupported", "short Run action")
-                validate(step, _resolve_schema(form, "run", {"run": RUN_INPUT}), path)
+                count, keysym = step.get("count"), step.get("keysym")
+                if type(count) is int and 1 < count <= 100 and isinstance(keysym, str) and (
+                        step["kind"] == "key_visible"
+                        or step["kind"] == "key" and keysym.lower().split("+")[-1] == "tab"):
+                    validate_key_count(step, path)
+                    raise InvalidRequest(-32602, path + "/count", "standalone_key_count",
+                                         "send repeated key_visible or Tab with standpoint_propose")
+                if ("target" in form["properties"] and isinstance(target := step.get("target"), dict)
+                        and target.get("kind") != "id"):
+                    raise InvalidRequest(-32602, path + "/target", "invalid", "issued ID or id locator")
+                _run_step_fields(step, form, path)
+                # The native decoder checks predicate variants as it does for extended steps.
+                validate({key: value for key, value in step.items() if key != "wait_until"},
+                         _resolve_schema(form, "run", {"run": RUN_INPUT}), path)
+                _check_short_run_duplicates(step, path)
+                validate_key_count(step, path)
+            elif isinstance(step, dict):
+                path = f"/steps/{index}"
+                if isinstance(expect := step.get("expect"), dict) and expect.get("kind") in ("inferred", "inferred_region"):
+                    raise InvalidRequest(-32602, path + "/expect/kind", "unsupported_expectation",
+                                         "state | document | value | region | delivery")
+                if isinstance(action := step.get("action"), dict) and isinstance(name := action.get("kind"), str):
+                    _run_step_fields(step, definitions["Read" if name in {"wait", "assert"} else "Input"], path)
         params.setdefault("timeout_ms", properties["timeout_ms"]["default"])
 
 
@@ -624,7 +695,8 @@ def run_inputs(kinds, receipts, place, recover="Look first."):
         if isinstance(kind, str) and kind not in {"wait", "assert"}:
             # A step without a receipt can still be sent by a live Run.
             row = receipts[index] if index < len(receipts) else {}
-            (arrived if row.get("ack") is True else unsent if row.get("dispatch_count") == 0 else unknown).append(
+            (arrived if row.get("ack") is True or row.get("keys_sent", 0) > 0 and row.get("dispatch_count") == 0
+             else unsent if row.get("dispatch_count") == 0 else unknown).append(
                 f"{index} {kind}")
     parts = []
     if arrived:
@@ -960,10 +1032,12 @@ def _validate_arguments(context, args, *, mcp):
                 raise InvalidRequest(-32602, base + "/launch/argv/1", "invalid",
                                      "absolute gedit path with a valid document basename")
     if decision := args.get("decision"):
+        validate_key_count(decision["action"], "/action" if mcp else base + "/decision/action")
         if decision["observation"] != context["observation_id"]:
             raise InvalidRequest(-32602, base + "/decision/observation", "mismatch", "current observation ID",
                                  "observe_again")
-        if region := decision["expectation"]["region"]:
+        if (region := decision["expectation"]["region"]) and decision["action"]["kind"] not in (
+                "click_at", "double_click", "right_click", "drag", "hold", "scroll", "type_visible", "key_visible"):
             if region["x"] + region["w"] > 65535 or region["y"] + region["h"] > 65535:
                 raise InvalidRequest(-32602, base + "/decision/expectation/region", "out_of_bounds",
                                      "region within the coordinate limit")
@@ -990,6 +1064,18 @@ def clipboard_action(action):
     if kind == "key":
         return _CLIPBOARD_KEYS.get(chord(action))
     return kind if kind in CLIPBOARD_ACTIONS else None
+
+
+def validate_key_count(action, path):
+    if "count" in action:
+        held = action["keysym"].lower().split("+")
+        key = held.pop()
+        held = ["ctrl" if modifier == "control" else modifier for modifier in held]
+        if (key not in {"left", "right", "up", "down", "home", "end", "prior", "next", "pageup",
+                        "pagedown", "page_up", "page_down", "tab", "backspace", "delete"}
+                or not set(held) <= {"ctrl", "shift"} or len(held) != len(set(held))):
+            raise InvalidRequest(-32602, path + "/count", "unsupported_key_count",
+                                 "arrows, Home, End, Page Up, Page Down, Tab, BackSpace or Delete with Ctrl or Shift")
 
 
 def _minimal_decision(observation, action):
@@ -1087,6 +1173,7 @@ class OperationRegistry:
             if resolve_context is None:
                 raise InvalidRequest(-32602, "/context", "invalid_context", "live observation context", "observe_again")
             action = params["action"]
+            validate_key_count(action, "/action")
             if action["kind"] == "choose":
                 action = self.resolve_choice(params["context"], action, identity)
             flat = resolve_context(params["context"], action, identity)

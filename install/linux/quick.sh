@@ -128,11 +128,11 @@ transfer() {
         -w '%{http_code}' -o "$output" "$@" "$request"
 }
 fetch() {
-    if code=$(transfer "$1" "$2" 2>/dev/null); then
+    if code=$(transfer "$1" "$2" ${4:+--max-filesize "$4"} 2>/dev/null); then
         return 0
     else
         case $? in
-            7|28) if code=$(transfer "$1" "$2" --ipv4 2>/dev/null); then return 0; fi ;;
+            7|28) if code=$(transfer "$1" "$2" --ipv4 ${4:+--max-filesize "$4"} 2>/dev/null); then return 0; fi ;;
         esac
     fi
     if [ "$code" = 404 ]; then
@@ -243,7 +243,12 @@ print(f"{sys.version_info.minor}:{sys.abiflags}:{platform}")
             fi ;;
     esac
 done
-[ -n "$python" ] || fail "No installed CPython with venv support matches release $tag ($abi)."
+if [ -z "$python" ]; then
+    if jq -e '.dependencies_by_python == null' "$manifest" >/dev/null; then
+        fail "Release $tag requires CPython 3.12 (cp312) with venv support."
+    fi
+    fail "No installed CPython with venv support matches release $tag ($abi)."
+fi
 
 attestation_help=$(gh attestation verify --help 2>/dev/null || :)
 bundle=attestation-x86_64.jsonl
@@ -262,7 +267,36 @@ else
     say "Release attestation could not be checked. SHA256SUMS and the bootstrap artifact checks still apply."
 fi
 
-# Use the release's bootstrap source and let it fetch the pinned runtime and wheels.
+# Historical bootstraps need a wheelhouse when the manifest has only CPython 3.12 rows.
+set --
+if jq -e '.dependencies_by_python == null' "$manifest" >/dev/null; then
+    mkdir wheelhouse
+    jq -er '
+        .dependencies[] |
+        select(.filename | test("^[A-Za-z0-9][A-Za-z0-9_.-]*[.]whl$")) |
+        select(.row.sha256 | test("^[a-f0-9]{64}$")) |
+        select(.row.bytes > 0 and (.row.bytes | floor) == .row.bytes) |
+        select(.row.mode >= 0 and .row.mode <= 511 and (.row.mode | floor) == .row.mode) |
+        [.filename, .row.sha256, .row.bytes, .row.mode] | @tsv
+    ' "$manifest" > dependency-pins &&
+        [ "$(wc -l < dependency-pins)" -eq "$(jq '.dependencies | length' "$manifest")" ] ||
+        fail "Invalid CPython 3.12 dependency pins in $manifest."
+    while IFS="$(printf '\t')" read -r name digest bytes mode; do
+        package=${name%%-*}
+        first=${package%"${package#?}"}
+        path=wheelhouse/$name
+        [ "$((mode & 022))" -eq 0 ] || fail "Unsafe pinned dependency mode for $name."
+        fetch "https://files.pythonhosted.org/packages/cp312/$first/$package/$name" "$path" \
+            "Pinned dependency $name is unavailable." "$bytes"
+        [ "$(wc -c < "$path")" -eq "$bytes" ] &&
+            printf '%s  %s\n' "$digest" "$path" | sha256sum --check --strict --status ||
+            fail "Dependency verification failed for $name."
+        chmod "$(printf '%o' "$mode")" "$path"
+    done < dependency-pins
+    set -- --wheelhouse "$work/wheelhouse"
+fi
+
+# Use the release's bootstrap source for the pinned runtime.
 progress "$((total - 1))" "$total" source.tar.gz
 fetch "$github/archive/$revision.tar.gz" source.tar.gz "The release source archive is unavailable."
 download_installer "$total" "$total"
@@ -284,7 +318,7 @@ new_target=$target
 mv -- "$installer" "$target/standpoint-install"
 printf '%s\n' "$installer_pin" > "$target/installer.sha256"
 unset PIP_FIND_LINKS
-sh install/linux/install.sh bootstrap --release-tag "$tag" --revision "$revision" --prefix "$target/native" \
+sh install/linux/install.sh bootstrap "$@" --release-tag "$tag" --revision "$revision" --prefix "$target/native" \
     --json --python "$python" --manifest-sha256 "$manifest_pin" --installer-sha256 "$installer_pin" \
     > "$work/bootstrap.json"
 jq -e '{mcpServers: {standpoint: .client}} | select(.mcpServers.standpoint.command | type == "string")' \

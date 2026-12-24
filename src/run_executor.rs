@@ -619,7 +619,9 @@ impl SettlementScheduler for SerialScheduler<'_> {
             if success {
                 require(
                     (receipt.status == Passed) == step.is_read()
-                        && receipt.proved() != matches!(step.expect, Some(Expect::Delivery {}))
+                        && receipt.proved()
+                            != (matches!(step.expect, Some(Expect::Delivery {}))
+                                || receipt.reason == "caret_unchanged")
                         && out.last().is_none_or(|prior| {
                             prior.epoch[1] == receipt.epoch[0]
                                 && prior.sequence[1] <= receipt.sequence[0]
@@ -701,7 +703,9 @@ fn joined_stability_ms(proved_ns: u64) -> u32 {
 }
 
 fn reason(fault: &Fault) -> String {
-    if fault.code.len() <= 48 && crate::action::valid_id(&fault.code) {
+    if fault.code == "click_proof_unavailable" {
+        fault.detail.clone()
+    } else if fault.code.len() <= 48 && crate::action::valid_id(&fault.code) {
         fault.code.clone()
     } else {
         "native_failure".into()
@@ -764,9 +768,11 @@ fn reserve(r: &Receipt) -> Result<()> {
 /// area, and a letter can be a shortcut where no named field receives it.
 fn edits_text(step: &Step) -> bool {
     match (&step.action, &step.expect) {
-        (Command::Click {}, Some(Expect::State {}))
-        | (Command::Type { .. }, Some(Expect::Value {})) => true,
-        (Command::Key { keysym }, Some(Expect::State {})) => browser_edit_key(keysym),
+        (Command::Click {}, Some(Expect::State {} | Expect::Inferred {}))
+        | (Command::Type { .. }, Some(Expect::Value {} | Expect::Inferred {})) => true,
+        (Command::Key { keysym }, Some(Expect::State {} | Expect::Inferred {})) => {
+            browser_edit_key(keysym)
+        }
         _ => false,
     }
 }
@@ -793,6 +799,13 @@ enum Ready<'s> {
 impl GuiExecutor<'_, '_> {
     fn project(&self, index: u8, step: &Step) -> Result<Option<Step>> {
         use run_protocol::{Anchor, Locator, Relation};
+        if index == 0 && self.route == Route::Cdp && browser_document_click(step) {
+            // Ground an editable receiver by its hit and focus. The journal
+            // and effect check still use the caller's document expectation.
+            let mut local: Step = serde_json::from_slice(&serde_json::to_vec(step)?)?;
+            local.expect = Some(Expect::Inferred {});
+            return Ok(Some(local));
+        }
         if self.slots.len() == usize::from(index) {
             return Ok(None);
         }
@@ -877,9 +890,31 @@ impl GuiExecutor<'_, '_> {
             return Err(error);
         }
         let later = later && !step.is_read() && !matches!(step.action, Command::Scroll { .. });
-        require(!later || edits_text(step), "look_first")?;
+        let inferred_region = matches!(step.expect, Some(Expect::InferredRegion { .. }));
+        if let Some(Expect::InferredRegion { r#box: area }) = step.expect {
+            let previous = self
+                .slots
+                .last()
+                .map(|&i| &self.journal.plan().steps[usize::from(i)]);
+            require(
+                self.grounding.binding.program.is_some()
+                    && !matches!(&step.action, Command::Key { keysym } if !browser_edit_key(keysym))
+                    && previous.is_some_and(|p| {
+                        matches!((&p.action, &p.expect),
+                            (Command::ClickAt {}, Some(Expect::Region { r#box }))
+                            | (_, Some(Expect::InferredRegion { r#box })) if *r#box == area)
+                            && matches!((&p.target, &step.target),
+                            (Some(Locator::Point { x, y }), Some(Locator::Point { x: nx, y: ny }))
+                            if x == nx && y == ny)
+                    }),
+                "look_first",
+            )?;
+        }
+        require(!later || inferred_region || edits_text(step), "look_first")?;
         let run = &mut self.grounding;
-        if let Some(Expect::Region { r#box: area }) = step.expect {
+        if let Some(Expect::Region { r#box: area } | Expect::InferredRegion { r#box: area }) =
+            step.expect
+        {
             // Grounding may retire the publication. Freeze its no-input
             // history now, then bind it to the actual resolved box at input.
             let training = run
@@ -970,6 +1005,7 @@ impl StepExecutor for GuiExecutor<'_, '_> {
         let mut replacement = None;
         let mut raster = None;
         let mut handover = None;
+        let mut navigated = false;
         let tail = &self.journal.plan().steps[usize::from(index) + 1..];
         let last = tail.is_empty();
         let wait_only = !last && tail.iter().all(|s| matches!(s.action, Command::Wait {}));
@@ -997,7 +1033,10 @@ impl StepExecutor for GuiExecutor<'_, '_> {
         } else {
             Ok(None)
         };
-        let visual = matches!(step.expect, Some(Expect::Region { .. }));
+        let visual = matches!(
+            step.expect,
+            Some(Expect::Region { .. } | Expect::InferredRegion { .. })
+        );
         let region_read = matches!(ready, Ok(Ready::Region));
         let page_read = step.page_wait();
         let mut trace = StepTrace::new(
@@ -1040,6 +1079,7 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                     action.perform(run, step, ready?, keep_value)
                 });
                 if let Some(id) = action.document_frame.take() {
+                    navigated = true;
                     // A new document has no transferable old target set.
                     let b = &mut run.binding;
                     if b.grant.as_ref().is_some_and(|(issued, _)| id == *issued) {
@@ -1059,7 +1099,9 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                         replacement = value;
                         r.custody = Custody::Released;
                         (r.status, r.reason) = if r.delivered() {
-                            let reason = if wait_only && step.wait_until.is_none() {
+                            let reason = if r.reason == "caret_unchanged" {
+                                "caret_unchanged"
+                            } else if wait_only && step.wait_until.is_none() {
                                 "wait_only"
                             } else {
                                 "effect_unproved"
@@ -1067,6 +1109,12 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                             (Unproved, reason.into())
                         } else if step.is_read() {
                             (Passed, "verified".into())
+                        } else if matches!(step.expect, Some(Expect::Inferred {}))
+                            && matches!(&step.wait_until, Some(Predicate::Node {
+                                property, equals: PropertyValue::Flag(true), ..
+                            }) if property == "focused")
+                        {
+                            (Settled, "inferred_focus".into())
                         } else {
                             (Settled, "verified".into())
                         };
@@ -1133,8 +1181,23 @@ impl StepExecutor for GuiExecutor<'_, '_> {
         {
             self.raster.insert(index, evidence);
         }
-        if matches!(step.expect, Some(Expect::Document {})) && receipt.status == Settled {
-            self.stop = Some(Fault::refuse("rotated_document"));
+        if (navigated || matches!(step.expect, Some(Expect::Document {})))
+            && receipt.status == Settled
+        {
+            self.stop = Some(Fault::refuse(
+                if self
+                    .grounding
+                    .binding
+                    .owned_browser
+                    .as_ref()
+                    .and_then(|b| b.publication.as_ref())
+                    .is_some_and(|at| at.dialog.is_some())
+                {
+                    "js_dialog_open"
+                } else {
+                    "rotated_document"
+                },
+            ));
         } else if !region_read
             && receipt.goes_on()
             && !(page_suffix && receipt.reason == "wait_only")
@@ -2870,6 +2933,7 @@ impl Attempt<'_, '_> {
         let mut subject = None;
         let mut feedback = None;
         let mut signalled = false;
+        let mut dialog_frame = None;
         let proposal = r.proposal_id.clone();
         let proof = match ready {
             Ready::Region => {
@@ -3068,16 +3132,28 @@ impl Attempt<'_, '_> {
                         Ok(proof)
                     });
                 let (proof, local) = match (feedback, result) {
-                    // Grounding quite deliberately refuses to transfer any
-                    // target across a document change. Only a declared,
-                    // acknowledged navigation can take a *new* observation.
-                    (Some(Feedback::Navigation(nav)), Err(e))
-                        if e.code == "rotated_document"
-                            && matches!(step.expect, Some(Expect::Document {})) =>
-                    {
-                        let (proof, local) =
-                            nav.recapture(run.binding, window, &mut self.document_frame)?;
+                    // Only acknowledged navigation can rejoin a rotated document.
+                    (Some(Feedback::Navigation(nav)), Err(e)) if e.code == "rotated_document" => {
+                        let (proof, local) = nav
+                            .recapture(run.binding, window, &mut self.document_frame)
+                            .map_err(|error| {
+                                if matches!(step.expect, Some(Expect::State {})) {
+                                    unavailable_click_proof(r, step, "was delivered")
+                                } else {
+                                    error
+                                }
+                            })?;
                         (proof, Some(Feedback::Stable(local)))
+                    }
+                    (Some(Feedback::Dialog(dialog)), Ok(proof)) => {
+                        require(step.wait_until.is_none(), "js_dialog_open")?;
+                        dialog_frame = Some(dialog.recapture(
+                            run.binding,
+                            window,
+                            &proof,
+                            &mut self.document_frame,
+                        )?);
+                        (proof, Some(Feedback::Readback))
                     }
                     (_, Err(e)) => return Err(e),
                     (Some(Feedback::Navigation(_)), Ok(_)) => {
@@ -3085,7 +3161,7 @@ impl Attempt<'_, '_> {
                     }
                     (local, Ok(proof)) => (proof, local),
                 };
-                if !step.is_read() {
+                if !step.is_read() && proof["caret_unchanged"] != true {
                     let stability = match local {
                         Some(Feedback::Stable(local)) => {
                             local.join(run.binding, window)?;
@@ -3102,12 +3178,19 @@ impl Attempt<'_, '_> {
                         Some(Feedback::JoinedSince(proved_ns)) => {
                             trace.visible_sha256 =
                                 proof["visible_sha256"].as_str().map(str::to_owned);
+                            require(trace.visible_sha256.is_some(), "visible_effect_unproved")?;
                             joined_stability_ms(proved_ns)
                         }
+                        Some(Feedback::Readback) => 0,
                         _ => return Err(Fault::refuse("unjoined_effect")),
                     };
-                    require(trace.visible_sha256.is_some(), "visible_effect_unproved")?;
-                    r.stability_policy = Some("semantic-visible".into());
+                    r.stability_policy = Some(if trace.visible_sha256.is_none() {
+                        "semantic-readback".into()
+                    } else if proof["caret_readback"] == true {
+                        "semantic-caret".into()
+                    } else {
+                        "semantic-visible".into()
+                    });
                     r.stability_ms = Some(stability);
                 }
                 proof
@@ -3118,7 +3201,10 @@ impl Attempt<'_, '_> {
         b.holder.ai()?;
         b.refresh()?;
         require(!b.uncertain && b.activation.is_none(), "delivery_uncertain")?;
-        let frame = current(b)?;
+        let frame = match &dialog_frame {
+            Some(frame) => frame,
+            None => current(b)?,
+        };
         trace.successor_id = Some(frame.frame_id.clone());
         if !step.is_read() {
             require(
@@ -3129,6 +3215,29 @@ impl Attempt<'_, '_> {
                     && trace.frame_id.as_deref() != Some(&frame.frame_id),
                 "unjoined_effect",
             )?;
+            if proof["caret_unchanged"] == true {
+                require(step.wait_until.is_none(), "effect_unproved")?;
+                r.native_outcome = Some("delivered".into());
+                // The freshly joined field and focus are the continuation condition.
+                r.wait_outcome = Some("verified".into());
+                r.reason = "caret_unchanged".into();
+                return Ok(None);
+            }
+            if b.owned_browser.is_some() && matches!(step.action, Command::Click {}) {
+                let observed = match (&step.expect, proof["kind"].as_str()) {
+                    (Some(Expect::State {}), Some("document_changed")) => "changed the document",
+                    (Some(Expect::Document {}), Some("modal_opened")) => "opened a dialog",
+                    (Some(Expect::Document {}), Some("focused_control")) => "focused the control",
+                    (
+                        Some(Expect::Document {}),
+                        Some("dom_changed" | "visible_control_changed"),
+                    ) => "changed the control state",
+                    _ => "",
+                };
+                if !observed.is_empty() {
+                    return Err(unavailable_click_proof(r, step, observed));
+                }
+            }
             r.native_outcome = Some("verified".into());
         }
         trace.effect_ns = Some(mono_ns());
@@ -3188,10 +3297,19 @@ impl Attempt<'_, '_> {
         }
         window.check()?;
         b.refresh()?;
-        require(
-            Some(&current(b)?.frame_id) == trace.successor_id.as_ref(),
-            "stale_frame",
-        )?;
+        if dialog_frame.is_some() {
+            require(
+                b.grant.as_ref().is_some_and(|(id, epoch)| {
+                    Some(id) == trace.successor_id.as_ref() && *epoch == (b.geometry, b.control)
+                }),
+                "stale_frame",
+            )?;
+        } else {
+            require(
+                Some(&current(b)?.frame_id) == trace.successor_id.as_ref(),
+                "stale_frame",
+            )?;
+        }
         window.check()?;
         Ok(match subject {
             Some(Subject::Field { value, .. }) if keep_value => value,
@@ -3568,7 +3686,7 @@ impl Subject {
                 &b.w,
                 fields,
                 Some(fields),
-                &Gesture::VisualText(text.clone()),
+                (&Gesture::VisualText(text.clone()), 1),
                 rect(field_area(field)?)?,
             )?
             .ok_or_else(|| Fault::refuse("unsupported_expectation"))?;
@@ -4330,6 +4448,8 @@ enum Feedback {
     Stable(Visible),
     Navigation(Box<Navigation>),
     JoinedSince(u64),
+    Readback,
+    Dialog(Box<DialogEffect>),
     /// Acknowledged input that the caller asked for without proof.
     Delivered,
 }
@@ -4591,10 +4711,16 @@ impl Delivery<'_, '_> {
         let select = field.is_some_and(|field| field.row.get("select").is_some());
         let edit_key = matches!(&input, BrowserInput::Key { keysym, .. }
             if field.is_some_and(|field| field.edit_key(keysym)));
+        let editable_fallback = self.r.index == 0
+            && browser_document_click(step)
+            && field.is_some_and(BrowserField::editable);
+        let legacy_edit = (matches!(step.expect, Some(Expect::Inferred {})) || editable_fallback)
+            && field.is_some_and(|field| field.rich_editor() || field.text_receiver().is_none());
         if activation
             || select
+            || legacy_edit
             || matches!(input, BrowserInput::Key { .. }) && !edit_key
-            || matches!(step.expect, Some(Expect::Document {}))
+            || matches!(step.expect, Some(Expect::Document {})) && !editable_fallback
         {
             return self.browser_transition(step, input);
         }
@@ -4802,7 +4928,8 @@ impl Delivery<'_, '_> {
                 Command::Key { keysym } => {
                     let keys = key(keysym)?;
                     require(
-                        RasterEditable::has_key_readback(target, &keys),
+                        crate::action::caret_chord(&keys, false)
+                            || RasterEditable::has_key_readback(target, &keys),
                         "ax_effect_unavailable",
                     )?;
                     Gesture::Chord(keys)
@@ -4810,6 +4937,54 @@ impl Delivery<'_, '_> {
                 _ => return Err(Fault::refuse("unsupported_action")),
             };
             let baseline = self.send_program(step, &gesture, target, area)?;
+            if matches!(&gesture, Gesture::Chord(keys) if crate::action::caret_chord(keys, false)) {
+                let end = self
+                    .window
+                    .deadline()
+                    .min(Instant::now() + RASTER_STABILITY);
+                let (after, observed, unchanged) = loop {
+                    let after = editable(self.b, self.window)?;
+                    let observed = after.view("");
+                    require(
+                        before.focused
+                            && after.focused
+                            && before.object() == after.object()
+                            && view["text"] == observed["text"],
+                        "ax_editable_changed",
+                    )?;
+                    let unchanged = view["caret"] == observed["caret"]
+                        && view["selection"] == observed["selection"];
+                    if !unchanged || Instant::now() >= end {
+                        break (after, observed, unchanged);
+                    }
+                    retry_poll(end);
+                };
+                if let Gesture::Chord(keys) = &gesture
+                    && RasterEditable::has_key_readback(target, keys)
+                    && !(unchanged && matches!(keys.as_slice(), [0xff52 | 0xff54]))
+                {
+                    require(
+                        serde_json::from_value::<RasterEditable>(view.clone())?.matches_keys(
+                            &serde_json::from_value(observed.clone())?,
+                            keys,
+                            1,
+                        ),
+                        "ax_editable_changed",
+                    )?;
+                }
+                let proved_ns = mono_ns();
+                let pixels = capture(self.b, area)?;
+                require(
+                    editable(self.b, self.window)? == after,
+                    "ax_editable_changed",
+                )?;
+                return Ok((
+                    json!({"kind":"editable","caret_readback":true,
+                    "caret_unchanged":unchanged,"visible_sha256":frame::digest(&pixels),
+                    "value_sha256":frame::digest(&serde_json::to_vec(&observed)?)}),
+                    Feedback::JoinedSince(proved_ns),
+                ));
+            }
             let after = loop {
                 self.window.check()?;
                 let after = editable(self.b, self.window)?;
@@ -4845,15 +5020,31 @@ fn key(keysym: &str) -> Result<Vec<u32>> {
 pub(super) struct BrowserPress<'a, 'w> {
     window: &'a mut StepWindow<'w>,
     pub(super) kind: Input,
+    navigation_fallback: Option<&'a mut bool>,
     area: Rect,
     pressed: &'a mut Vec<u8>,
     moved: &'a mut bool,
     condition: Option<&'a Predicate>,
     pub(super) requested: bool,
+    pub(super) inferred: bool,
 }
 
 impl BrowserPress<'_, '_> {
     pub(super) fn check(&mut self) -> Result<()> {
+        if let Some(fallback) = &mut self.navigation_fallback
+            && !**fallback
+        {
+            match self.window.prepare_input(Input::Navigation).map(drop) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.code == "deadline" => {
+                    // Hover can use the navigation reserve. Keep the same
+                    // guarded press and select delivery before sending it.
+                    **fallback = true;
+                    self.requested = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         self.window.prepare_input(self.kind)?;
         Ok(())
     }
@@ -4896,6 +5087,49 @@ struct Navigation {
     cold: Vec<u8>,
     pressed: Vec<u8>,
     readback: BrowserRasterReadback,
+}
+
+struct DialogEffect {
+    session: String,
+    host: String,
+    document: String,
+}
+
+impl DialogEffect {
+    fn recapture(
+        self,
+        b: &mut Binding,
+        window: &StepWindow<'_>,
+        effect: &Value,
+        held: &mut Option<String>,
+    ) -> Result<Frame> {
+        window.check()?;
+        let (meta, pixels) = b.capture(&self.session, &self.host)?;
+        let frame: Frame = serde_json::from_value(meta)?;
+        *held = Some(frame.frame_id.clone());
+        frame.verify(&self.session, pixels.len())?;
+        let browser = b
+            .owned_browser
+            .as_mut()
+            .ok_or_else(|| Fault::refuse("stale_browser_target"))?;
+        let at = browser
+            .publication
+            .as_ref()
+            .filter(|at| Some(&at.frame) == held.as_ref() && at.document_id == self.document)
+            .ok_or_else(|| Fault::refuse("rotated_document"))?;
+        owned_cdp_deadline(&mut browser.port)?;
+        require(
+            at.dialog.is_some()
+                && browser
+                    .port
+                    .check_owned_dialog((&browser.profile, &b.x, &b.w), &at.document)?
+                    == at.dialog
+                && browser.port.dialog_opened(&at.document)? == *effect,
+            "unjoined_effect",
+        )?;
+        window.check()?;
+        Ok(frame)
+    }
 }
 
 impl Navigation {
@@ -5006,13 +5240,12 @@ impl Delivery<'_, '_> {
             .ok_or_else(|| Fault::refuse("stale_frame"))?;
         let before_doc = at.document_id.clone();
         let field = at.field(input.target())?;
-        // A form step requires an explicit postcondition on the same
-        // receiver. Plain selects still refuse before dispatch. A handled
-        // submit can prove state only via the native trusted submit witness.
+        // A form step requires a postcondition on the same receiver. A handled
+        // submit proves state only with the native trusted submit witness.
         let select = field.row.get("select").is_some();
         let same_target = matches!(&step.wait_until,Some(Predicate::Node{target:Locator::Id{id},..}) if matches!(&step.target,Some(Locator::Id{id:t}) if t==id));
         let form = same_target
-            && matches!(step.expect, Some(Expect::State {}))
+            && matches!(step.expect, Some(Expect::State {} | Expect::Inferred {}))
             && match (&input, &step.wait_until) {
                 (
                     BrowserInput::Click { .. },
@@ -5052,68 +5285,52 @@ impl Delivery<'_, '_> {
                 }
                 _ => false,
             };
+        let mut inferred = matches!(step.expect, Some(Expect::Inferred {}));
         require(
             browser_actions(browser.click, browser.type_text, browser.key, field)
                 .contains(&input.kind())
-                && (!select || form),
+                && (!select || form || inferred && matches!(input, BrowserInput::Key { .. })),
             "unsupported_capability",
         )?;
         let navigation = browser_input_cap(&input, Some(field)) == Input::Navigation.room();
+        let document = navigation && field.navigates();
         let requested = matches!(step.expect, Some(Expect::Delivery {}));
-        let script_state = matches!(step.expect, Some(Expect::State {}))
-            && matches!(input, BrowserInput::Click { .. })
-            && field.script_activation();
+        let click = matches!(input, BrowserInput::Click { .. });
+        let rich = field.rich_editor()
+            && (click
+                || matches!(&input, BrowserInput::Type { .. })
+                || matches!(&input, BrowserInput::Key { keysym, .. } if field.edit_key(keysym)));
+        let backend = field.backend();
+        let script_state =
+            matches!(step.expect, Some(Expect::State {})) && click && field.script_activation();
         let supported = match step.expect {
-            Some(Expect::Document {}) => navigation && field.navigates(),
+            Some(Expect::Document {}) => document,
             Some(Expect::Delivery {}) => navigation,
+            Some(Expect::Inferred {}) => true,
             _ => !navigation || form || script_state,
         };
-        // A correction is possible only for a simple first press. The
-        // proposed proof must also have room on this live writer.
-        let correctable = self.r.index == 0
-            && matches!(input, BrowserInput::Click { .. })
+        let can_infer = self.r.index == 0
+            && click
             && !select
-            && step.precondition.is_none()
-            && step.wait_until.is_none();
-        if !supported && correctable {
-            let correction = if field.navigates() {
-                Some((Input::Navigation, "unsupported_expectation_use_document"))
-            } else if field.script_activation() {
-                Some((Input::Browser, "unsupported_expectation_use_delivery"))
-            } else {
-                None
-            };
-            if let Some((route, reason)) = correction
-                && self.window.prepare_input(route).is_ok()
-            {
-                return Err(Fault::refuse(reason));
-            }
-        }
-        require(supported, "unsupported_expectation")?;
-        let kind = if navigation && !requested && !script_state {
+            && matches!(step.expect, Some(Expect::State {} | Expect::Document {}));
+        require(supported || can_infer, "unsupported_expectation")?;
+        inferred |= !supported;
+        let inferred_document = inferred && document;
+        let mut fallback = inferred && !inferred_document && !form;
+        let activation = click && !select && !field.editable();
+        let mut kind = if navigation && !requested && !script_state && !fallback {
             Input::Navigation
         } else {
             Input::Browser
         };
-        self.window.prepare_input(kind)?;
-        let gesture = match &input {
-            BrowserInput::Key { keysym, .. } => {
-                let keys = key(keysym)?;
-                require(
-                    !matches!(keys.as_slice(), [0xffe3, 0x63 | 0x76]),
-                    "unsupported_capability",
-                )?;
-                Gesture::Chord(keys)
+        match self.window.prepare_input(kind).map(drop) {
+            Err(error) if inferred_document && error.code == "deadline" => {
+                fallback = true;
+                kind = Input::Browser;
+                self.window.prepare_input(kind)?;
             }
-            BrowserInput::Click { .. } => {
-                let [x, y] = field.center();
-                Gesture::Click(
-                    u16::try_from(x).map_err(Fault::runtime)?,
-                    u16::try_from(y).map_err(Fault::runtime)?,
-                )
-            }
-            _ => return Err(Fault::refuse("unsupported_action")),
-        };
+            result => result?,
+        }
         let mut area = field_area(field)?;
         let form_witness = if form {
             // Editable focus uses the same eight-pixel perimeter as
@@ -5143,26 +5360,38 @@ impl Delivery<'_, '_> {
         } else {
             None
         };
-        let readback = if form || requested {
+        let readback = if form || requested || fallback {
             None
         } else if script_state {
             owned_cdp_deadline(&mut browser.port)?;
-            Some(
-                browser
-                    .port
-                    .arm_run_state(&at.document, field)
-                    .map_err(|error| {
-                        if correctable
-                            && error.code == "unsupported_expectation"
-                            && self.window.prepare_input(Input::Browser).is_ok()
-                        {
-                            Fault::refuse("unsupported_expectation_use_delivery")
-                        } else {
-                            error
-                        }
-                    })?,
-            )
+            match browser.port.arm_run_state(&at.document, field) {
+                Ok(readback) => Some(readback),
+                Err(error) if can_infer && error.code == "unsupported_expectation" => {
+                    inferred = true;
+                    fallback = true;
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         } else {
+            let gesture = match &input {
+                BrowserInput::Key { keysym, .. } => {
+                    let keys = key(keysym)?;
+                    require(
+                        !matches!(keys.as_slice(), [0xffe3, 0x63 | 0x76]),
+                        "unsupported_capability",
+                    )?;
+                    Gesture::Chord(keys)
+                }
+                BrowserInput::Click { .. } => {
+                    let [x, y] = field.center();
+                    Gesture::Click(
+                        u16::try_from(x).map_err(Fault::runtime)?,
+                        u16::try_from(y).map_err(Fault::runtime)?,
+                    )
+                }
+                _ => return Err(Fault::refuse("unsupported_action")),
+            };
             let fields = at
                 .fields
                 .as_deref()
@@ -5173,7 +5402,7 @@ impl Delivery<'_, '_> {
                 &b.w,
                 fields,
                 Some(fields),
-                &gesture,
+                (&gesture, 1),
                 rect(area)?,
             )?;
             // A link or form readback is its hit-tested activation.
@@ -5187,16 +5416,21 @@ impl Delivery<'_, '_> {
             )?;
             readback
         };
+        let control_bounds = field.bounds();
         let cold = capture(b, area)?;
         let mut pressed = Vec::new();
+        let delivery = requested || fallback && click && !rich;
+        let downgrade = inferred_document && !form && matches!(kind, Input::Navigation);
         let press = BrowserPress {
             window: self.window,
-            kind,
+            kind: if downgrade { Input::Browser } else { kind },
+            navigation_fallback: downgrade.then_some(&mut fallback),
             area,
             pressed: &mut pressed,
             moved: &mut self.r.motion,
             condition: step.precondition.as_ref(),
-            requested,
+            requested: delivery,
+            inferred,
         };
         self.trace.input_ns = Some(mono_ns());
         let result = b.browser_input_checked(&id, input, Some(press));
@@ -5219,7 +5453,68 @@ impl Delivery<'_, '_> {
             interpose();
         }
         self.window.check()?;
-        let effect = ack["effect"].clone();
+        let mut effect = ack["effect"].clone();
+        if inferred && activation && effect["kind"] == "modal_opened" {
+            self.r.native_outcome = Some("delivered".into());
+            let dialog = DialogEffect {
+                session,
+                host,
+                document: before_doc,
+            };
+            return Ok((effect, Feedback::Dialog(Box::new(dialog))));
+        }
+        if fallback {
+            if activation && !document && effect["kind"] == "dom_changed" {
+                return Ok((effect, Feedback::Readback));
+            }
+            if activation && !document && effect["kind"] == "visible_control_changed" {
+                let bounds = rect(area)?;
+                let end = self
+                    .window
+                    .deadline()
+                    .min(Instant::now() + RASTER_STABILITY);
+                let mut sample = None;
+                loop {
+                    self.window.check()?;
+                    let after = capture(b, area)?;
+                    if let Some((before, since)) = &sample
+                        && *before == after
+                    {
+                        effect["visible_sha256"] = json!(frame::digest(&after));
+                        return Ok((effect, Feedback::JoinedSince(*since)));
+                    }
+                    sample = (after != cold
+                        && run_grounding::reshaped(bounds, control_bounds, &pressed, &after))
+                    .then(|| (after, mono_ns()));
+                    if !retry_poll(end) {
+                        break;
+                    }
+                }
+            }
+            if rich {
+                let expected = match step.action {
+                    Command::Click {} => "focused_control",
+                    Command::Type { .. } => "field_value",
+                    _ => "field_key",
+                };
+                if effect["kind"] == expected {
+                    effect["backend"] = json!(backend);
+                    return Ok((effect, Feedback::Readback));
+                }
+            }
+            self.r.native_outcome = Some("delivered".into());
+            return Err(if matches!(step.expect, Some(Expect::Inferred {})) {
+                Fault::refuse("inferred_delivery")
+            } else {
+                unavailable_click_proof(self.r, step, "was delivered")
+            });
+        }
+        if inferred_document
+            && matches!(step.expect, Some(Expect::State {}))
+            && effect["kind"] != "document_changed"
+        {
+            return Err(unavailable_click_proof(self.r, step, "was delivered"));
+        }
         if requested {
             return Ok((effect, Feedback::Delivered));
         }
@@ -5284,6 +5579,28 @@ impl Delivery<'_, '_> {
         let witness = Witnessed::Browser(Box::new(readback));
         let proof = Visible::verify(b, area, &cold, &pressed, witness, self.window)?;
         Ok((effect, Feedback::Stable(proof)))
+    }
+}
+
+fn browser_document_click(step: &Step) -> bool {
+    matches!(
+        (&step.action, &step.expect),
+        (Command::Click {}, Some(Expect::Document {}))
+    )
+}
+
+fn unavailable_click_proof(r: &mut Receipt, step: &Step, observed: &str) -> Fault {
+    r.native_outcome = Some("delivered".into());
+    r.stability_policy = None;
+    r.stability_ms = None;
+    let proof = if matches!(step.expect, Some(Expect::Document {})) {
+        "Document"
+    } else {
+        "State"
+    };
+    Fault {
+        detail: format!("{proof} proof is unavailable for this control and the click {observed}."),
+        ..Fault::refuse("click_proof_unavailable")
     }
 }
 

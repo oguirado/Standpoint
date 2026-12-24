@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import sysconfig
+from threading import Lock
 import types
 
 from contracts.wire import WireError
@@ -76,15 +77,22 @@ class NativeRuntime:
     host: NativeArtifact
 
 
+_ARTIFACTS: dict[Path, NativeArtifact] = {}
+_ARTIFACT_LOCK = Lock()
+
+
 def _artifact(path):
     fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
+    with os.fdopen(fd, "rb") as stream, _ARTIFACT_LOCK:
         info = os.fstat(stream.fileno())
         _require(stat.S_ISREG(info.st_mode), f"native artifact is not a regular file: {path.name}")
-        artifact = NativeArtifact(path, file_digest(stream, "sha256").hexdigest(), info)
+        artifact = _ARTIFACTS.get(path)
+        if artifact is None or _signature(artifact.info) != _signature(info):
+            artifact = NativeArtifact(path, file_digest(stream, "sha256").hexdigest(), info)
         _require(_signature(os.fstat(stream.fileno())) == _signature(info),
                  f"native artifact changed: {path.name}")
         artifact.check_current()
+        _ARTIFACTS[path] = artifact
         return artifact
 
 

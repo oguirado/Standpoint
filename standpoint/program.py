@@ -338,9 +338,17 @@ class ProgramReadback:
         """Join a retained child exit status to disappearance on its owned display."""
         _, pid, birth = window.drawable
         app = self.binding["app"]
-        if window.main != window.drawable[0] or (app["pid"], app["start_time"]) != (pid, birth):
+        if window.main != window.drawable[0] or (app["pid"] == pid and app["start_time"] != birth):
             return None
         try:
+            if app["pid"] != pid:
+                # The session's first process retains the launched program's exit status.
+                try:
+                    if _process_stat(pid, birth)[0] != "Z":
+                        return None
+                except FileNotFoundError:
+                    pass
+                pid, birth = app["pid"], app["start_time"]
             proc = _process_stat(pid, birth)
             if proc[0] != "Z" or int(proc[2]) != app["pgid"]:
                 return None

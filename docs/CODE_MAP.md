@@ -15,7 +15,7 @@
 Qualifies an offline installed wheel through isolated browser, editor and CLI smoke cases.
 
 - 1–502 [`SmokeError`](../.github/standpoint_smoke.py#L79) Validates inputs, tracks receipts and materializes the exact checkout for offline staging. **Keep** The wheel is built from the requested revision. [`tool_map.py::load_map_bytes`](../tools/tool_map.py#L168)
-- 503–1067 [`retain_diagnostics`](../.github/standpoint_smoke.py#L503) Redacts logs, supervises child processes, installs the wheel and drives its MCP session and browser fixtures. [`release.py::main`](../install/linux/release.py#L1280)
+- 503–1067 [`retain_diagnostics`](../.github/standpoint_smoke.py#L503) Redacts logs, supervises child processes, installs the wheel and drives its MCP session and browser fixtures. [`release.py::main`](../install/linux/release.py#L1285)
 - 1068–1586 [`browser_click_failure`](../.github/standpoint_smoke.py#L1068) Joins browser diagnostics, verifies editor saves and installed parity, and runs isolation and gate checks. [`tool_map.py::load_map_bytes`](../tools/tool_map.py#L168)
 
 ### `.github/workflows/release-x86_64.yml`
@@ -54,8 +54,8 @@ Selects the supported published distribution and invokes the isolated local inst
 
 Stages and verifies release artifacts, provenance and promotion metadata.
 
-- 1–663 [`row`](../install/linux/release.py#L36) Assembles wheel, resident and installer artifacts with platform metadata and digest rows. **Keep** Artifact metadata is derived from the exact binaries. [`wheel_backend.py::wheel_members`](../install/linux/wheel_backend.py#L336)
-- 664–1334 [`api`](../install/linux/release.py#L664) Resolves release data, normalizes smoke evidence and verifies the staged archive before publication. [`standpoint_smoke.py::install`](../.github/standpoint_smoke.py#L580)
+- 1–666 [`row`](../install/linux/release.py#L36) Assembles wheel, resident and installer artifacts with platform metadata and digest rows. **Keep** Artifact metadata is derived from the exact binaries. [`wheel_backend.py::wheel_members`](../install/linux/wheel_backend.py#L339)
+- 667–1339 [`api`](../install/linux/release.py#L667) Resolves release data, normalizes smoke evidence and verifies the staged archive before publication. [`standpoint_smoke.py::install`](../.github/standpoint_smoke.py#L580)
 
 ### `install/linux/wheel_backend.py`
 
@@ -65,9 +65,9 @@ Builds and validates the wheel, its native payload and the committed source inve
 
 Normalizes native proposals and journals standalone input intent and terminal replies.
 
-- 1–421 [`run_journal`](../src/action.rs#L19) Defines proposal identity, action fields, payload parsing and application-specific input names. **Keep** An action is admitted only after its bounded shape is validated. [`protocol.py::validate`](../standpoint/protocol.py#L548)
-- 422–904 [`sendable`](../src/action.rs#L422) Qualifies key chords, points, exact text, holds and normalized visual gestures. [`run_journal.rs::spent_id`](../src/run_journal.rs#L614)
-- 905–1364 [`admit`](../src/action.rs#L905) Recovers and appends the single-input journal and tests durable claims and terminal replay. **Keep** Intent precedes dispatch. [`authority.rs::Job::run`](../src/authority.rs#L8514)
+- 1–431 [`run_journal`](../src/action.rs#L19) Defines proposal identity, action fields, payload parsing and application-specific input names. **Keep** An action is admitted only after its bounded shape is validated. [`protocol.py::validate`](../standpoint/protocol.py#L619)
+- 432–947 [`sendable`](../src/action.rs#L432) Qualifies key chords, points, exact text, holds and normalized visual gestures. [`run_journal.rs::spent_id`](../src/run_journal.rs#L614)
+- 948–1407 [`admit`](../src/action.rs#L948) Recovers and appends the single-input journal and tests durable claims and terminal replay. **Keep** Intent precedes dispatch. [`authority.rs::Job::run`](../src/authority.rs#L8817)
 
 ### `src/atspi.rs`
 
@@ -77,7 +77,7 @@ Reads Program accessibility trees and validates editable, click and modal witnes
 - 549–1184 [`ProgramAccess::connect`](../src/atspi.rs#L549) Connects to the registered accessibility bus, reads controls and matches the focused receiver. [`authority.rs::timed`](../src/authority.rs#L156)
 - 1185–1636 [`check_program_bus`](../src/atspi.rs#L1185) Checks bus and application ownership and follows editor and modal identity before reporting a receiver. [`authority.rs::child_deadline`](../src/authority.rs#L370)
 - 1637–2314 [`chrome_role`](../src/atspi.rs#L1637) Classifies controls, avoids sensitive editables and bounds recursive accessibility traversal. [`run_ax.rs::pipelined`](../src/run_ax.rs#L398)
-- 2315–2820 [`program_tree`](../src/atspi.rs#L2315) Projects Program nodes and readback and verifies edit and viewport joins against the issued target. **Keep** A stale owner or focus invalidates the editable. [`authority.rs::program_editable`](../src/authority.rs#L6664)
+- 2315–2820 [`program_tree`](../src/atspi.rs#L2315) Projects Program nodes and readback and verifies edit and viewport joins against the issued target. **Keep** A stale owner or focus invalidates the editable. [`authority.rs::program_editable`](../src/authority.rs#L6940)
 - 2821–3279 [`Registration`](../src/atspi.rs#L2821) Defines accessibility fixtures and the application, viewport and editable qualification contrasts. [`x11.rs::focus`](../src/x11.rs#L592)
 
 ### `src/authority.rs`
@@ -85,36 +85,36 @@ Reads Program accessibility trees and validates editable, click and modal witnes
 Owns native session bindings and qualifies physical input and independent effect evidence.
 
 - 1–602 [`custody`](../src/authority.rs#L2) Sets admission and completion deadlines and authority-lock rules. **Keep** Reserve cleanup time inside the original request budget. [`run_reactor.rs::RunClock`](../src/run_reactor.rs#L23)
-- 603–1261 [`Operation`](../src/authority.rs#L603) Defines native operations, launch inputs, profile and fixture readback, and frame projection. [`x11.rs::program_hit`](../src/x11.rs#L3400)
-- 1262–1704 [`WatchedWindows`](../src/authority.rs#L1262) Enrolls Program windows and tracks the appearance, focus and origin of transient windows. **Keep** An unrelated window cannot take the Program's identity. [`x11.rs::program_transient`](../src/x11.rs#L624)
-- 1705–2564 [`active`](../src/authority.rs#L1705) Defines drawable and binding state, watches capture and qualifies Program accessibility samples. **Keep** Geometry and control epochs identify the issued view. [`atspi.rs::program_tree`](../src/atspi.rs#L2315)
-- 2565–3189 [`Binding::new`](../src/authority.rs#L2565) Constructs and refreshes the session binding, choosing screen or window capture and tracking Program place identity. **Keep** The capture surface is fixed when binding a session. [`x11.rs::screen_picture`](../src/x11.rs#L5915)
-- 3190–3868 [`agent_kept`](../src/authority.rs#L3190) Checks custody, brings up owned windows and issues Browser observation, text and semantic input. **Keep** Input requires the original binding and a live Browser document. [`cdp.rs::owned_input`](../src/cdp.rs#L12086)
-- 3869–4642 [`Binding::ours`](../src/authority.rs#L3869) Qualifies clipboard ownership, fixture readback, frame publication and the sampled Program and Browser surface. **Keep** Published pixels and geometry must describe the same frame. [`x11.rs::screen_picture`](../src/x11.rs#L5915)
-- 4643–5163 [`dispatch_checked`](../src/authority.rs#L4643) Qualifies the issued frame, turns gestures into strokes and prepares clipboard, hold and hover evidence. **Keep** Check custody and receiver identity before attempting input. [`x11.rs::chord`](../src/x11.rs#L1436)
-- 5164–5545 [`Binding::dispatch_checked::dispatch_grabbed`](../src/authority.rs#L5164) Rechecks the display and hit under the grab and prepares bounded pointer, text and key dispatch. **Keep** A stale hit cannot write the first input byte. [`x11.rs::give_keyboard`](../src/x11.rs#L5959)
-- 5546–6121 [`Binding::dispatch_checked::rest_delivery`](../src/authority.rs#L5546) Dispatches pointer and keyboard input and joins device acknowledgements and readback before leaving the grab. [`x11.rs::inject`](../src/x11.rs#L1455)
-- 6122–6531 [`Binding::dispatch_checked::aimed`](../src/authority.rs#L6122) Completes input delivery, handles consumed selections and records the acknowledgement before refreshing activation. [`x11.rs::owned_focus`](../src/x11.rs#L736)
-- 6532–7241 [`program_window`](../src/authority.rs#L6532) Reads the current Program, manages the live service and opens Browser and fixture profiles. **Keep** A launch failure must return custody or retain its cleanup owner. [`environment.rs::Owned`](../src/environment.rs#L4294)
-- 7242–7887 [`open_program`](../src/authority.rs#L7242) Opens a Program or attachment and routes native operations, including recovery and Run operations. **Keep** Bind only an attributable opening window. [`environment.rs::open_program_enrolled`](../src/environment.rs#L4776)
-- 7888–8513 [`observation`](../src/authority.rs#L7888) Retrieves session views, returns lock credit, and hands over, closes or locates live sessions and proposal jobs. [`ipc.rs::result_room`](../src/ipc.rs#L322)
-- 8514–9017 [`Job::run`](../src/authority.rs#L8514) Claims a proposal, selects the editor or visual executor, and records the terminal and settlement. **Keep** A failed terminal write revokes input authority. [`action.rs::admit`](../src/action.rs#L905)
-- 9018–9746 [`BrowserPopupSample`](../src/authority.rs#L9018) Qualifies an observed Browser popup, tooltip and field before native input and sets up visual receiver checks. **Keep** An unproved popup cannot inherit the page receiver. [`cdp.rs::focused_popup_field`](../src/cdp.rs#L10237)
-- 9747–10394 [`LISTS`](../src/authority.rs#L9747) Joins editable readback, identifies fresh receivers, and locates changed regions in the current capture. **Keep** A change must belong to the issued receiver. [`atspi.rs::program_tree`](../src/atspi.rs#L2315)
-- 10395–11084 [`moved_by_itself`](../src/authority.rs#L10395) Tracks self-moving pixels and samples scoped Browser press paint, event timing and post-input wakeups. **Keep** Repeated ambient changes are independent of input. [`x11.rs::browser_surface`](../src/x11.rs#L5649)
-- 11085–11740 [`canvas::execute`](../src/authority.rs#L11085) Runs test-only canvas timing and overlapping hover lanes with per-lane arming and cleanup. **Keep** The candidate remains fenced on an uncertain release. [`run_executor.rs::lane_dispatch`](../src/run_executor.rs#L1825)
-- 11741–12431 [`ordered`](../src/authority.rs#L11741) Collects ordered marks and establishes the pre-press hover baseline and caret masks for raster input. **Keep** Hover-only paint cannot prove a press. [`ipc.rs::proposal_input`](../src/ipc.rs#L1337)
-- 12432–13038 [`RasterHistory::published`](../src/authority.rs#L12432) Tracks the previous raster samples and seeks stable, attributable successor regions. [`frame.rs::extent`](../src/frame.rs#L11)
-- 13039–13533 [`RasterHoverTail`](../src/authority.rs#L13039) Qualifies late hover, calculator readout, click footprint and Browser or Program raster proof. **Keep** A covered or changed receiver invalidates the proof. [`atspi.rs::contains`](../src/atspi.rs#L364)
-- 13534–13971 [`raster_readback`](../src/authority.rs#L13534) Builds editable and pointer pre-input witnesses and converts the proposal into a native visual gesture. [`run_ax.rs::Target::from`](../src/run_ax.rs#L157)
-- 13972–14234 [`Visual::execute_grounded::semantic_receiver`](../src/authority.rs#L13972) Resolves an issued semantic or raster receiver, sends the input and starts post-ACK window and activation joins. **Keep** A valid delivery acknowledgement does not prove an effect.
-- 14235–14698 [`Visual::execute_grounded::settle`](../src/authority.rs#L14235) Polls fresh observations for popup, download, navigation and Program readback effects against the input baseline. **Keep** An unrelated window or event cannot settle the action. [`x11.rs::browser_surface`](../src/x11.rs#L5649)
-- 14699–15171 [`Visual::execute_grounded::press_proved`](../src/authority.rs#L14699) Combines close Browser paint and control readback and records terminal evidence. **Keep** Keep delivery and effect evidence separate. [`x11.rs::covers`](../src/x11.rs#L5589)
-- 15172–15606 [`tests`](../src/authority.rs#L15172) Defines test interposition and fixtures for the resident input and replay paths. [`x11.rs::witness_with`](../src/x11.rs#L520)
-- 15607–16286 [`grounding::Observation`](../src/authority.rs#L15607) Defines grounding input and publication identity, retained frame targets and validation. **Keep** Decisions bind to the issued observation. [`frame.rs::extent`](../src/frame.rs#L11)
-- 16287–17042 [`Inventory`](../src/authority.rs#L16287) Renders grounded targets and semantic choices, checks output boundaries and prepares the observation digest. [`frame.rs::digest`](../src/frame.rs#L8)
-- 17043–17628 [`object`](../src/authority.rs#L17043) Parses and bounds structured values and handles prompt privacy and encoding utilities.
-- 17629–17913 [`L_BASE`](../src/authority.rs#L17629) Implements rendering size limits, base64 and terminal text composition helpers.
+- 603–1273 [`Operation`](../src/authority.rs#L603) Defines native operations, launch inputs, profile and fixture readback, and frame projection. [`x11.rs::program_hit`](../src/x11.rs#L3479)
+- 1274–1716 [`WatchedWindows`](../src/authority.rs#L1274) Enrolls Program windows and tracks the appearance, focus and origin of transient windows. **Keep** An unrelated window cannot take the Program's identity. [`x11.rs::program_transient`](../src/x11.rs#L624)
+- 1717–2576 [`active`](../src/authority.rs#L1717) Defines drawable and binding state, watches capture and qualifies Program accessibility samples. **Keep** Geometry and control epochs identify the issued view. [`atspi.rs::program_tree`](../src/atspi.rs#L2315)
+- 2577–3203 [`Binding::new`](../src/authority.rs#L2577) Constructs and refreshes the session binding, choosing screen or window capture and tracking Program place identity. **Keep** The capture surface is fixed when binding a session. [`x11.rs::screen_picture`](../src/x11.rs#L5994)
+- 3204–4020 [`agent_kept`](../src/authority.rs#L3204) Checks custody, brings up owned windows and issues Browser observation, text and semantic input. **Keep** Input requires the original binding and a live Browser document. [`cdp.rs::owned_input`](../src/cdp.rs#L12533)
+- 4021–4801 [`Binding::ours`](../src/authority.rs#L4021) Qualifies clipboard ownership, fixture readback, frame publication and the sampled Program and Browser surface. **Keep** Published pixels and geometry must describe the same frame. [`x11.rs::screen_picture`](../src/x11.rs#L5994)
+- 4802–5383 [`dispatch_checked`](../src/authority.rs#L4802) Qualifies the issued frame, turns gestures into strokes and prepares clipboard, hold and hover evidence. **Keep** Check custody and receiver identity before attempting input. [`x11.rs::chord`](../src/x11.rs#L1507)
+- 5384–5798 [`Binding::dispatch_checked::dispatch_grabbed`](../src/authority.rs#L5384) Rechecks the display and hit under the grab and prepares bounded pointer, text and key dispatch. **Keep** A stale hit cannot write the first input byte. [`x11.rs::give_keyboard`](../src/x11.rs#L6038)
+- 5799–6396 [`Binding::dispatch_checked::rest_delivery`](../src/authority.rs#L5799) Dispatches pointer and keyboard input and joins device acknowledgements and readback before leaving the grab. [`x11.rs::inject`](../src/x11.rs#L1534)
+- 6397–6807 [`Binding::dispatch_checked::aimed`](../src/authority.rs#L6397) Completes input delivery, handles consumed selections and records the acknowledgement before refreshing activation. [`x11.rs::owned_focus`](../src/x11.rs#L736)
+- 6808–7528 [`program_window`](../src/authority.rs#L6808) Reads the current Program, manages the live service and opens Browser and fixture profiles. **Keep** A launch failure must return custody or retain its cleanup owner. [`environment.rs::Owned`](../src/environment.rs#L4293)
+- 7529–8174 [`open_program`](../src/authority.rs#L7529) Opens a Program or attachment and routes native operations, including recovery and Run operations. **Keep** Bind only an attributable opening window. [`environment.rs::open_program_enrolled`](../src/environment.rs#L4814)
+- 8175–8816 [`observation`](../src/authority.rs#L8175) Retrieves session views, returns lock credit, and hands over, closes or locates live sessions and proposal jobs. [`ipc.rs::result_room`](../src/ipc.rs#L322)
+- 8817–9323 [`Job::run`](../src/authority.rs#L8817) Claims a proposal, selects the editor or visual executor, and records the terminal and settlement. **Keep** A failed terminal write revokes input authority. [`action.rs::admit`](../src/action.rs#L948)
+- 9324–10149 [`BrowserPopupSample`](../src/authority.rs#L9324) Qualifies an observed Browser popup, tooltip and field before native input and sets up visual receiver checks. **Keep** An unproved popup cannot inherit the page receiver. [`cdp.rs::focused_popup_field`](../src/cdp.rs#L10536)
+- 10150–10797 [`LISTS`](../src/authority.rs#L10150) Joins editable readback, identifies fresh receivers, and locates changed regions in the current capture. **Keep** A change must belong to the issued receiver. [`atspi.rs::program_tree`](../src/atspi.rs#L2315)
+- 10798–11489 [`moved_by_itself`](../src/authority.rs#L10798) Tracks self-moving pixels and samples scoped Browser press paint, event timing and post-input wakeups. **Keep** Repeated ambient changes are independent of input. [`x11.rs::browser_surface`](../src/x11.rs#L5728)
+- 11490–12145 [`canvas::execute`](../src/authority.rs#L11490) Runs test-only canvas timing and overlapping hover lanes with per-lane arming and cleanup. **Keep** The candidate remains fenced on an uncertain release. [`run_executor.rs::lane_dispatch`](../src/run_executor.rs#L1888)
+- 12146–12888 [`ordered`](../src/authority.rs#L12146) Collects ordered marks and establishes the pre-press hover baseline and caret masks for raster input. **Keep** Hover-only paint cannot prove a press. [`ipc.rs::proposal_input`](../src/ipc.rs#L1337)
+- 12889–13495 [`RasterHistory::published`](../src/authority.rs#L12889) Tracks the previous raster samples and seeks stable, attributable successor regions. [`frame.rs::extent`](../src/frame.rs#L11)
+- 13496–14132 [`RasterHoverTail`](../src/authority.rs#L13496) Qualifies late hover, calculator readout, click footprint and Browser or Program raster proof. **Keep** A covered or changed receiver invalidates the proof. [`atspi.rs::contains`](../src/atspi.rs#L364)
+- 14133–14589 [`raster_readback`](../src/authority.rs#L14133) Builds editable and pointer pre-input witnesses and converts the proposal into a native visual gesture. [`run_ax.rs::Target::from`](../src/run_ax.rs#L157)
+- 14590–14857 [`Visual::execute_grounded::semantic_receiver`](../src/authority.rs#L14590) Resolves an issued semantic or raster receiver, sends the input and starts post-ACK window and activation joins. **Keep** A valid delivery acknowledgement does not prove an effect.
+- 14858–15373 [`Visual::execute_grounded::settle`](../src/authority.rs#L14858) Polls fresh observations for popup, download, navigation and Program readback effects against the input baseline. **Keep** An unrelated window or event cannot settle the action. [`x11.rs::browser_surface`](../src/x11.rs#L5728)
+- 15374–15859 [`Visual::execute_grounded::press_proved`](../src/authority.rs#L15374) Combines close Browser paint and control readback and records terminal evidence. **Keep** Keep delivery and effect evidence separate. [`x11.rs::covers`](../src/x11.rs#L5668)
+- 15860–16333 [`tests`](../src/authority.rs#L15860) Defines test interposition and fixtures for the resident input and replay paths. [`x11.rs::witness_with`](../src/x11.rs#L520)
+- 16334–17013 [`grounding::Observation`](../src/authority.rs#L16334) Defines grounding input and publication identity, retained frame targets and validation. **Keep** Decisions bind to the issued observation. [`frame.rs::extent`](../src/frame.rs#L11)
+- 17014–17769 [`Inventory`](../src/authority.rs#L17014) Renders grounded targets and semantic choices, checks output boundaries and prepares the observation digest. [`frame.rs::digest`](../src/frame.rs#L8)
+- 17770–18355 [`object`](../src/authority.rs#L17770) Parses and bounds structured values and handles prompt privacy and encoding utilities.
+- 18356–18640 [`L_BASE`](../src/authority.rs#L18356) Implements rendering size limits, base64 and terminal text composition helpers.
 
 ### `src/bin/standpoint-host.rs`
 
@@ -124,54 +124,54 @@ Starts the resident host and supplies its process, socket and trace entry points
 
 Installs and removes versioned Standpoint distributions from verified local release artifacts.
 
-- 1–517 [`RELEASE`](../src/bin/standpoint-install.rs#L29) Defines release and receipt identity, paths, lock handling and input verification before staging.
-- 518–1160 [`verify_artifacts`](../src/bin/standpoint-install.rs#L518) Verifies release members, wheel inventory and launcher ownership and opens a verified installation root. **Keep** A file replacement invalidates the opened artifact identity.
-- 1161–1833 [`check_python_for`](../src/bin/standpoint-install.rs#L1161) Qualifies the pinned interpreter, creates the offline environment and verifies the installed wheel RECORD.
-- 1834–2396 [`install`](../src/bin/standpoint-install.rs#L1834) Publishes a versioned generation, reopens it for reuse and manages uninstall and rollback. **Keep** All published generations are tied to their receipts.
-- 2397–3129 [`main`](../src/bin/standpoint-install.rs#L2397) Exercises interpreter, dependency, installed inventory and generation validation.
+- 1–531 [`RELEASE`](../src/bin/standpoint-install.rs#L29) Defines release and receipt identity, paths, lock handling and input verification before staging.
+- 532–1353 [`verify_artifacts`](../src/bin/standpoint-install.rs#L532) Verifies release members, wheel inventory and launcher ownership and opens a verified installation root. **Keep** A file replacement invalidates the opened artifact identity.
+- 1354–2035 [`check_python_for`](../src/bin/standpoint-install.rs#L1354) Qualifies the pinned interpreter, creates the offline environment and verifies the installed wheel RECORD.
+- 2036–2725 [`install`](../src/bin/standpoint-install.rs#L2036) Publishes a versioned generation, reopens it for reuse and manages uninstall and rollback. **Keep** All published generations are tied to their receipts.
+- 2726–3489 [`main`](../src/bin/standpoint-install.rs#L2726) Exercises interpreter, dependency, installed inventory and generation validation.
 
 ### `src/bin/standpoint-viewer.rs`
 
 Displays live session frames and transfers human input custody over the native viewer connection.
 
-- 1–778 [`BAR`](../src/bin/standpoint-viewer.rs#L44) Defines display controls, viewer configuration and endpoint startup, and validates frame geometry and paint. [`frame.rs::normalize`](../src/frame.rs#L87)
-- 779–1739 [`Surface`](../src/bin/standpoint-viewer.rs#L779) Renders the live frame and toolbar, receives updates and tracks viewer input state. [`x11.rs::grabbed`](../src/x11.rs#L1271)
-- 1740–2417 [`answered`](../src/bin/standpoint-viewer.rs#L1740) Joins dispatched input acknowledgement, refreshes the live picture and manages viewer custody on reconnect. **Keep** Input must use the picture shown to the viewer. [`ipc.rs::endpoint_dispatch`](../src/ipc.rs#L3070)
-- 2418–3001 [`EndpointForm`](../src/bin/standpoint-viewer.rs#L2418) Collects endpoint configuration and runs the viewer and its persistent custody keeper. [`ipc.rs::endpoint_call`](../src/ipc.rs#L638)
+- 1–935 [`BAR`](../src/bin/standpoint-viewer.rs#L44) Defines display controls, viewer configuration and endpoint startup, and validates frame geometry and paint. [`frame.rs::normalize`](../src/frame.rs#L87)
+- 936–1840 [`Surface`](../src/bin/standpoint-viewer.rs#L936) Renders the live frame and toolbar, receives updates and tracks viewer input state. [`x11.rs::grabbed`](../src/x11.rs#L1271)
+- 1841–2531 [`answered`](../src/bin/standpoint-viewer.rs#L1841) Joins dispatched input acknowledgement, refreshes the live picture and manages viewer custody on reconnect. **Keep** Input must use the picture shown to the viewer. [`ipc.rs::endpoint_dispatch`](../src/ipc.rs#L3070)
+- 2532–3116 [`EndpointForm`](../src/bin/standpoint-viewer.rs#L2532) Collects endpoint configuration and runs the viewer and its persistent custody keeper. [`ipc.rs::endpoint_call`](../src/ipc.rs#L638)
 
 ### `src/cdp.rs`
 
 Owns Chrome transport, document grounding, native UI checks and Browser input effect verification.
 
-- 1–675 [`OWNED_READY_ROOM`](../src/cdp.rs#L35) Connects to Chrome, parses pipe replies and registers an owned tab and command scope. [`authority.rs::timed`](../src/authority.rs#L156)
-- 676–1281 [`DOWNLOAD_ROOM`](../src/cdp.rs#L676) Tracks file-download identity, cancellation, path and byte-limit evidence. **Keep** Only downloads attributable to this input can settle it.
-- 1282–1922 [`ClientChain`](../src/cdp.rs#L1282) Joins document lifecycle, request and canvas activity to the owned tab and starts CDP port framing. [`frame.rs::digest`](../src/frame.rs#L8)
-- 1923–2489 [`full_ax_tree`](../src/cdp.rs#L1923) Requests accessibility and DOM snapshots, executes scoped RPC and routes modal and document events.
-- 2490–3174 [`write_pipe_requests`](../src/cdp.rs#L2490) Writes and drains ordered CDP messages and captures a stable root-document snapshot. **Keep** An unrelated reply cannot acknowledge the input. [`authority.rs::timed`](../src/authority.rs#L156)
-- 3175–3635 [`LocalDocument::open`](../src/cdp.rs#L3175) Qualifies bounded local files, scope identity, hold coordinates and field or option witness types.
-- 3636–4476 [`FIELD_UNITS`](../src/cdp.rs#L3636) Projects editable, select, range and button witnesses and qualifies Browser control effects. [`x11.rs::browser_tooltips`](../src/x11.rs#L5710)
-- 4477–4747 [`TypingContext`](../src/cdp.rs#L4477) Checks Browser text and Chrome clipboard receivers, including the bounded clipboard selection read. [`cdp.rs::browser_clipboard_text`](../src/cdp.rs#L4666)
-- 4748–5102 [`guard_owned`](../src/cdp.rs#L4748) Checks the owned datalist, text receiver and tooltip before writing Browser input. **Keep** A popup may own the keyboard even when the page field still has focus. [`x11.rs::require_browser_page`](../src/x11.rs#L5768)
-- 5103–5749 [`FeedbackRegion::for_field`](../src/cdp.rs#L5103) Captures and tests local paint, scoped press evidence and canvas changes with coordinate provenance. [`x11.rs::captured_region`](../src/x11.rs#L956)
-- 5750–6410 [`readback`](../src/cdp.rs#L5750) Reads the Browser control or page scroll after X input and sets up ProfilePort navigation and input state.
-- 6411–7057 [`command_line`](../src/cdp.rs#L6411) Starts owned Chrome, checks renderer arguments, captures the ready root document and arms downloads. [`authority.rs::open_owned_browser`](../src/authority.rs#L7026)
-- 7058–7668 [`join_download`](../src/cdp.rs#L7058) Joins attributed download events, checks owned dialogs and holds the document until first paint.
-- 7669–8370 [`join_identity`](../src/cdp.rs#L7669) Checks root document identity independently from inner frames and owns tab navigation and shortcut evidence. [`x11.rs::browser_surface`](../src/x11.rs#L5649)
-- 8371–8848 [`owned_viewport`](../src/cdp.rs#L8371) Maps the Chrome viewport, rebinds eligible controls and projects editable fields with document identity. [`ipc.rs::result_room`](../src/ipc.rs#L322)
-- 8849–9724 [`scoped_field`](../src/cdp.rs#L8849) Qualifies the same control and hit before hover and collects its post-hover state.
-- 9725–10236 [`control_details`](../src/cdp.rs#L9725) Reads rendered control state and options and dispatches single-select and range steps with readback. **Keep** Selected value and relevant events must belong to the issued control. [`authority.rs::authority_live`](../src/authority.rs#L356)
-- 10237–10835 [`focused_popup_field`](../src/cdp.rs#L10237) Binds a popup to its owning field and stages exact insertion with guarded readback and frame exclusions. [`authority.rs::before_browser_click_document_recheck`](../src/authority.rs#L390)
-- 10836–11621 [`prepare_raster_readback`](../src/cdp.rs#L10836) Qualifies Browser raster input, local scroll and paint evidence and the issued editable or control. [`authority.rs::execute_grounded`](../src/authority.rs#L13748)
-- 11622–12085 [`prove_raster_readback`](../src/cdp.rs#L11622) Combines raster witnesses, clipboard transfer, key readback and editable Run steps. [`action.rs::valid_visual_text`](../src/action.rs#L275)
-- 12086–12770 [`owned_input`](../src/cdp.rs#L12086) Routes Browser actions, rechecks tooltip parking and requires the input acknowledgement. **Keep** The receiver is checked again after parking the pointer. [`authority.rs::browser_input_checked`](../src/authority.rs#L3510)
-- 12771–13137 [`handled_submit`](../src/cdp.rs#L12771) Joins trusted handled submit and navigation and projects the post-input root document. **Keep** Navigation settlement requires the matching owned document. [`ipc.rs::result_room`](../src/ipc.rs#L322)
-- 13138–13959 [`ProfilePort::project`](../src/cdp.rs#L13138) Projects safe visible controls, text and element geometry and records unsupported or sensitive pieces. [`frame.rs::digest`](../src/frame.rs#L8)
-- 13960–14406 [`storage_key`](../src/cdp.rs#L13960) Checks Browser storage and linked tab ownership and binds linked keyboard and text operations to the active node. [`x11.rs::witness`](../src/x11.rs#L510)
-- 14407–15090 [`preference_reload`](../src/cdp.rs#L14407) Requalifies Browser profile state and samples passive hover canaries without spending an input grant.
-- 15091–15708 [`h1::Inspection::sample`](../src/cdp.rs#L15091) Samples passive hover evidence and begins the bounded page-wait machinery.
-- 15709–16231 [`begin_wait`](../src/cdp.rs#L15709) Pins the matched page container and its baseline, joins new stable text and cuts safe rendered text pages. **Keep** A redraw of the same match is old evidence. [`run_executor.rs::arm_page`](../src/run_executor.rs#L4183)
-- 16232–16986 [`Latch`](../src/cdp.rs#L16232) Implements passive click confirmation and its hover, target and acknowledgement probes.
-- 16987–17469 [`golden`](../src/cdp.rs#L16987) Exercises Browser projection, privacy and trace tests and defines linked-tab selection readback. [`ipc.rs::result_room`](../src/ipc.rs#L322)
+- 1–679 [`OWNED_READY_ROOM`](../src/cdp.rs#L36) Connects to Chrome, parses pipe replies and registers an owned tab and command scope. [`authority.rs::timed`](../src/authority.rs#L156)
+- 680–1286 [`DOWNLOAD_ROOM`](../src/cdp.rs#L680) Tracks file-download identity, cancellation, path and byte-limit evidence. **Keep** Only downloads attributable to this input can settle it.
+- 1287–1927 [`ClientChain`](../src/cdp.rs#L1287) Joins document lifecycle, request and canvas activity to the owned tab and starts CDP port framing. [`frame.rs::digest`](../src/frame.rs#L8)
+- 1928–2494 [`full_ax_tree`](../src/cdp.rs#L1928) Requests accessibility and DOM snapshots, executes scoped RPC and routes modal and document events.
+- 2495–3179 [`write_pipe_requests`](../src/cdp.rs#L2495) Writes and drains ordered CDP messages and captures a stable root-document snapshot. **Keep** An unrelated reply cannot acknowledge the input. [`authority.rs::timed`](../src/authority.rs#L156)
+- 3180–3640 [`LocalDocument::open`](../src/cdp.rs#L3180) Qualifies bounded local files, scope identity, hold coordinates and field or option witness types.
+- 3641–4505 [`FIELD_UNITS`](../src/cdp.rs#L3641) Projects editable, select, range and button witnesses and qualifies Browser control effects. [`x11.rs::browser_tooltips`](../src/x11.rs#L5789)
+- 4506–4776 [`TypingContext`](../src/cdp.rs#L4506) Checks Browser text and Chrome clipboard receivers, including the bounded clipboard selection read. [`cdp.rs::browser_clipboard_text`](../src/cdp.rs#L4695)
+- 4777–5134 [`guard_owned`](../src/cdp.rs#L4777) Checks the owned datalist, text receiver and tooltip before writing Browser input. **Keep** A popup may own the keyboard even when the page field still has focus. [`x11.rs::require_browser_page`](../src/x11.rs#L5847)
+- 5135–5913 [`FeedbackRegion::for_field`](../src/cdp.rs#L5135) Captures and tests local paint, scoped press evidence and canvas changes with coordinate provenance. [`x11.rs::captured_region`](../src/x11.rs#L956)
+- 5914–6605 [`readback`](../src/cdp.rs#L5914) Reads the Browser control or page scroll after X input and sets up ProfilePort navigation and input state.
+- 6606–7252 [`command_line`](../src/cdp.rs#L6606) Starts owned Chrome, checks renderer arguments, captures the ready root document and arms downloads. [`authority.rs::open_owned_browser`](../src/authority.rs#L7311)
+- 7253–7863 [`join_download`](../src/cdp.rs#L7253) Joins attributed download events, checks owned dialogs and holds the document until first paint.
+- 7864–8567 [`join_identity`](../src/cdp.rs#L7864) Checks root document identity independently from inner frames and owns tab navigation and shortcut evidence. [`x11.rs::browser_surface`](../src/x11.rs#L5728)
+- 8568–9102 [`owned_viewport`](../src/cdp.rs#L8568) Maps the Chrome viewport, rebinds eligible controls and projects editable fields with document identity. [`ipc.rs::result_room`](../src/ipc.rs#L322)
+- 9103–10011 [`scoped_field`](../src/cdp.rs#L9103) Qualifies the same control and hit before hover and collects its post-hover state.
+- 10012–10535 [`control_details`](../src/cdp.rs#L10012) Reads rendered control state and options and dispatches single-select and range steps with readback. **Keep** Selected value and relevant events must belong to the issued control. [`authority.rs::authority_live`](../src/authority.rs#L356)
+- 10536–11138 [`focused_popup_field`](../src/cdp.rs#L10536) Binds a popup to its owning field and stages exact insertion with guarded readback and frame exclusions. [`authority.rs::before_browser_click_document_recheck`](../src/authority.rs#L390)
+- 11139–12030 [`prepare_raster_readback`](../src/cdp.rs#L11139) Qualifies Browser raster input, local scroll and paint evidence and the issued editable or control. [`authority.rs::execute_grounded`](../src/authority.rs#L14359)
+- 12031–12532 [`prove_raster_readback`](../src/cdp.rs#L12031) Combines raster witnesses, clipboard transfer, key readback and editable Run steps. [`action.rs::valid_visual_text`](../src/action.rs#L278)
+- 12533–13231 [`owned_input`](../src/cdp.rs#L12533) Routes Browser actions, rechecks tooltip parking and requires the input acknowledgement. **Keep** The receiver is checked again after parking the pointer. [`authority.rs::browser_input_checked`](../src/authority.rs#L3656)
+- 13232–13620 [`handled_submit`](../src/cdp.rs#L13232) Joins trusted handled submit and navigation and projects the post-input root document. **Keep** Navigation settlement requires the matching owned document. [`ipc.rs::result_room`](../src/ipc.rs#L322)
+- 13621–14513 [`ProfilePort::project`](../src/cdp.rs#L13621) Projects safe visible controls, text and element geometry and records unsupported or sensitive pieces. [`frame.rs::digest`](../src/frame.rs#L8)
+- 14514–14960 [`storage_key`](../src/cdp.rs#L14514) Checks Browser storage and linked tab ownership and binds linked keyboard and text operations to the active node. [`x11.rs::witness`](../src/x11.rs#L510)
+- 14961–15644 [`preference_reload`](../src/cdp.rs#L14961) Requalifies Browser profile state and samples passive hover canaries without spending an input grant.
+- 15645–16262 [`h1::Inspection::sample`](../src/cdp.rs#L15645) Samples passive hover evidence and begins the bounded page-wait machinery.
+- 16263–16785 [`begin_wait`](../src/cdp.rs#L16263) Pins the matched page container and its baseline, joins new stable text and cuts safe rendered text pages. **Keep** A redraw of the same match is old evidence. [`run_executor.rs::arm_page`](../src/run_executor.rs#L4301)
+- 16786–17540 [`Latch`](../src/cdp.rs#L16786) Implements passive click confirmation and its hover, target and acknowledgement probes.
+- 17541–18043 [`golden`](../src/cdp.rs#L17541) Exercises Browser projection, privacy and trace tests and defines linked-tab selection readback. [`ipc.rs::result_room`](../src/ipc.rs#L322)
 
 ### `src/custody.rs`
 
@@ -189,19 +189,19 @@ Qualifies effect evidence and records the frame identity needed for settlement.
 Launches and owns private displays, Programs, Browsers and supporting process groups through cleanup.
 
 - 1–446 [`SYSTEM_BIN`](../src/environment.rs#L45) Discovers installed programs and browsers and qualifies launch references and argv. [`authority.rs::timed`](../src/authority.rs#L156)
-- 447–881 [`ProgramExecutable`](../src/environment.rs#L447) Resolves the executable image, bounds startup and verifies the private launch inputs. **Keep** The executable and process start identity stay joined. [`profile.rs::chrome_dependency`](../src/profile.rs#L1346)
-- 882–1575 [`SerialChild`](../src/environment.rs#L882) Starts managed subprocesses, pins group leaders and waits for process exit and cleanup evidence. [`x11.rs::witness`](../src/x11.rs#L510)
-- 1576–2196 [`GroupTermGrace`](../src/environment.rs#L1576) Tracks group and escapee identity, bounded termination, display reservations and survivor evidence. [`x11.rs::witness`](../src/x11.rs#L510)
-- 2197–2897 [`check_display_running`](../src/environment.rs#L2197) Qualifies private X displays, starts Xvfb and manages working directories, sockets and launcher files. **Keep** A display with an existing owner cannot be reused. [`x11.rs::cookie`](../src/x11.rs#L381)
-- 2898–3653 [`rollback_private_directory`](../src/environment.rs#L2898) Rolls back private roots and sockets and publishes the session accessibility and environment setup. [`profile.rs::drain_directory`](../src/profile.rs#L801)
-- 3654–4293 [`program_env`](../src/environment.rs#L3654) Constructs Program process environments, tracks adoptees and qualifies display and input readiness. [`ipc.rs::connect_local`](../src/ipc.rs#L73)
-- 4294–4800 [`Owned`](../src/environment.rs#L4294) Carries ownership of the display, profile and groups, and launches new or persistent Browsers. **Keep** Custody remains with the owning object until cleanup is proved. [`profile.rs::PersistentOwner`](../src/profile.rs#L2272)
-- 4801–5342 [`open_program`](../src/environment.rs#L4801) Opens a Program inside private display custody and verifies its opening window and accessibility route. **Keep** A failed open retains enough ownership to roll back. [`authority.rs::open_program`](../src/authority.rs#L7242)
-- 5343–6030 [`close_instance`](../src/environment.rs#L5343) Retains escaped helpers, finalizes display state and opens sessions on qualified Browser profiles. [`profile.rs::track_staging`](../src/profile.rs#L3210)
-- 6031–6663 [`retire_failed_proxy`](../src/environment.rs#L6031) Reaps proxy and secret-service groups, records removal and finishes or retries owned close. **Keep** A pending rollback retains its resource claims. [`profile.rs::NativeMarkers::witnessed_persistent`](../src/profile.rs#L1482)
-- 6664–7299 [`work_at`](../src/environment.rs#L6664) Tests startup deadlines, private paths, bus rollback and occupied private display probes. [`authority.rs::with_open_budget`](../src/authority.rs#L277)
-- 7300–7810 [`mu18_pinned_open_excludes_foreign_primaries`](../src/environment.rs#L7300) Tests Program launch enrollment, failure recovery and private subprocess handling. [`x11.rs::client_pid`](../src/x11.rs#L482)
-- 7811–8533 [`lerr1_stderr_redacts_compound_token_values`](../src/environment.rs#L7811) Tests launch diagnostic redaction, Browser close deadlines and unproved cleanup. [`profile.rs::browser_identity`](../src/profile.rs#L1361)
+- 447–880 [`ProgramExecutable`](../src/environment.rs#L447) Resolves the executable image, bounds startup and verifies the private launch inputs. **Keep** The executable and process start identity stay joined. [`profile.rs::chrome_dependency`](../src/profile.rs#L1346)
+- 881–1574 [`SerialChild`](../src/environment.rs#L881) Starts managed subprocesses, pins group leaders and waits for process exit and cleanup evidence. [`x11.rs::witness`](../src/x11.rs#L510)
+- 1575–2195 [`GroupTermGrace`](../src/environment.rs#L1575) Tracks group and escapee identity, bounded termination, display reservations and survivor evidence. [`x11.rs::witness`](../src/x11.rs#L510)
+- 2196–2896 [`check_display_running`](../src/environment.rs#L2196) Qualifies private X displays, starts Xvfb and manages working directories, sockets and launcher files. **Keep** A display with an existing owner cannot be reused. [`x11.rs::cookie`](../src/x11.rs#L381)
+- 2897–3652 [`rollback_private_directory`](../src/environment.rs#L2897) Rolls back private roots and sockets and publishes the session accessibility and environment setup. [`profile.rs::drain_directory`](../src/profile.rs#L801)
+- 3653–4292 [`program_env`](../src/environment.rs#L3653) Constructs Program process environments, tracks adoptees and qualifies display and input readiness. [`ipc.rs::connect_local`](../src/ipc.rs#L73)
+- 4293–4838 [`Owned`](../src/environment.rs#L4293) Carries ownership of the display, profile and groups, and launches new or persistent Browsers. **Keep** Custody remains with the owning object until cleanup is proved. [`profile.rs::PersistentOwner`](../src/profile.rs#L2272)
+- 4839–5380 [`open_program`](../src/environment.rs#L4839) Opens a Program inside private display custody and verifies its opening window and accessibility route. **Keep** A failed open retains enough ownership to roll back. [`authority.rs::open_program`](../src/authority.rs#L7529)
+- 5381–6068 [`close_instance`](../src/environment.rs#L5381) Retains escaped helpers, finalizes display state and opens sessions on qualified Browser profiles. [`profile.rs::track_staging`](../src/profile.rs#L3210)
+- 6069–6701 [`retire_failed_proxy`](../src/environment.rs#L6069) Reaps proxy and secret-service groups, records removal and finishes or retries owned close. **Keep** A pending rollback retains its resource claims. [`profile.rs::NativeMarkers::witnessed_persistent`](../src/profile.rs#L1482)
+- 6702–7337 [`work_at`](../src/environment.rs#L6702) Tests startup deadlines, private paths, bus rollback and occupied private display probes. [`authority.rs::with_open_budget`](../src/authority.rs#L277)
+- 7338–7848 [`mu18_pinned_open_excludes_foreign_primaries`](../src/environment.rs#L7338) Tests Program launch enrollment, failure recovery and private subprocess handling. [`x11.rs::client_pid`](../src/x11.rs#L482)
+- 7849–8576 [`lerr1_stderr_redacts_compound_token_values`](../src/environment.rs#L7849) Tests launch diagnostic redaction, Browser close deadlines and unproved cleanup. [`profile.rs::browser_identity`](../src/profile.rs#L1361)
 
 ### `src/frame.rs`
 
@@ -214,11 +214,11 @@ Implements authenticated native client exchanges and the resident command, Run a
 - 1–585 [`HEADER`](../src/ipc.rs#L53) Defines socket framing, deadline setup and identity checks before the initial connection. [`x11.rs::local_display`](../src/x11.rs#L133)
 - 586–1226 [`checked_call`](../src/ipc.rs#L586) Authenticates the resident reply and routes endpoint, view, action and descriptor exchanges. **Keep** A peer change invalidates the response. [`lib.rs::verify_peer`](../bindings/src/lib.rs#L593)
 - 1227–1798 [`RunCommand`](../src/ipc.rs#L1227) Defines the bounded Run channel, client admission ticket, cancellation and scoped response parsing. [`authority.rs::native_timing`](../src/authority.rs#L178)
-- 1799–2377 [`read_run_offer`](../src/ipc.rs#L1799) Reads the pinned offer, serves native Run commands and admits serial Runs. **Keep** The offer derives from the exact policy and executable identity. [`run_protocol.rs::admit`](../src/run_protocol.rs#L1036)
+- 1799–2377 [`read_run_offer`](../src/ipc.rs#L1799) Reads the pinned offer, serves native Run commands and admits serial Runs. **Keep** The offer derives from the exact policy and executable identity. [`run_protocol.rs::admit`](../src/run_protocol.rs#L1076)
 - 2378–3025 [`serial_read_step`](../src/ipc.rs#L2378) Reads and records serial step evidence, reserves prepared sessions and handles endpoint identity. [`run_reactor.rs::RunClock`](../src/run_reactor.rs#L23)
 - 3026–3441 [`close_epoch`](../src/ipc.rs#L3026) Closes sessions and routes endpoint proposals, pinned rejoin and authenticated open and request replies. [`authority.rs::timed`](../src/authority.rs#L156)
 - 3442–4257 [`handle_queued`](../src/ipc.rs#L3442) Resolves queued commands, ordinary session opens and resident wake/drain work. [`authority.rs::with_open_budget`](../src/authority.rs#L277)
-- 4258–4974 [`Worker`](../src/ipc.rs#L4258) Runs the resident connection workers and dispatches input requests and fault replies. **Keep** Peer authentication precedes input dispatch. [`authority.rs::Service::request`](../src/authority.rs#L7532)
+- 4258–4974 [`Worker`](../src/ipc.rs#L4258) Runs the resident connection workers and dispatches input requests and fault replies. **Keep** Peer authentication precedes input dispatch. [`authority.rs::Service::request`](../src/authority.rs#L7819)
 - 4975–5529 [`events`](../src/ipc.rs#L4975) Collects bounded trace and drain reports and tests native socket and input contracts.
 
 ### `src/lib.rs`
@@ -235,10 +235,10 @@ Discovers and leases managed Chrome profiles and verifies launchers, private sto
 - 1–460 [`CHROME_ROOT`](../src/profile.rs#L34) Defines Chrome roots, candidate metadata and bounded profile copy qualification. [`environment.rs::startup_span`](../src/environment.rs#L195)
 - 461–1096 [`transfer`](../src/profile.rs#L461) Transfers validated profile files and checks store layouts, ownership and root identity. [`authority.rs::open_cleanup_end`](../src/authority.rs#L335)
 - 1097–1717 [`private_child`](../src/profile.rs#L1097) Manages disposable managed-run roots, leases, stale clone cleanup and profile candidate custody. [`authority.rs::open_deadline`](../src/authority.rs#L301)
-- 1718–2271 [`same_profile`](../src/profile.rs#L1718) Rechecks source profile identity, assembles clone launch state and decides the eligible fresh renderer. [`environment.rs::profile_clients`](../src/environment.rs#L1281)
-- 2272–2819 [`PersistentOwner`](../src/profile.rs#L2272) Owns stable profile lease, Chrome locks and persistent-run lifecycle. **Keep** A live or foreign Chrome lock cannot be recovered as stale. [`environment.rs::Owned`](../src/environment.rs#L4294)
-- 2820–3388 [`system_bins`](../src/profile.rs#L2820) Discovers audited launchers, package paths, profiles and installed desktop entries. [`environment.rs::effective_dependencies`](../src/environment.rs#L673)
-- 3389–3979 [`chrome_wrapper_refuses_a_substitute_with_the_same_exec_line`](../src/profile.rs#L3389) Exercises executable substitution, orphan profiles, permissions and profile recovery. [`cdp.rs::ProfilePort::pipe`](../src/cdp.rs#L6268)
+- 1718–2271 [`same_profile`](../src/profile.rs#L1718) Rechecks source profile identity, assembles clone launch state and decides the eligible fresh renderer. [`environment.rs::profile_clients`](../src/environment.rs#L1280)
+- 2272–2819 [`PersistentOwner`](../src/profile.rs#L2272) Owns stable profile lease, Chrome locks and persistent-run lifecycle. **Keep** A live or foreign Chrome lock cannot be recovered as stale. [`environment.rs::Owned`](../src/environment.rs#L4293)
+- 2820–3388 [`system_bins`](../src/profile.rs#L2820) Discovers audited launchers, package paths, profiles and installed desktop entries. [`environment.rs::effective_dependencies`](../src/environment.rs#L672)
+- 3389–3979 [`chrome_wrapper_refuses_a_substitute_with_the_same_exec_line`](../src/profile.rs#L3389) Exercises executable substitution, orphan profiles, permissions and profile recovery. [`cdp.rs::ProfilePort::pipe`](../src/cdp.rs#L6462)
 
 ### `src/provider.rs`
 
@@ -250,48 +250,48 @@ Qualifies native AT-SPI readback and chooser evidence for Program Runs.
 
 - 1–562 [`Bounds`](../src/run_ax.rs#L49) Defines AT-SPI witnesses, bus claims and a bounded run reader.
 - 563–1202 [`Session::subscribe`](../src/run_ax.rs#L563) Subscribes to the private accessibility bus and inspects application identity, focus and control properties.
-- 1203–1698 [`check_walk`](../src/run_ax.rs#L1203) Bounds chooser and editable traversal and reads exact text, target identity and save evidence. **Keep** Readback must follow the issued receiver. [`run_grounding.rs::read_ax`](../src/run_grounding.rs#L2269)
+- 1203–1698 [`check_walk`](../src/run_ax.rs#L1203) Bounds chooser and editable traversal and reads exact text, target identity and save evidence. **Keep** Readback must follow the issued receiver. [`run_grounding.rs::read_ax`](../src/run_grounding.rs#L2344)
 
 ### `src/run_executor.rs`
 
 Executes bounded Run steps and publishes independently verified prefixes and state.
 
-- 1–643 [`Published`](../src/run_executor.rs#L34) Owns Run admission, claims and scheduling and separates the report from step and timing evidence. **Keep** A replayed Run body cannot dispatch again. [`run_journal.rs::RunScope`](../src/run_journal.rs#L34)
-- 644–1251 [`GuiExecutor`](../src/run_executor.rs#L644) Prepares qualified Browser, Program and raster steps, with the early-press rule and position checks. [`action.rs::valid_id`](../src/action.rs#L774)
-- 1252–1824 [`admit`](../src/run_executor.rs#L1252) Qualifies test-only overlaps, handoffs and step windows and schedules main-lane work. [`run_protocol.rs::admit`](../src/run_protocol.rs#L1036)
-- 1825–2437 [`lane_dispatch`](../src/run_executor.rs#L1825) Dispatches staged lane steps and reports attributed success, loss or refusal to the journal.
-- 2438–3206 [`seal_written`](../src/run_executor.rs#L2438) Seals an admitted terminal and publishes the successor, and runs serial and verification lanes. **Keep** Publication requires a live reservation. [`run_journal.rs::step_with_next`](../src/run_journal.rs#L1005)
-- 3207–3721 [`deliver`](../src/run_executor.rs#L3207) Sends requested Browser delivery, arms page waits and rebinds text and editable target evidence. **Keep** Acknowledgement alone cannot extend the verified prefix. [`cdp.rs::owned_input`](../src/cdp.rs#L12086)
-- 3722–4347 [`enter`](../src/run_executor.rs#L3722) Holds pre-send probe and rest evidence and evaluates page and visible-region assertions. [`x11.rs::captured_region`](../src/x11.rs#L956)
-- 4348–4844 [`Visible::verify`](../src/run_executor.rs#L4348) Verifies visible state and semantic Program or Browser input using fresh, attributable evidence. [`x11.rs::covers`](../src/x11.rs#L5589)
-- 4845–5292 [`BrowserPress`](../src/run_executor.rs#L4845) Joins Browser press, navigation and paint evidence and reports failed and ambiguous effects. [`x11.rs::browser_surface`](../src/x11.rs#L5649)
-- 5293–5795 [`ControlProbe`](../src/run_executor.rs#L5293) Defines probe contracts and test-only reviewed standing triggers, limits and revocation tests. [`frame.rs::digest`](../src/frame.rs#L8)
+- 1–645 [`Published`](../src/run_executor.rs#L34) Owns Run admission, claims and scheduling and separates the report from step and timing evidence. **Keep** A replayed Run body cannot dispatch again. [`run_journal.rs::RunScope`](../src/run_journal.rs#L34)
+- 646–1314 [`GuiExecutor`](../src/run_executor.rs#L646) Prepares qualified Browser, Program and raster steps, with the early-press rule and position checks. [`action.rs::valid_id`](../src/action.rs#L817)
+- 1315–1887 [`admit`](../src/run_executor.rs#L1315) Qualifies test-only overlaps, handoffs and step windows and schedules main-lane work. [`run_protocol.rs::admit`](../src/run_protocol.rs#L1076)
+- 1888–2500 [`lane_dispatch`](../src/run_executor.rs#L1888) Dispatches staged lane steps and reports attributed success, loss or refusal to the journal.
+- 2501–3324 [`seal_written`](../src/run_executor.rs#L2501) Seals an admitted terminal and publishes the successor, and runs serial and verification lanes. **Keep** Publication requires a live reservation. [`run_journal.rs::step_with_next`](../src/run_journal.rs#L1005)
+- 3325–3839 [`deliver`](../src/run_executor.rs#L3325) Sends requested Browser delivery, arms page waits and rebinds text and editable target evidence. **Keep** Acknowledgement alone cannot extend the verified prefix. [`cdp.rs::owned_input`](../src/cdp.rs#L12533)
+- 3840–4467 [`enter`](../src/run_executor.rs#L3840) Holds pre-send probe and rest evidence and evaluates page and visible-region assertions. [`x11.rs::captured_region`](../src/x11.rs#L956)
+- 4468–5019 [`Visible::verify`](../src/run_executor.rs#L4468) Verifies visible state and semantic Program or Browser input using fresh, attributable evidence. [`x11.rs::covers`](../src/x11.rs#L5668)
+- 5020–5609 [`BrowserPress`](../src/run_executor.rs#L5020) Joins Browser press, navigation and paint evidence and reports failed and ambiguous effects. [`x11.rs::browser_surface`](../src/x11.rs#L5728)
+- 5610–6112 [`ControlProbe`](../src/run_executor.rs#L5610) Defines probe contracts and test-only reviewed standing triggers, limits and revocation tests. [`frame.rs::digest`](../src/frame.rs#L8)
 
 ### `src/run_grounding.rs`
 
 Binds Run locators to the current Program or Browser frame and checks observable effects.
 
-- 1–575 [`Pixel`](../src/run_grounding.rs#L17) Samples display pixels and patch geometry, and resolves a bounded visual template relative to the issued frame. [`x11.rs::program_hit`](../src/x11.rs#L3400)
-- 576–1118 [`VisualGuard`](../src/run_grounding.rs#L576) Prepares click paint and Browser region checks with hover and coverage qualification. [`x11.rs::covers`](../src/x11.rs#L5589)
-- 1119–1677 [`Grounding`](../src/run_grounding.rs#L1119) Retains Run frame identity, rechecks issued locators and updates successor grounding. **Keep** Never reuse a prior receiver after the current view changes. [`authority.rs::ground_publication`](../src/authority.rs#L4063)
-- 1678–2250 [`reground`](../src/run_grounding.rs#L1678) Dispatches raster and overlapped actions and transitions from frame to semantic AX evidence.
-- 2251–2835 [`current_rows`](../src/run_grounding.rs#L2251) Resolves current AX candidates, checks editable selection and qualifies textual and other semantic effects. [`x11.rs::browser_surface`](../src/x11.rs#L5649)
+- 1–608 [`Pixel`](../src/run_grounding.rs#L17) Samples display pixels and patch geometry, and resolves a bounded visual template relative to the issued frame. [`x11.rs::program_hit`](../src/x11.rs#L3479)
+- 609–1163 [`VisualGuard`](../src/run_grounding.rs#L609) Prepares click paint and Browser region checks with hover and coverage qualification. [`x11.rs::covers`](../src/x11.rs#L5668)
+- 1164–1752 [`Grounding`](../src/run_grounding.rs#L1164) Retains Run frame identity, rechecks issued locators and updates successor grounding. **Keep** Never reuse a prior receiver after the current view changes. [`authority.rs::ground_publication`](../src/authority.rs#L4215)
+- 1753–2325 [`reground`](../src/run_grounding.rs#L1753) Dispatches raster and overlapped actions and transitions from frame to semantic AX evidence.
+- 2326–2952 [`current_rows`](../src/run_grounding.rs#L2326) Resolves current AX candidates, checks editable selection and qualifies textual and other semantic effects. [`x11.rs::browser_surface`](../src/x11.rs#L5728)
 
 ### `src/run_journal.rs`
 
 Persists bounded Run identity, intents, receipts and the durable verified prefix.
 
 - 1–475 [`RunScope`](../src/run_journal.rs#L34) Defines run claims and journal state and recovers retained records. [`authority.rs::timed`](../src/authority.rs#L156)
-- 476–1004 [`Segment::recover`](../src/run_journal.rs#L476) Recovers durable segments and appends serialized records, binding replay and predecessor state. **Keep** An in-flight intent does not constitute a terminal receipt. [`run_protocol.rs::admit`](../src/run_protocol.rs#L1036)
-- 1005–1577 [`step_with_next`](../src/run_journal.rs#L1005) Records step intent and result, checks prefix and successor consistency and seals the terminal. **Keep** Unproved delivery cannot advance the verified prefix. [`run_protocol.rs::goes_on`](../src/run_protocol.rs#L1222)
+- 476–1004 [`Segment::recover`](../src/run_journal.rs#L476) Recovers durable segments and appends serialized records, binding replay and predecessor state. **Keep** An in-flight intent does not constitute a terminal receipt. [`run_protocol.rs::admit`](../src/run_protocol.rs#L1076)
+- 1005–1577 [`step_with_next`](../src/run_journal.rs#L1005) Records step intent and result, checks prefix and successor consistency and seals the terminal. **Keep** Unproved delivery cannot advance the verified prefix. [`run_protocol.rs::goes_on`](../src/run_protocol.rs#L1262)
 
 ### `src/run_protocol.rs`
 
 Defines native Run requests, locators, admissions, completion and wire receipts.
 
-- 1–472 [`skills`](../src/run_protocol.rs#L16) Defines Run limits, request fields, actions and route-qualified locators.
-- 473–1035 [`Predicate`](../src/run_protocol.rs#L473) Binds wait predicates, expectations and validation to the declared action and time window.
-- 1036–1580 [`admit`](../src/run_protocol.rs#L1036) Qualifies initial claim, emits per-step receipts and verifies termination and retained prefix. **Keep** Receipt progression requires proof or explicit delivery continuation. [`action.rs::mono_ns`](../src/action.rs#L533)
+- 1–477 [`skills`](../src/run_protocol.rs#L16) Defines Run limits, request fields, actions and route-qualified locators.
+- 478–1075 [`Predicate`](../src/run_protocol.rs#L478) Binds wait predicates, expectations and validation to the declared action and time window.
+- 1076–1620 [`admit`](../src/run_protocol.rs#L1076) Qualifies initial claim, emits per-step receipts and verifies termination and retained prefix. **Keep** Receipt progression requires proof or explicit delivery continuation. [`action.rs::mono_ns`](../src/action.rs#L551)
 
 ### `src/run_reactor.rs`
 
@@ -319,7 +319,7 @@ Builds crop, OCR and visual-mark evidence from the captured raster.
 - 1–582 [`BoxPx`](../src/vision.rs#L27) Defines raster geometry, text marks and candidate filtering for the captured image.
 - 583–1109 [`LabelBatchStage`](../src/vision.rs#L583) Stages OCR crop encoding, bounded subprocess work and readback and parses candidate labels. [`frame.rs::digest`](../src/frame.rs#L8)
 - 1110–1706 [`ocr_bounded`](../src/vision.rs#L1110) Qualifies dictionary and image identity for cached full-frame OCR and crop reuse. **Keep** Cache hits require the same pixels, extent and scale.
-- 1707–2358 [`label_crops`](../src/vision.rs#L1707) Projects bounded crop labels and reads reusable OCR evidence and cache contrasts. **Keep** Only the retained crop can supply a mark label. [`observation.py::_label_retained_marks`](../standpoint/observation.py#L527)
+- 1707–2358 [`label_crops`](../src/vision.rs#L1707) Projects bounded crop labels and reads reusable OCR evidence and cache contrasts. **Keep** Only the retained crop can supply a mark label. [`observation.py::_label_retained_marks`](../standpoint/observation.py#L536)
 
 ### `src/vm.rs`
 
@@ -336,14 +336,14 @@ Captures X11 windows and delivers display input with geometry, receiver and ackn
 
 - 1–640 [`X`](../src/x11.rs#L40) Opens timed display connections and qualifies window, process and screen identifiers. [`ipc.rs::connect_local`](../src/ipc.rs#L73)
 - 641–1258 [`window_type`](../src/x11.rs#L641) Classifies windows, origin and ownership and inspects drawable and pointer geometry. [`frame.rs::normalize`](../src/frame.rs#L87)
-- 1259–1926 [`ServerGrab::release`](../src/x11.rs#L1259) Manages server-grab lifetime, focus and input idleness, frame capture and low-level keyboard operations. [`action.rs::valid_text`](../src/action.rs#L267)
-- 1927–2486 [`canvas`](../src/x11.rs#L1927) Implements test-only raw X11 canvas motion and staged acknowledgement fixtures.
-- 2487–3150 [`canvas::Canvas::press`](../src/x11.rs#L2487) Runs canvas press and release measurements and begins the resting-pointer protocol.
-- 3151–3806 [`rest::Rest::seal`](../src/x11.rs#L3151) Seals resting-pointer evidence and defines guarded keyboard, pointer, move and drag delivery. [`authority.rs::require_child_room`](../src/authority.rs#L399)
-- 3807–4377 [`drag_browser`](../src/x11.rs#L3807) Dispatches Browser drags and held keys or buttons and releases remaining input on a backstop. **Keep** All held members must release after a failed or canceled sequence. [`authority.rs::retry_poll`](../src/authority.rs#L8723)
-- 4378–5068 [`Selection::check`](../src/x11.rs#L4378) Checks selection ownership and bounded transfer, then defines XTEST reply and event evidence. [`authority.rs::retry_poll`](../src/authority.rs#L8723)
-- 5069–5648 [`InputRecord`](../src/x11.rs#L5069) Records X11 delivery and acknowledgement, and prepares Browser surface and popup witnesses.
-- 5649–6320 [`browser_surface`](../src/x11.rs#L5649) Classifies Browser popups and tooltip coverage, composes the Program screen and assigns keyboard focus. **Keep** A window outside the binding cannot receive input. [`authority.rs::dispatch_checked`](../src/authority.rs#L4643)
+- 1259–2005 [`ServerGrab::release`](../src/x11.rs#L1259) Manages server-grab lifetime, focus and input idleness, frame capture and low-level keyboard operations. [`action.rs::valid_text`](../src/action.rs#L270)
+- 2006–2565 [`canvas`](../src/x11.rs#L2006) Implements test-only raw X11 canvas motion and staged acknowledgement fixtures.
+- 2566–3229 [`canvas::Canvas::press`](../src/x11.rs#L2566) Runs canvas press and release measurements and begins the resting-pointer protocol.
+- 3230–3885 [`rest::Rest::seal`](../src/x11.rs#L3230) Seals resting-pointer evidence and defines guarded keyboard, pointer, move and drag delivery. [`authority.rs::require_child_room`](../src/authority.rs#L399)
+- 3886–4456 [`drag_browser`](../src/x11.rs#L3886) Dispatches Browser drags and held keys or buttons and releases remaining input on a backstop. **Keep** All held members must release after a failed or canceled sequence. [`authority.rs::retry_poll`](../src/authority.rs#L9026)
+- 4457–5147 [`Selection::check`](../src/x11.rs#L4457) Checks selection ownership and bounded transfer, then defines XTEST reply and event evidence. [`authority.rs::retry_poll`](../src/authority.rs#L9026)
+- 5148–5727 [`InputRecord`](../src/x11.rs#L5148) Records X11 delivery and acknowledgement, and prepares Browser surface and popup witnesses.
+- 5728–6399 [`browser_surface`](../src/x11.rs#L5728) Classifies Browser popups and tooltip coverage, composes the Program screen and assigns keyboard focus. **Keep** A window outside the binding cannot receive input. [`authority.rs::dispatch_checked`](../src/authority.rs#L4802)
 
 ### `standpoint/__init__.py`
 
@@ -369,39 +369,39 @@ Runs the public Standpoint commands and allocates native sessions, transports an
 
 Drives the recorded editor and optional internal planner through the native proposal protocol.
 
-- 1–611 [`ComputerUseError`](../standpoint/computer_use.py#L52) Loads the native adapter, validates evidence and prepares planner and exchange inputs. [`runtime_identity.py::check_native_runtime`](../standpoint/runtime_identity.py#L195)
+- 1–611 [`ComputerUseError`](../standpoint/computer_use.py#L52) Loads the native adapter, validates evidence and prepares planner and exchange inputs. [`runtime_identity.py::check_native_runtime`](../standpoint/runtime_identity.py#L203)
 - 612–1236 [`_prepare_external`](../standpoint/computer_use.py#L612) Prepares planner state and drives task decisions, native effects, terminal verification and replay. **Keep** A proposal is bound to the exact observation and planner scope. [`outcome.py::editor_evidence`](../standpoint/outcome.py#L51)
 
 ### `standpoint/control.py`
 
 Normalizes and authorizes public control operations and durably tracks their claims and replies.
 
-- 1–554 [`LaneIdentity`](../standpoint/control.py#L63) Defines outcomes, host calibration, canonical request identity and transactional claim storage. [`protocol.py::InvalidRequest`](../standpoint/protocol.py#L38)
+- 1–554 [`LaneIdentity`](../standpoint/control.py#L63) Defines outcomes, host calibration, canonical request identity and transactional claim storage. [`protocol.py::InvalidRequest`](../standpoint/protocol.py#L40)
 - 555–1118 [`_refused_view`](../standpoint/control.py#L555) Checks view contexts, public remedies, operation binding and dispatch windows. [`observation.py::observation_remaining_ns`](../standpoint/observation.py#L68)
 - 1119–1669 [`BoundControl._replay_observation`](../standpoint/control.py#L1119) Revalidates retained replies and tracks resident custody, lease and session launch outcomes. **Keep** A replayed reply does not mint a detached view. [`computer_use.py::native_status`](../standpoint/computer_use.py#L240)
-- 1670–2190 [`_observe_fenced`](../standpoint/control.py#L1670) Publishes a current observation, checks proposal authority and starts resident lifecycle routing. [`protocol.py::remedy`](../standpoint/protocol.py#L606)
+- 1670–2190 [`_observe_fenced`](../standpoint/control.py#L1670) Publishes a current observation, checks proposal authority and starts resident lifecycle routing. [`protocol.py::remedy`](../standpoint/protocol.py#L677)
 - 2191–2855 [`_program_open_pending`](../standpoint/control.py#L2191) Coordinates resident open and activation, outstanding proposals and session cleanup. **Keep** An uncertain input retains the corresponding custody fence. [`computer_use.py::describe_native_frame`](../standpoint/computer_use.py#L434)
 
 ### `standpoint/coordinator.py`
 
 Owns direct-session actors, observation grants, action delivery and MCP reply projection.
 
-- 1–465 [`_caret_content_sha256`](../standpoint/coordinator.py#L149) Defines reply and request conventions and shared input and delivery projection.
-- 466–622 [`_FacadeRegistry.from_mcp`](../standpoint/coordinator.py#L466) Applies MCP schemas and validates close-up proposal geometry against the issued context. **Keep** A close-up grant cannot widen the authorized input region. [`protocol.py::OperationRegistry`](../standpoint/protocol.py#L1008)
-- 623–1206 [`_hover_reshaped`](../standpoint/coordinator.py#L623) Joins click, hover and caret evidence and records observation and request identities. [`effects.py::box_in_bounds`](../standpoint/effects.py#L190)
-- 1207–1777 [`Settlement`](../standpoint/coordinator.py#L1207) Defines delivery settlement, actor ownership, launch refusal evidence and close summaries. [`program.py::LaunchUnavailable`](../standpoint/program.py#L74)
-- 1778–2427 [`_native_open_attempt`](../standpoint/coordinator.py#L1778) Runs owned launch and rollback, redacts launch diagnostics and prepares Browser action and observation adapters. [`protocol.py::remedy`](../standpoint/protocol.py#L606)
-- 2428–3115 [`_SessionExecutor`](../standpoint/coordinator.py#L2428) Queues per-session work, owns session authorization and resumes or verifies pending requests. **Keep** Existing pending input keeps its original authority. [`program.py::ParentDeadline`](../standpoint/program.py#L39)
-- 3116–3629 [`_program_insert_effect`](../standpoint/coordinator.py#L3116) Joins Program edit, save and independent raster readback and projects effects. **Keep** Only independent evidence can establish exact insertion or persistence. [`effects.py::verification_result`](../standpoint/effects.py#L147)
-- 3630–4252 [`_program_clipboard_settlement`](../standpoint/coordinator.py#L3630) Checks clipboard effects and session opens and captures a matching fresh observation or successor. [`effects.py::delivery_evidence`](../standpoint/effects.py#L79)
-- 4253–4790 [`_observe_lens`](../standpoint/coordinator.py#L4253) Captures a frame-bound close-up, projects Program and Browser views and retains cursor and text scope. [`effects.py::box_in_bounds`](../standpoint/effects.py#L190)
-- 4791–5357 [`SessionActor._current_observation`](../standpoint/coordinator.py#L4791) Checks view authority, admits proposals and routes observed coordinates, text and key input. **Keep** Refused stale targets send nothing. [`authority.rs::Job::run`](../src/authority.rs#L8514)
-- 5358–5966 [`_rejoin_lease_admits`](../standpoint/coordinator.py#L5358) Recovers proposal delivery and closes session actors, and handles retained receiver and serial VM verification. [`effects.py::delivery_evidence`](../standpoint/effects.py#L79)
-- 5967–6514 [`_short_run_steps`](../standpoint/coordinator.py#L5967) Qualifies short-step Run budgets, probes native capabilities, admits a bound plan and publishes its optional successor. **Keep** A completed or released Run may publish only under the original reservation. [`ipc.rs::read_run_offer`](../src/ipc.rs#L1799)
-- 6515–7098 [`_run_native`](../standpoint/coordinator.py#L6515) Joins native Run completion and replay, resolves choices, issues context and retires close-up grants. [`mcp.py::_observation_content`](../standpoint/mcp.py#L1228)
-- 7099–7743 [`_serial_route`](../standpoint/coordinator.py#L7099) Projects Run routes, discovery and capabilities and tracks and revalidates in-flight actor requests. [`program.py::_dispatch_span`](../standpoint/program.py#L26)
-- 7744–7963 [`_original_result`](../standpoint/coordinator.py#L7744) Recovers original MCP replies and revalidates the authority of replayed views.
-- 7964–8443 [`_sole_session_context`](../standpoint/coordinator.py#L7964) Resolves a sole MCP session and drains its actor and transport on shutdown. **Keep** Ambiguous or foreign session authority cannot be inferred. [`mcp.py::_dispatch_bound_call`](../standpoint/mcp.py#L733)
+- 1–476 [`_caret_content_sha256`](../standpoint/coordinator.py#L149) Defines reply and request conventions and shared input and delivery projection.
+- 477–633 [`_FacadeRegistry.from_mcp`](../standpoint/coordinator.py#L477) Applies MCP schemas and validates close-up proposal geometry against the issued context. **Keep** A close-up grant cannot widen the authorized input region. [`protocol.py::OperationRegistry`](../standpoint/protocol.py#L1094)
+- 634–1217 [`_hover_reshaped`](../standpoint/coordinator.py#L634) Joins click, hover and caret evidence and records observation and request identities. [`effects.py::box_in_bounds`](../standpoint/effects.py#L190)
+- 1218–1813 [`Settlement`](../standpoint/coordinator.py#L1218) Defines delivery settlement, actor ownership, launch refusal evidence and close summaries. [`program.py::LaunchUnavailable`](../standpoint/program.py#L74)
+- 1814–2487 [`_native_open_attempt`](../standpoint/coordinator.py#L1814) Runs owned launch and rollback, redacts launch diagnostics and prepares Browser action and observation adapters. [`protocol.py::remedy`](../standpoint/protocol.py#L677)
+- 2488–3204 [`_SessionExecutor`](../standpoint/coordinator.py#L2488) Queues per-session work, owns session authorization and resumes or verifies pending requests. **Keep** Existing pending input keeps its original authority. [`program.py::ParentDeadline`](../standpoint/program.py#L39)
+- 3205–3731 [`_program_insert_effect`](../standpoint/coordinator.py#L3205) Joins Program edit, save and independent raster readback and projects effects. **Keep** Only independent evidence can establish exact insertion or persistence. [`effects.py::verification_result`](../standpoint/effects.py#L147)
+- 3732–4364 [`_program_clipboard_settlement`](../standpoint/coordinator.py#L3732) Checks clipboard effects and session opens and captures a matching fresh observation or successor. [`effects.py::delivery_evidence`](../standpoint/effects.py#L79)
+- 4365–4974 [`_observe_lens`](../standpoint/coordinator.py#L4365) Captures a frame-bound close-up, projects Program and Browser views and retains cursor and text scope. [`effects.py::box_in_bounds`](../standpoint/effects.py#L190)
+- 4975–5566 [`SessionActor._current_observation`](../standpoint/coordinator.py#L4975) Checks view authority, admits proposals and routes observed coordinates, text and key input. **Keep** Refused stale targets send nothing. [`authority.rs::Job::run`](../src/authority.rs#L8817)
+- 5567–6185 [`_rejoin_lease_admits`](../standpoint/coordinator.py#L5567) Recovers proposal delivery and closes session actors, and handles retained receiver and serial VM verification. [`effects.py::delivery_evidence`](../standpoint/effects.py#L79)
+- 6186–6803 [`_short_run_steps`](../standpoint/coordinator.py#L6186) Qualifies short-step Run budgets, probes native capabilities, admits a bound plan and publishes its optional successor. **Keep** A completed or released Run may publish only under the original reservation. [`ipc.rs::read_run_offer`](../src/ipc.rs#L1799)
+- 6804–7403 [`_run_native`](../standpoint/coordinator.py#L6804) Joins native Run completion and replay, resolves choices, issues context and retires close-up grants. [`mcp.py::_observation_content`](../standpoint/mcp.py#L1240)
+- 7404–8048 [`_serial_route`](../standpoint/coordinator.py#L7404) Projects Run routes, discovery and capabilities and tracks and revalidates in-flight actor requests. [`program.py::_dispatch_span`](../standpoint/program.py#L26)
+- 8049–8269 [`_original_result`](../standpoint/coordinator.py#L8049) Recovers original MCP replies and revalidates the authority of replayed views.
+- 8270–8751 [`_sole_session_context`](../standpoint/coordinator.py#L8270) Resolves a sole MCP session and drains its actor and transport on shutdown. **Keep** Ambiguous or foreign session authority cannot be inferred. [`mcp.py::_dispatch_bound_call`](../standpoint/mcp.py#L739)
 
 ### `standpoint/decision_source.py`
 
@@ -423,9 +423,13 @@ Reads browser and editor goal evidence from the owned surface.
 
 Serves MCP tool discovery and calls and renders bounded replies, timing and cancellation.
 
-- 1–461 [`serve`](../standpoint/mcp.py#L53) Starts the MCP transport and defines request identity, dispatch cancellation and reply lifetime. [`control.py::stdio_lines`](../standpoint/control.py#L1826)
-- 462–894 [`wait_for_response`](../standpoint/mcp.py#L462) Coordinates the writer, dispatches admitted calls, shapes exposed tool schemas and rejoins cancelled proposals. [`control.py::_reply`](../standpoint/control.py#L235)
-- 895–1351 [`_run_wait_view`](../standpoint/mcp.py#L895) Returns short Run steps with live replies and encodes observation image and timing. **Keep** A reply may only publish observations whose grant survives the request. [`coordinator.py::_dispatch_run`](../standpoint/coordinator.py#L6302)
+- 1–462 [`serve`](../standpoint/mcp.py#L54) Starts the MCP transport and defines request identity, dispatch cancellation and reply lifetime. [`control.py::stdio_lines`](../standpoint/control.py#L1826)
+- 463–900 [`wait_for_response`](../standpoint/mcp.py#L463) Coordinates the writer, dispatches admitted calls, shapes exposed tool schemas and rejoins cancelled proposals. [`control.py::_reply`](../standpoint/control.py#L235)
+- 901–1363 [`_run_wait_view`](../standpoint/mcp.py#L901) Returns short Run steps with live replies and encodes observation image and timing. **Keep** A reply may only publish observations whose grant survives the request. [`coordinator.py::_dispatch_run`](../standpoint/coordinator.py#L6577)
+
+### `standpoint/mcp_aliases.py`
+
+Issues and resolves connection-scoped aliases for IDs in MCP requests and replies.
 
 ### `standpoint/measurement.py`
 
@@ -438,8 +442,8 @@ Joins timing and identity evidence for movement, live rendering and independent 
 
 Projects native captures into MCP views, scoped targets, visual marks and input offers.
 
-- 1–491 [`observation_lifetime`](../standpoint/observation.py#L60) Defines observation lifetime, compact targets and Browser tab, text and cursor offers. [`cli.py::_require_same_directory`](../standpoint/cli.py#L406)
-- 492–1113 [`_join_ocr_blocks`](../standpoint/observation.py#L492) Joins OCR and marks, projects numbered and semantic targets and builds the public observation. **Keep** Projection must retain binding and extent of the source frame. [`vision.rs::label_crops`](../src/vision.rs#L1707)
+- 1–500 [`observation_lifetime`](../standpoint/observation.py#L60) Defines observation lifetime, compact targets and Browser tab, text and cursor offers. [`cli.py::_require_same_directory`](../standpoint/cli.py#L406)
+- 501–1127 [`_join_ocr_blocks`](../standpoint/observation.py#L501) Joins OCR and marks, projects numbered and semantic targets and builds the public observation. **Keep** Projection must retain binding and extent of the source frame. [`vision.rs::label_crops`](../src/vision.rs#L1707)
 
 ### `standpoint/outcome.py`
 
@@ -460,15 +464,15 @@ Validates prepared VM registrations and manages reserved serial execution and cl
 
 Adapts native owned Program sessions, semantic targets, edits and readback to control.
 
-- 1–367 [`_dispatch_span`](../standpoint/program.py#L26) Sets Program deadlines, launch recovery, capture and private accessibility witness handling. [`computer_use.py::native_status`](../standpoint/computer_use.py#L240)
-- 368–680 [`program_interaction`](../standpoint/program.py#L368) Projects the Program action reply, joins readback and dispatches semantic edits and gestures. **Keep** An unproved capture cannot authorize an edit. [`authority.rs::program_editable`](../src/authority.rs#L6664)
+- 1–375 [`_dispatch_span`](../standpoint/program.py#L26) Sets Program deadlines, launch recovery, capture and private accessibility witness handling. [`computer_use.py::native_status`](../standpoint/computer_use.py#L240)
+- 376–688 [`program_interaction`](../standpoint/program.py#L376) Projects the Program action reply, joins readback and dispatches semantic edits and gestures. **Keep** An unproved capture cannot authorize an edit. [`authority.rs::program_editable`](../src/authority.rs#L6940)
 
 ### `standpoint/protocol.py`
 
 Loads public contracts and canonicalizes MCP requests, actions and effect bindings.
 
-- 1–547 [`InvalidRequest`](../standpoint/protocol.py#L38) Resolves public schemas and checks Run fields, timing and proposal shapes. [`check_pins.py::digest`](../tools/check_pins.py#L23)
-- 548–1127 [`validate`](../standpoint/protocol.py#L548) Validates and normalizes contracts, actions and operation arguments against authorized bindings. **Keep** Normalize before claiming or dispatching a request. [`control.py::RequestStore`](../standpoint/control.py#L251)
+- 1–618 [`InvalidRequest`](../standpoint/protocol.py#L40) Resolves public schemas and checks Run fields, timing and proposal shapes. [`check_pins.py::digest`](../tools/check_pins.py#L23)
+- 619–1214 [`validate`](../standpoint/protocol.py#L619) Validates and normalizes contracts, actions and operation arguments against authorized bindings. **Keep** Normalize before claiming or dispatching a request. [`control.py::RequestStore`](../standpoint/control.py#L251)
 
 ### `standpoint/runtime_identity.py`
 
@@ -499,4 +503,8 @@ Scans source or release artifacts for configured sensitive patterns.
 Compiles and checks the public operation map, Run schema and generated inventory.
 
 - 1–375 [`unique_fields`](../tools/tool_map.py#L51) Reads the authored registry, expands variants and checks lane identity and supported operations.
-- 376–801 [`run_capability_fixture`](../tools/tool_map.py#L376) Compares native capabilities, derives projections and validates the committed public inventory. [`coordinator.py::TransportCoordinator`](../standpoint/coordinator.py#L6159)
+- 376–801 [`run_capability_fixture`](../tools/tool_map.py#L376) Compares native capabilities, derives projections and validates the committed public inventory. [`coordinator.py::TransportCoordinator`](../standpoint/coordinator.py#L6434)
+
+### `tools/viewer_labels.py`
+
+Regenerates the viewer's text and icon coverage masks.

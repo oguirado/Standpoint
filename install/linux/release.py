@@ -79,7 +79,7 @@ def _require_python_abi(python, abi):
     """A legacy ``cpXY-cpXY`` release needs the exact ABI; an abi3 release any CPython >= its minimum."""
     observed = _python_abi(python, "_interpreter_abi")
     if wheel_backend.abi3_release(abi) is None:
-        _require(observed == abi, "wrong_python_abi")
+        _require(observed == abi, f"wrong_python_abi: release requires {abi['tag']}")
     else:
         refusal = wheel_backend.abi3_refusal(abi, observed)
         _require(refusal is None, ": ".join(refusal or ()))
@@ -115,11 +115,13 @@ _DEPENDENCY_PINS = {
 
 
 def _later_dependency_pins(arch, dependencies):
-    base = [entry["filename"].split("-", 3)[:3] for entry in dependencies]
-    if base != [["numpy", "2.2.6", "cp312"], ["pillow", "11.3.0", "cp312"]]:
+    # NumPy and Pillow are unversioned product requirements. The later rows
+    # have their own pins, independent of the CPython 3.12 wheelhouse versions.
+    base = [entry["filename"].split("-", 3)[::2] for entry in dependencies]
+    if base != [["numpy", "cp312"], ["pillow", "cp312"]]:
         return {}
     matrix = {}
-    for tag, package, glibc, size, digest in _DEPENDENCY_PINS[arch]:
+    for tag, package, glibc, size, digest in _DEPENDENCY_PINS.get(arch, ()):
         legacy = f"manylinux2014_{arch}" if glibc == 17 else f"manylinux_2_28_{arch}"
         filename = f"{package}-{tag}-{tag}-manylinux_2_{glibc}_{arch}.{legacy}.whl"
         matrix.setdefault(tag, []).append(dict(filename=filename, row=dict(bytes=size, mode=0o644, sha256=digest)))
@@ -160,8 +162,9 @@ def manifest(out: Path, wheel: Path, installer: Path, helper: Path, wheelhouse: 
         release = dict(schema="standpoint.native-release/v1", revision=revision, arch=os.uname().machine, abi=abi,
                        interpreter=interpreter, installer=_native_file_row(installer), helper=_native_file_row(helper),
                        wheel=product, files=_wheel_rows(downloaded, abi), dependencies=dependencies)
-        if later_pins and (matrix := _later_dependency_pins(release["arch"], dependencies)):
-            release["dependencies_by_python"] = matrix
+        if later_pins and abi["tag"].startswith("cp312-abi3-"):
+            if matrix := _later_dependency_pins(release["arch"], dependencies):
+                release["dependencies_by_python"] = matrix
         draft.write_text(json.dumps(release, sort_keys=True) + "\n", encoding="utf-8")
         os.link(draft, result)
     return result
@@ -1005,7 +1008,7 @@ def _abi3_interpreter(payload, python):
     return actual
 
 
-def _x86_release_inputs(payload, python, wheelhouse):
+def _x86_release_inputs(payload, python, wheelhouse, *, published=False):
     abi, expected = payload["abi"], payload["interpreter"]
     _require_x86_abi(abi)
     _check_file_row(expected, "python")
@@ -1017,7 +1020,7 @@ def _x86_release_inputs(payload, python, wheelhouse):
         patched = False
     _require(not patched or (actual["mode"] == expected["mode"] and actual["sha256"] != expected["sha256"]
                              and _is_distro_python(python, actual["sha256"])),
-             "artifact_drift: python")
+             f"artifact_drift: python, release requires {abi['tag']}" if published else "artifact_drift: python")
     with python.open("rb") as stream:
         header = stream.read(64)
     _require(len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01"
@@ -1025,7 +1028,7 @@ def _x86_release_inputs(payload, python, wheelhouse):
              "wrong_python_architecture")
     _require_python_abi(python, abi)
 
-    if payload.get("dependencies_by_python") is None:
+    if not published and payload.get("dependencies_by_python") is None:
         _require(wheelhouse is not None, "provide --wheelhouse or PIP_FIND_LINKS for offline dependencies")
         _check_dependency_wheels(payload, payload["dependencies"], wheelhouse)
     return actual, patched
@@ -1051,8 +1054,10 @@ def _dependency_wheelhouse(payload, python, wheelhouse, work, *, published):
     observed = _require_python_abi(python, payload["abi"])
     tag = observed["tag"].split("-", 1)[0]
     label = f"CPython 3.{tag[3:]} ({tag}, {python})"
-    dependencies = (payload["dependencies"] if tag == "cp312"
-                    else payload["dependencies_by_python"].get(tag))
+    matrix = payload.get("dependencies_by_python")
+    _require(matrix is not None or tag == "cp312",
+             f"dependency_wheels_unpinned: release requires CPython 3.12 (cp312), found {label}")
+    dependencies = payload["dependencies"] if tag == "cp312" else matrix.get(tag)
     _require(dependencies, f"dependency_wheels_unpinned: {label}")
     missing = []
     _check_dependency_wheels(payload, dependencies, wheelhouse, missing)
@@ -1142,7 +1147,7 @@ def _bootstrap_release(args, work, python, wheelhouse):
             abi3 = isinstance(abi, dict) and wheel_backend.abi3_release(abi) is not None
             local_python, patched = None, False
             if payload.get("arch") == "x86_64" and isinstance(abi, dict) and abi.get("tag") in X86_ABIS:
-                local_python, patched = _x86_release_inputs(payload, python, wheelhouse)
+                local_python, patched = _x86_release_inputs(payload, python, wheelhouse, published=route == "published")
             elif abi3:
                 local_python = _abi3_interpreter(payload, python)
                 _require_python_abi(python, abi)
@@ -1214,7 +1219,7 @@ def _bootstrap(args):
             return _native_reply([*native, "verify", *pinned, "--python", python], cwd=work, env=env, timeout=120)
 
         if not os.path.lexists(prefix / "current"):
-            if payload.get("dependencies_by_python") is not None:
+            if provenance["route"] == "published" or payload.get("dependencies_by_python") is not None:
                 wheelhouse = _dependency_wheelhouse(payload, python, wheelhouse, work,
                                                     published=provenance["route"] == "published")
             _require(wheelhouse is not None, "provide --wheelhouse or PIP_FIND_LINKS for offline dependencies")

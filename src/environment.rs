@@ -230,7 +230,7 @@ pub struct FileIdentity {
 #[serde(deny_unknown_fields)]
 struct ProgramFile {
     entry: PathBuf,
-    /// Absent for a file above 8 MiB and for one that only runs and cannot be read.
+    /// Only small readable scripts have a content digest.
     sha256: Option<String>,
     interpreter: Option<FileIdentity>,
 }
@@ -492,8 +492,13 @@ impl ProgramExecutable {
             let m = fs::metadata(&real).ok()?;
             Some(FileIdentity::new(real, &m))
         });
+        let native = content
+            .as_mut()
+            .is_none_or(|content| crate::native::check_elf(content, true).is_ok());
+        let shebang = header.starts_with(b"#!");
+        let text = !native && !shebang && !header.iter().any(|b| matches!(b, 0 | 0x7f));
         let sha256 = match &content {
-            Some(content) if m.len() <= 8 * 1024 * 1024 => {
+            Some(content) if (shebang || text) && m.len() <= 64 * 1024 => {
                 let mut bytes = vec![0; m.len() as usize];
                 content
                     .read_exact_at(&mut bytes, 0)
@@ -502,9 +507,6 @@ impl ProgramExecutable {
             }
             _ => None,
         };
-        let native = content
-            .as_mut()
-            .is_none_or(|content| crate::native::check_elf(content, true).is_ok());
         image.program = Some(Box::new(ProgramFile {
             entry: entry.to_owned(),
             sha256,
@@ -512,10 +514,7 @@ impl ProgramExecutable {
         }));
         Ok(Self {
             native,
-            text: content.is_some()
-                && !native
-                && !header.starts_with(b"#!")
-                && !header.iter().any(|b| matches!(b, 0 | 0x7f)),
+            text,
             image,
             file,
         })
@@ -2526,7 +2525,7 @@ fn launch_stage_detail(error: &mut Fault, stage: &str, exit_status: Option<i32>)
         "socket_path_too_long" | "invalid_message"
     ) {
         detail["detail"] = json!(error.detail);
-    } else if stage == "browser_launch"
+    } else if matches!(stage, "browser_launch" | "program_open")
         && let Ok(diagnostic) = serde_json::from_str::<ChromeTempDiagnostic>(&error.detail)
     {
         detail["detail"] = json!(diagnostic.detail);
@@ -4541,13 +4540,22 @@ impl Owned {
             in_time(until, "display_not_ready")
                 .map_err(|_| display_fault("display_not_ready", n, "Xvfb startup timed out"))
         };
+        let start_fault = |error: Fault| {
+            if error.code == "runtime" {
+                chrome_tmpdir_fault(error, "the start of the display server".into())
+            } else {
+                error
+            }
+        };
         check_startup_deadline()?;
-        let binary = Executable::system("Xvfb", "xvfb_unavailable")?;
+        let binary = Executable::system("Xvfb", "xvfb_unavailable").map_err(start_fault)?;
         let auth = self.dir.join("Xauthority");
         let mut secret = [0; 16];
-        fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
-        x11::write_auth(&auth, n, &secret)?;
-        self.remember(auth.clone())?;
+        fs::File::open("/dev/urandom")
+            .and_then(|mut source| source.read_exact(&mut secret))
+            .map_err(|error| start_fault(error.into()))?;
+        x11::write_auth(&auth, n, &secret).map_err(start_fault)?;
+        self.remember(auth.clone()).map_err(start_fault)?;
         let display = format!(":{n}");
         let mut server = binary.command();
         server
@@ -4575,9 +4583,13 @@ impl Owned {
         check_startup_deadline()?;
         let launched = self.launch(&mut server);
         self.bound_display = !self.children.is_empty();
-        let (server_pid, server_start) = launched?;
+        let (server_pid, server_start) = launched.map_err(start_fault)?;
         // displayfd only announces readiness; the authenticated peer PID proves custody.
         let connect = || {
+            #[cfg(test)]
+            if let Some(hook) = LOSTX1_DISPLAY_READY.take() {
+                hook(n, server_pid);
+            }
             // Hold the inode so an unlinked socket cannot pass as inode reuse.
             let pinned = pin_path(&socket)?;
             let before = pinned.metadata()?;
@@ -4598,6 +4610,11 @@ impl Owned {
             Ok(ready) => ready,
             Err(error) => {
                 let server = &self.children[0];
+                if error.code == "runtime" {
+                    // Xvfb can unlink the socket just before its exit becomes observable.
+                    let end = until.min(Instant::now() + Duration::from_millis(100));
+                    let _ = server.wait_exit(None, end, Duration::from_millis(2));
+                }
                 // The slot was empty before launch. A signalled Xvfb can leave its
                 // socket before the ready line, without creating an X lock file.
                 if let Ok(pinned) = pin_path(&socket)
@@ -4620,30 +4637,51 @@ impl Owned {
                 {
                     self.resources.push((socket, pinned));
                 }
-                return Err(server.check_display_running(n).err().unwrap_or(error));
+                return Err(server.check_display_running(n).err().unwrap_or_else(|| {
+                    if error.code == "runtime" {
+                        chrome_tmpdir_fault(
+                            error,
+                            format!("the socket of the private display :{n}"),
+                        )
+                    } else {
+                        error
+                    }
+                }));
             }
         };
         self.resources.push((socket, socket_info));
-        if present(&lock)? {
-            let f = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags((fd::OFlags::NOFOLLOW | fd::OFlags::NONBLOCK).bits() as i32)
-                .open(&lock)?;
-            let m = f.metadata()?;
+        let lock_fault = |error: io::Error| {
+            chrome_tmpdir_fault(
+                error.into(),
+                format!("the lock of the private display :{n}"),
+            )
+        };
+        // Xvfb with -displayfd creates no lock of its own.
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags((fd::OFlags::NOFOLLOW | fd::OFlags::NONBLOCK).bits() as i32)
+            .open(&lock);
+        if let Some(f) = existing(opened).map_err(lock_fault)? {
+            let m = f.metadata().map_err(lock_fault)?;
             require(
                 m.is_file() && m.uid() == getuid().as_raw() && m.len() <= 32,
                 "invalid_display_lock",
             )?;
             let mut bytes = vec![];
-            (&f).take(33).read_to_end(&mut bytes)?;
-            let entry = fs::symlink_metadata(&lock)?;
-            require(
-                bytes.len() <= 32
-                    && bytes.trim_ascii() == server_pid.to_string().as_bytes()
-                    && (entry.dev(), entry.ino()) == (m.dev(), m.ino()),
-                "invalid_display_lock",
-            )?;
-            self.resources.push((lock, f));
+            (&f).take(33).read_to_end(&mut bytes).map_err(lock_fault)?;
+            #[cfg(test)]
+            if let Some(hook) = LOSTX1_LOCK_READ.take() {
+                hook(n, server_pid);
+            }
+            if let Some(entry) = existing(fs::symlink_metadata(&lock)).map_err(lock_fault)? {
+                require(
+                    bytes.len() <= 32
+                        && bytes.trim_ascii() == server_pid.to_string().as_bytes()
+                        && (entry.dev(), entry.ino()) == (m.dev(), m.ino()),
+                    "invalid_display_lock",
+                )?;
+                self.resources.push((lock, f));
+            }
         }
         binary
             .image
@@ -8508,11 +8546,16 @@ type StartupDisplayBarrier = std::cell::RefCell<Option<Box<dyn FnOnce(Instant, &
 type StartupProgramBarrier = std::cell::RefCell<Option<Box<dyn FnOnce(u32, u32)>>>;
 
 #[cfg(test)]
+type DisplayTestHook = std::cell::RefCell<Option<Box<dyn FnOnce(u16, u32)>>>;
+
+#[cfg(test)]
 type ProgramSelectionObserver = std::cell::RefCell<Option<Box<dyn FnMut(&X, u32)>>>;
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_STARTUP_DISPLAY_SPAWN: StartupDisplayBarrier = const { std::cell::RefCell::new(None) };
+    static LOSTX1_DISPLAY_READY: DisplayTestHook = const { std::cell::RefCell::new(None) };
+    static LOSTX1_LOCK_READ: DisplayTestHook = const { std::cell::RefCell::new(None) };
     pub(crate) static AUDISS39_STARTUP_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static AUDISS39_PROGRAM_SPAWNED: StartupProgramBarrier = const { std::cell::RefCell::new(None) };
     pub(crate) static AUDISS39_ROLLBACK_CUTOFF: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };

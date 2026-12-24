@@ -786,17 +786,17 @@ fn run_capabilities() -> Value {
     caps["max_receipt_bytes"] = json!(run::MAX_RECEIPT_BYTES);
     caps["max_steps"] = json!(run::MAX_STEPS);
     // Unoffered actions and direct select steps refuse before input.
-    // Activation and Enter use their default refusal unless a specific
-    // proof route qualifies. Settling requires the advertised proof.
+    // A first click can infer an effect when its proof route is unavailable.
+    // Enter still requires its requested route before input.
     caps["cdp_steps"] = json!({
         "unoffered": "unsupported_capability",
         "select": "unsupported_capability",
         "activation_min_room_ms": RunInput::Navigation.room().as_millis() as u32,
         "click": {
             "delivery": {"editable": "unsupported_expectation", "activation": "unproved"},
-            "state": {"editable": "settles", "activation": "unsupported_expectation",
+            "state": {"editable": "settles", "activation": "inferred",
                       "handled_form_submit": "settles"},
-            "document": {"editable": "unsupported_expectation", "activation": "unsupported_expectation",
+            "document": {"editable": "inferred", "activation": "inferred",
                          "link_or_form": "settles_on_navigation"},
         },
         "type": {"value": {"editable": "settles"}},

@@ -514,14 +514,33 @@ impl GuardCell {
         })
     }
 
+    pub(super) fn check_with_caret(
+        &self,
+        live: Plane<'_>,
+        caret: Option<x11::SurfaceRect>,
+    ) -> Result<()> {
+        let cropped;
+        let pixels = if live.area == self.area {
+            live.rgb
+        } else {
+            cropped = live.copy(self.area)?;
+            &cropped
+        };
+        require(
+            CaretRegion::holds(&self.expected, pixels, tuple(self.area), caret),
+            "stale_region",
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)] // Private Lab overlay.
     pub(super) fn check(&self, live: Plane<'_>) -> Result<()> {
-        if live.area == self.area {
-            return require(live.rgb == self.expected, "stale_region");
-        }
-        require(live.copy(self.area)? == self.expected, "stale_region")
+        self.check_with_caret(live, None)
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)] // Private Lab overlay.
 pub(super) fn visual_cells(
     issued: &VisualPublication,
     current: &VisualPublication,
@@ -529,6 +548,18 @@ pub(super) fn visual_cells(
     step: &Step,
     point: Pixel,
     region: Rect,
+) -> Result<(GuardCell, Option<GuardCell>)> {
+    visual_cells_with_caret(issued, current, effects, step, point, region, None)
+}
+
+fn visual_cells_with_caret(
+    issued: &VisualPublication,
+    current: &VisualPublication,
+    effects: &[Rect],
+    step: &Step,
+    point: Pixel,
+    region: Rect,
+    caret: Option<x11::SurfaceRect>,
 ) -> Result<(GuardCell, Option<GuardCell>)> {
     let area = extent(issued.0.width, issued.0.height);
     let pixels = Plane::new(area, &current.1)?;
@@ -554,7 +585,9 @@ pub(super) fn visual_cells(
             })
         };
         require(
-            step.independent == Some(true) || !(claims(region) || claims(target)),
+            step.independent == Some(true)
+                || matches!(step.expect, Some(Expect::InferredRegion { .. }))
+                || !(claims(region) || claims(target)),
             "stale_region",
         )?;
         // Never guard the intervening pixels when a point is outside its
@@ -566,7 +599,7 @@ pub(super) fn visual_cells(
     }
     let cell = GuardCell::new(pixels, padded(union(region, target), area, 1))?;
     if fixed {
-        cell.check(Plane::new(area, &issued.1)?)?;
+        cell.check_with_caret(Plane::new(area, &issued.1)?, caret)?;
     }
     Ok((cell, None))
 }
@@ -582,6 +615,7 @@ pub(super) struct VisualGuard<'s> {
     cell: GuardCell,
     anchor: Option<GuardCell>,
     matched: Option<(Template, Rect)>,
+    text_bounds: Option<x11::SurfaceRect>,
     pub(super) caret: Cell<Option<CaretRegion>>,
     full: Cell<u32>,
     narrow: Cell<u32>,
@@ -684,6 +718,7 @@ impl BrowserRegion {
         control: Option<x11::SurfaceRect>,
         point: Pixel,
         pixels: &[u8],
+        caret: Option<x11::SurfaceRect>,
     ) -> Result<Option<Self>> {
         let (left, top, width, height) = proof.region;
         let region = Rect {
@@ -698,7 +733,9 @@ impl BrowserRegion {
             w: 1,
             h: 1,
         };
-        if control.is_none() && pixels != proof.before_rgb || !contains(region, point_box) {
+        if control.is_none() && !CaretRegion::holds(&proof.before_rgb, pixels, proof.region, caret)
+            || !contains(region, point_box)
+        {
             return Ok(None);
         }
         let window = extent(w.width, w.height);
@@ -727,10 +764,18 @@ impl BrowserRegion {
             // The colours of a hover can still fade here.
             (Some(control), RasterHoverTail::Sample(tail)) => {
                 !press.reshaped(control, tail, pixels)
+                    || CaretRegion::holds(tail, pixels, proof.region, caret)
+            }
+            (None, RasterHoverTail::Sample(tail)) => {
+                proof.hover_clean(Some(pixels))
+                    || CaretRegion::holds(tail, pixels, proof.region, caret)
             }
             _ => proof.hover_clean(Some(pixels)),
         };
-        Ok((still && plane.copy(region)? == pixels).then_some(press))
+        Ok(
+            (still && CaretRegion::holds(pixels, &plane.copy(region)?, proof.region, caret))
+                .then_some(press),
+        )
     }
 
     /// Whether a control shows another text or mark between two pictures.
@@ -948,7 +993,7 @@ impl VisualGuard<'_> {
         if let Some(anchor) = &self.anchor {
             self.narrow.set(self.narrow.get() + 1);
             let bytes = timed("observe_capture", || read_pixels(x, w, anchor.area))?;
-            anchor.check(Plane::new(anchor.area, &bytes)?)?;
+            anchor.check_with_caret(Plane::new(anchor.area, &bytes)?, None)?;
         }
         let counter = if area == extent(w.width, w.height) {
             &self.full
@@ -966,7 +1011,7 @@ impl VisualGuard<'_> {
         }
         match phase {
             GuardPhase::AfterHover => Ok(()),
-            GuardPhase::BeforeMotion => self.cell.check(live),
+            GuardPhase::BeforeMotion => self.cell.check_with_caret(live, self.text_bounds),
             GuardPhase::Text => self.check_text_guard(live),
         }
     }
@@ -1354,7 +1399,10 @@ impl<'b> Grounding<'b> {
         start: Instant,
     ) -> Result<VisualGuard<'s>> {
         require(self.ready, "run_stopped")?;
-        let (Some(locator), Some(Expect::Region { r#box: effect })) = (&step.target, &step.expect)
+        let (
+            Some(locator),
+            Some(Expect::Region { r#box: effect } | Expect::InferredRegion { r#box: effect }),
+        ) = (&step.target, &step.expect)
         else {
             return Err(Fault::refuse("invalid_input_step"));
         };
@@ -1390,39 +1438,65 @@ impl<'b> Grounding<'b> {
         let original = self.reference()?;
         let current = self.visual_live()?;
         let same_control_epoch = current.0.control_epoch == original.0.control_epoch;
-        let (cell, anchor) =
-            visual_cells(original, current, &self.visual_effects, step, point, region).map_err(
-                |error| {
-                    if error.code != "stale_region"
-                        || !matches!(step.action, RunAction::ClickAt {})
-                        || !same_control_epoch
-                    {
-                        return error;
-                    }
-                    let [x, y] = [i64::from(point.0), i64::from(point.1)];
-                    let mut candidates = self
-                        .targets
-                        .expected()
-                        .iter()
-                        .filter_map(Row::browser_field)
-                        .filter(|field| x11::covers(field.bounds(), [x, y]));
-                    if let (Some(field), None, Some((doc, _)), Some(browser)) = (
-                        candidates.next(),
-                        candidates.next(),
-                        &self.scope.document,
-                        &mut self.binding.owned_browser,
-                    ) {
-                        return browser.port.covered_at_position(
-                            doc,
-                            &self.binding.w,
-                            field,
-                            [x, y],
-                            error,
-                        );
-                    }
-                    error
-                },
-            )?;
+        let mut editors = self.targets.expected().iter().filter_map(|row| {
+            let editor = match &row.native {
+                Native::Editor(edit) => edit.focused,
+                Native::Field(field) => {
+                    field.text_receiver().is_some() && field.row["focused"] == true
+                }
+                _ => false,
+            };
+            if !editor
+                || !matches!(
+                    step.action,
+                    RunAction::ClickAt {} | RunAction::Type { .. } | RunAction::Key { .. }
+                )
+            {
+                return None;
+            }
+            let bounds = box_edges(tuple(row.framed(self.binding).ok()?));
+            x11::covers(bounds, [point.0.into(), point.1.into()]).then_some(bounds)
+        });
+        let text_bounds = editors.next().filter(|_| editors.next().is_none());
+        let (cell, anchor) = visual_cells_with_caret(
+            original,
+            current,
+            &self.visual_effects,
+            step,
+            point,
+            region,
+            text_bounds,
+        )
+        .map_err(|error| {
+            if error.code != "stale_region"
+                || !matches!(step.action, RunAction::ClickAt {})
+                || !same_control_epoch
+            {
+                return error;
+            }
+            let [x, y] = [i64::from(point.0), i64::from(point.1)];
+            let mut candidates = self
+                .targets
+                .expected()
+                .iter()
+                .filter_map(Row::browser_field)
+                .filter(|field| x11::covers(field.bounds(), [x, y]));
+            if let (Some(field), None, Some((doc, _)), Some(browser)) = (
+                candidates.next(),
+                candidates.next(),
+                &self.scope.document,
+                &mut self.binding.owned_browser,
+            ) {
+                return browser.port.covered_at_position(
+                    doc,
+                    &self.binding.w,
+                    field,
+                    [x, y],
+                    error,
+                );
+            }
+            error
+        })?;
         let current = self.visual_live()?;
         let pin = Pin::new(&current.0, step, window)?;
         if self.binding.owned_browser.is_some() {
@@ -1438,6 +1512,7 @@ impl<'b> Grounding<'b> {
             cell,
             anchor,
             matched,
+            text_bounds,
             caret: Cell::new(None),
             full: Cell::new(0),
             narrow: Cell::new(0),
@@ -2509,7 +2584,19 @@ impl Grounding<'_> {
                 b.program.as_ref().map_or(pid == b.w.pid, |p| p.owned(pid))
             })?;
             let pixels = timed("observe_capture", || read_pixels(&b.x, picture, *cell))?;
-            require(pixels == *baseline, "stale_region")
+            let blink = matches!(&guard.selected.row.native, Native::Editor(edit) if edit.focused)
+                && (matches!(&guard.step.action, RunAction::Type { .. })
+                    || matches!(&guard.step.action, RunAction::Key { keysym }
+                        if crate::action::chord(keysym).is_ok_and(|(keys, _)| crate::action::caret_chord(&keys, false))));
+            require(
+                CaretRegion::holds(
+                    baseline,
+                    &pixels,
+                    tuple(*cell),
+                    blink.then(|| box_edges(tuple(point))),
+                ),
+                "stale_region",
+            )
         })?;
         window.check()
     }
@@ -2621,7 +2708,32 @@ impl Grounding<'_> {
             RunAction::Key { keysym } if field.edit_key(keysym) => ("field_key", 0),
             _ => return Ok(None),
         };
+        if field.rich_editor() && matches!(guard.step.expect, Some(Expect::Inferred {})) {
+            require(
+                proof["kind"] == kind && proof["backend"] == field.backend(),
+                "unjoined_effect",
+            )?;
+            let next = if proof["reresolved"] == true {
+                unique(
+                    after.iter().filter(|row| {
+                        row.browser_field().is_some_and(|next| {
+                            next.rich_editor()
+                                && next.row["focused"] == true
+                                && field.same_control(next)
+                                && next.bounds() == field.bounds()
+                        })
+                    }),
+                    "stale_browser_target",
+                )?
+            } else {
+                edited_browser_row(after, &row.key, field, proof, kind != "focused_control")?
+            };
+            return Ok(Some(next.key.clone()));
+        }
         let next = edited_browser_row(after, &row.key, field, proof, kind != "focused_control")?;
+        if kind == "field_key" && proof["kind"] == kind && proof["caret_readback"] == true {
+            return Ok(Some(next.key.clone()));
+        }
         let (f, pixels, _) = self.live()?;
         let frame = extent(f.width, f.height);
         let crop =
@@ -2824,6 +2936,11 @@ impl Grounding<'_> {
                 !proof.is_null() && proof["kind"] != "unproved",
                 "unjoined_effect",
             )?;
+            if proof["kind"] == "modal_opened" {
+                // A dialog pauses the page and has its own observation.
+                self.retire();
+                return Ok(proof);
+            }
             self.finish_semantic(guard, proposal, &proof, window)?;
             Ok(proof)
         });

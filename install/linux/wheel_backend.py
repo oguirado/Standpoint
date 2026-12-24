@@ -52,6 +52,7 @@ SOURCE_FILES = {
     "standpoint/effects.py",
     "standpoint/goal_readback.py",
     "standpoint/mcp.py",
+    "standpoint/mcp_aliases.py",
     "standpoint/measurement.py",
     "standpoint/observation.py",
     "standpoint/outcome.py",
@@ -103,6 +104,7 @@ SOURCE_ONLY = {
     "src/bin/standpoint-host.rs",
     "src/bin/standpoint-install.rs",
     "src/bin/standpoint-viewer.rs",
+    "src/bin/viewer-labels.png",
     "src/cdp.rs",
     "src/custody.rs",
     "src/effect.rs",
@@ -126,6 +128,7 @@ SOURCE_ONLY = {
     "tools/code_map.py",
     "tools/secret_scan.py",
     TOOL_MAP_COMPILER,
+    "tools/viewer_labels.py",
 }
 
 

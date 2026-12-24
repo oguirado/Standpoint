@@ -42,6 +42,7 @@ use x11rb::{
 };
 
 const BAR: u32 = 32;
+const FOOTER: u16 = 60;
 /// X11 budget of one paint observation, and of releasing the server after it.
 const OBSERVE: Duration = Duration::from_secs(3);
 /// Receipt lines that may wait behind a stalled stdout reader.
@@ -54,9 +55,9 @@ const TAKE: Duration = Duration::from_secs(5);
 const LIVE: Duration = Duration::from_secs(2);
 const OWNER_REFRESH: Duration = Duration::from_millis(500);
 const WINDOW_CLOSED: &str = "\"window_closed\"\n";
-const RETURN_HINT: &str = "Ctrl+Shift+Pause returns it";
-const HUMAN_HINT: &str = "You have control · Ctrl+Shift+Pause returns it";
-const BACKGROUND: [u8; 3] = [48, 54, 57];
+const RETURN_HINT: &str = "Ctrl+Shift+Pause";
+const BACKGROUND: [u8; 3] = [20; 3];
+const HUMAN_ICON: [u8; 3] = [255, 150, 60];
 const EVENT_BATCH: usize = 128;
 type PendingPaint = (serde_json::Value, u16, u16, bool);
 
@@ -92,6 +93,7 @@ struct Viewer {
     prior_focus: Option<u32>,
     /// The left button went down on the bar's button.
     pressed: bool,
+    pointer: Option<(i16, i16)>,
     /// Where the window shows its last complete presentation, and the size of that frame. Input
     /// has no meaning while there is none.
     presented: Option<(Layout, (u16, u16))>,
@@ -149,19 +151,20 @@ enum Bar {
 }
 
 fn surface(width: u32, height: u32, bar: u32) -> (u32, u32) {
-    (width.max((300 * bar).div_ceil(BAR)), height + bar)
+    let minimum = (300 * bar).div_ceil(FOOTER.into()).max(300);
+    (width.max(minimum), height + bar)
 }
 
 impl Bar {
     fn text(self) -> &'static str {
         match self {
-            Self::Ai => "AI has control",
+            Self::Ai => "Watching",
             Self::Taking => "Taking control…",
             Self::Human => "You have control",
             Self::Returning => "Returning to AI…",
             Self::OtherHuman => "Human has control",
             Self::Unavailable => "Control unavailable",
-            Self::Exited => "Program exited · last picture",
+            Self::Exited => "Session ended · last picture",
             Self::Lost => "Display lost · last picture",
             Self::NoPicture => "No live picture",
         }
@@ -182,41 +185,31 @@ impl Bar {
 /// Where a window shows the picture, `[left, top, width, height]`, above its bar.
 #[derive(Clone, Copy)]
 struct Layout {
-    size: (u16, u16),
     picture: [u16; 4],
-    bar: u16,
-    extra: u16,
+    footer: [u16; 4],
+    pill: Pill,
 }
 impl Layout {
-    /// The whole picture, centred above a bar `scale` times as high, up to `scale` times its size.
+    /// Fit the whole picture above the footer without changing its aspect ratio.
     fn fit(
         size: (u16, u16),
         (width, height): (u16, u16),
         scale: u16,
         bar: u16,
-        human: bool,
+        state: Bar,
     ) -> Self {
-        let bar = bar.min(size.1);
-        let mut shown = Self {
-            size,
-            picture: [0; 4],
-            bar,
-            extra: 0,
-        };
-        if human {
-            let [left, start, _] = shown.pill();
-            if bar_label(Bar::Human, (left, start), shown.unit()).1 != HUMAN_HINT {
-                shown.bar = bar.min(size.1 - size.1.div_ceil(3));
-                shown.extra = shown.bar / 2;
-            }
-        }
-        let room = size.1 - shown.bar - shown.extra;
+        let (pill, strip, bar) = Pill::fit(size.0, bar.min(size.1), state);
+        let room = size.1 - bar;
         let k = f32::from(scale)
             .min(f32::from(size.0) / f32::from(width))
             .min(f32::from(room) / f32::from(height));
         let [w, h] = [width, height].map(|n| (f32::from(n) * k).round() as u16);
-        shown.picture = [(size.0 - w) / 2, (room - h) / 2, w, h];
-        shown
+        let top = (room - h) / 2;
+        Self {
+            picture: [(size.0 - w) / 2, top, w, h],
+            footer: [(size.0 - strip) / 2, top + h, strip, bar],
+            pill,
+        }
     }
     /// The session's pixel under a point of the window.
     fn point(&self, (x, y): (i16, i16), (width, height): (u16, u16)) -> Option<(u16, u16)> {
@@ -229,31 +222,17 @@ impl Layout {
         Some((axis(x, left, w, width)?, axis(y, top, h, height)?))
     }
     fn on_button(&self, (x, y): (i16, i16)) -> bool {
-        let [_, left, right] = self.pill();
-        let bottom = self.size.1 - self.extra;
-        (left..right).contains(&x)
-            && (i32::from(bottom - self.bar)..i32::from(bottom)).contains(&i32::from(y))
-    }
-    fn unit(&self) -> f32 {
-        (f32::from(self.bar) / 16.0).min(f32::from(self.size.0) / 146.0)
-    }
-    fn pill(&self) -> [i16; 3] {
-        let unit = self.unit();
-        let middle = f32::from(self.size.0) / 2.0;
-        [-73.0, 14.0, 73.0].map(|column| (middle + column * unit).round() as i16)
-    }
-    fn caption(
-        &self,
-        state: Bar,
-        (left, start): (i16, i16),
-        unit: f32,
-    ) -> (i16, &'static str, Option<&'static str>) {
-        let (left, status, hint) = bar_label(state, (left, start), unit);
-        if self.extra > 0 {
-            (left, state.text(), Some(RETURN_HINT))
-        } else {
-            (left, status, hint)
-        }
+        let Some((left, right)) = self.pill.button else {
+            return false;
+        };
+        let [ox, oy, _, h] = self.footer;
+        let (x, y) = (i32::from(x) - i32::from(ox), i32::from(y) - i32::from(oy));
+        let radius = f32::from(self.pill.px(26)) / 2.0;
+        let dy = y as f32 + 0.5 - f32::from(self.pill.middle);
+        let dx = (f32::from(left) - x as f32 - 0.5 + radius)
+            .max(x as f32 + 0.5 - f32::from(right) + radius)
+            .max(0.0);
+        (0..i32::from(h)).contains(&y) && dx * dx + dy * dy < radius * radius
     }
 }
 /// `rgb` at another size. Each pixel is the mean of the source pixels that it touches.
@@ -281,173 +260,351 @@ fn resize(rgb: &[u8], (width, height): (u16, u16), (w, h): (u16, u16)) -> Vec<u8
     out
 }
 
-/// The letters of the bar as pen strokes: digit pairs `xy` on a grid with the baseline at 7.
-const LETTERS: &[(char, &str)] = &[
-    ('A', "073067 1555"),
-    ('C', "6140200106164666"),
-    ('H', "0007 6067 0363"),
-    ('I', "0040 2027 0747"),
-    ('N', "07006760"),
-    ('O', "204062654727050220"),
-    ('P', "07004061524303"),
-    ('R', "07004061524303 3367"),
-    ('S', "514010010213445556471706"),
-    ('T', "0060 3037"),
-    ('Y', "003360 3337"),
-    ('a', "4332120306173746 4247"),
-    ('b', "0007 0312324346371706"),
-    ('c', "4332120306173746"),
-    ('d', "4047 4737170603123243"),
-    ('e', "04444332120306173746"),
-    ('f', "17113140 0333"),
-    ('g', "4332120306173746 4248391908"),
-    ('h', "0007 0312324347"),
-    ('i', "0207 0000"),
-    ('k', "0007 4205 1447"),
-    ('l', "0007"),
-    ('m', "0207 0312323437 3433627477"),
-    ('n', "0207 0312324347"),
-    ('o', "223254553727050422"),
-    ('p', "0209 0312324346371706"),
-    ('r', "0207 031232"),
-    ('s', "43321203143546371706"),
-    ('t', "10162737 0232"),
-    ('u', "0206173746 4247"),
-    ('v', "022742"),
-    ('x', "0247 4207"),
-    ('+', "142454 2226"),
-    ('·', "1313"),
-    ('…', "0707 3737 6767"),
+/// Widths include the side bearings. tools/viewer_labels.py bakes this small,
+/// closed vocabulary at the common desktop scales. No font lookup on the seat.
+const MASKS: &[(&str, u16)] = &[
+    ("Watching", 64),
+    ("You have control", 112),
+    ("Take control", 84),
+    ("Return to AI", 84),
+    ("Ctrl+Shift+Pause", 96),
+    ("Taking control…", 108),
+    ("Returning to AI…", 116),
+    ("Human has control", 128),
+    ("Control unavailable", 132),
+    ("Session ended · last picture", 184),
+    ("Display lost · last picture", 168),
+    ("No live picture", 100),
+    ("@eye", 16),
+    ("@pointer", 16),
 ];
+const ROW_HEIGHTS: [usize; 4] = [16, 20, 32, 64];
+static MASK_PIXELS: LazyLock<(usize, Vec<u8>)> = LazyLock::new(|| {
+    let decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!("viewer-labels.png")));
+    let mut reader = decoder.read_info().expect("viewer label header");
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).expect("viewer label masks");
+    assert_eq!(info.color_type, png::ColorType::Grayscale);
+    assert_eq!(
+        info.height as usize,
+        MASKS.len() * ROW_HEIGHTS.iter().sum::<usize>()
+    );
+    (info.width as usize, pixels)
+});
 
-#[test]
-fn bar_glyphs_have_two_points_per_stroke() {
-    for (letter, strokes) in LETTERS {
-        assert!(
-            strokes.split_whitespace().all(|points| points.len() >= 4),
-            "{letter}"
-        );
-    }
+fn mask(label: &str) -> (usize, u16) {
+    let row = MASKS
+        .iter()
+        .position(|&(name, _)| name == label)
+        .expect("viewer label");
+    (row, MASKS[row].1)
 }
 
-/// Hand each pen stroke of `text` to `stroke` and return its width.
-fn letters(text: &str, mut stroke: impl FnMut(Vec<[i16; 2]>)) -> i16 {
-    let mut at = 0;
-    for c in text.chars() {
-        let mut width = i16::from(c == ' ');
-        let letter = LETTERS.iter().find(|letter| letter.0 == c);
-        for points in letter.map_or("", |letter| letter.1).split_terminator(' ') {
-            let points = points.as_bytes().as_chunks::<2>().0.iter().map(|&[x, y]| {
-                width = width.max(i16::from(x - b'0'));
-                [at + i16::from(x - b'0'), i16::from(y - b'0')]
-            });
-            stroke(points.collect());
-        }
-        at += width + 2;
-    }
-    at - 2
+/// Same window coordinates for input and paint. The face is 26 logical
+/// pixels high and wholly outside the picture.
+#[derive(Clone, Copy)]
+struct Pill {
+    scale: f32,
+    middle: u16,
+    width: u16,
+    height: u16,
+    button: Option<(u16, u16)>,
 }
 
-fn bar_label(
-    state: Bar,
-    (left, start): (i16, i16),
-    unit: f32,
-) -> (i16, &'static str, Option<&'static str>) {
-    if state != Bar::Human {
-        return (left, state.text(), None);
-    }
-    static COLUMNS: LazyLock<[f32; 2]> =
-        LazyLock::new(|| [HUMAN_HINT, RETURN_HINT].map(|s| f32::from(letters(s, |_| {})) + 10.0));
-    let full = (COLUMNS[0] * unit * 0.8).ceil() as i16;
-    let left = left.min((start - full).max((6.0 * unit).round() as i16));
-    let room = f32::from(start - left);
-    if room >= f32::from(full) {
-        (left, HUMAN_HINT, None)
-    } else {
-        let hint = (room >= COLUMNS[1] * unit * 0.65).then_some(RETURN_HINT);
-        (left, state.text(), hint)
-    }
-}
-
-fn bar_strokes(
-    text: &str,
-    (from, to): (i16, i16),
-    middle: i16,
-    unit: f32,
-    (offset, height): (f32, f32),
-) -> (i16, Vec<Vec<[i16; 2]>>) {
-    let mut strokes = Vec::new();
-    let columns = letters(text, |stroke| strokes.push(stroke));
-    let stretch = unit.min(f32::from(to - from) / f32::from(columns));
-    for [x, y] in strokes.iter_mut().flatten() {
-        *x = from + (f32::from(*x) * stretch).round() as i16;
-        *y = middle + ((offset + (f32::from(*y) - 4.0) * height) * unit).round() as i16;
-    }
-    ((unit * height).round().max(1.0) as i16, strokes)
-}
-
-#[test]
-fn bar_text_stays_inside_pill() {
-    for unit in [2.0_f32, 4.0] {
-        let middle = 100;
-        let round = (6.0 * unit).round() as i16;
-        let check = |text, shape| {
-            let (pen, strokes) = bar_strokes(text, (0, 160), middle, unit, shape);
-            assert!(
-                strokes
-                    .iter()
-                    .flatten()
-                    .all(|[_, y]| { (y - middle).abs() * 2 + pen < 2 * round }),
-                "{text}"
-            );
+impl Pill {
+    /// The widest state fits in 280 units. Step down in quarter scales
+    /// on resize so the minimum window uses the native 1x masks.
+    fn fit(width: u16, bar: u16, state: Bar) -> (Self, u16, u16) {
+        let room = f32::from(width) / 280.0;
+        let limit = if room < 1.0 {
+            room
+        } else {
+            (room * 4.0).floor() / 4.0
         };
-        for state in [
-            Bar::Ai,
-            Bar::Taking,
-            Bar::Human,
-            Bar::Returning,
-            Bar::OtherHuman,
-            Bar::Unavailable,
-            Bar::Exited,
-            Bar::Lost,
-            Bar::NoPicture,
-        ] {
-            check(state.text(), (0.0, 1.0));
-            if let Some(action) = state.button() {
-                check(action, (0.0, 1.0));
+        let scale = (f32::from(bar) / f32::from(FOOTER)).max(1.0).min(limit);
+        let px = |n: u16| (f32::from(n) * scale).round() as u16;
+        let bar = bar.min(px(FOOTER).max(BAR as u16));
+        let strip = width.min(px(312).max(1));
+        let action = state.button().map(|_| px(100));
+        let content = mask(state.text()).1;
+        let width_px = if let Some(button) = action {
+            px(12 + 16 + 6 + content + 10 + 6) + button
+        } else {
+            px(32 + content)
+        };
+        let height = px(38).min(bar);
+        // Leave more space below for the shadow. A fixed seat has no spare margin.
+        let middle = (bar / 2).saturating_sub(px(3).min(bar.saturating_sub(px(32)) / 2));
+        let width_px = width_px.min(strip);
+        let right = ((strip + width_px) / 2).saturating_sub(px(6));
+        let pill = Self {
+            scale,
+            middle,
+            width: width_px,
+            height,
+            button: action.map(|w| (right.saturating_sub(w), right)),
+        };
+        (pill, strip, bar)
+    }
+
+    fn px(self, n: u16) -> u16 {
+        (f32::from(n) * self.scale).round() as u16
+    }
+}
+
+/// Blend coverage before converting to the surface's native pixel format.
+struct Footer {
+    width: usize,
+    pixels: Vec<[u8; 3]>,
+}
+
+impl Footer {
+    fn blend(&mut self, x: usize, y: usize, color: [u8; 3], alpha: u8) {
+        let p = &mut self.pixels[y * self.width + x];
+        let a = u16::from(alpha);
+        for (channel, value) in p.iter_mut().zip(color) {
+            *channel = ((u16::from(*channel) * (255 - a) + u16::from(value) * a + 127) / 255) as u8;
+        }
+    }
+
+    fn label(&mut self, label: &str, center: u16, middle: u16, pill: Pill, color: [u8; 3]) {
+        let (row, width) = mask(label);
+        let (stride, atlas) = &*MASK_PIXELS;
+        let (w, h) = (usize::from(pill.px(width)), usize::from(pill.px(16)));
+        // Use native coverage where available. Downsample the largest layer elsewhere.
+        let layer = ROW_HEIGHTS
+            .iter()
+            .position(|&n| n == h && usize::from(width) * n / 16 == w)
+            .unwrap_or(ROW_HEIGHTS.len() - 1);
+        let top = ROW_HEIGHTS[..layer].iter().sum::<usize>() * MASKS.len();
+        let src_h = ROW_HEIGHTS[layer];
+        let src_w = usize::from(width) * src_h / 16;
+        let start = (top + row * src_h) * stride;
+        let left = usize::from(center).saturating_sub(w / 2);
+        let y0 = usize::from(middle).saturating_sub(h / 2);
+        let height = self.pixels.len() / self.width;
+        for y in 0..h.min(height.saturating_sub(y0)) {
+            for x in 0..w.min(self.width.saturating_sub(left)) {
+                let alpha = if (w, h) == (src_w, src_h) {
+                    atlas[start + y * stride + x]
+                } else {
+                    // Area average for other DPI values and very narrow windows.
+                    let mut sum = 0u32;
+                    let mut count = 0;
+                    for v in y * src_h / h..((y + 1) * src_h).div_ceil(h) {
+                        let line = start + v * stride;
+                        for u in x * src_w / w..((x + 1) * src_w).div_ceil(w) {
+                            sum += u32::from(atlas[line + u]);
+                            count += 1;
+                        }
+                    }
+                    (sum / count) as u8
+                };
+                self.blend(left + x, y0 + y, color, alpha);
             }
         }
-        check(HUMAN_HINT, (0.0, 1.0));
-        check(Bar::Human.text(), (-2.8, 0.55));
-        check(RETURN_HINT, (2.4, 0.55));
-        assert_eq!(bar_label(Bar::Human, (500, 1000), unit).1, HUMAN_HINT);
-        let (_, status, hint) = bar_label(Bar::Human, (20, (112.0 * unit) as i16), unit);
-        assert_eq!((status, hint), (Bar::Human.text(), Some(RETURN_HINT)));
-        let (_, status, hint) = bar_label(Bar::Human, (20, (60.0 * unit) as i16), unit);
-        assert_eq!((status, hint), (Bar::Human.text(), None));
+    }
+
+    /// Distance from a pixel centre to a horizontal capsule. One physical
+    /// pixel of partial coverage keeps the curves smooth at fractional DPI.
+    fn capsule(&mut self, center: (f32, f32), size: (u16, u16), shade: u8, blur: f32) {
+        let (cx, cy) = center;
+        let r = f32::from(size.1) / 2.0;
+        let half = f32::from(size.0) / 2.0;
+        let pad = 3.0 * blur + 1.0;
+        let x0 = (cx - half - pad) as usize;
+        let x1 = self.width.min((cx + half + pad).ceil() as usize);
+        let y0 = (cy - r - pad) as usize;
+        let y1 = (self.pixels.len() / self.width).min((cy + r + pad).ceil() as usize);
+        for y in y0..y1 {
+            let dy = y as f32 + 0.5 - cy;
+            for x in x0..x1 {
+                let dx = ((x as f32 + 0.5 - cx).abs() - (half - r)).max(0.0);
+                let d = (dx * dx + dy * dy).sqrt() - r;
+                let coverage = if blur > 0.0 {
+                    0.55 * (-0.5 * (d.max(0.0) / blur).powi(2)).exp()
+                } else {
+                    (0.5 - d).clamp(0.0, 1.0)
+                };
+                self.blend(x, y, [shade; 3], (255.0 * coverage).round() as u8);
+            }
+        }
+    }
+
+    fn render(layout: &Layout, state: Bar, hover: bool, pressed: bool, focused: bool) -> Vec<u8> {
+        let [_, _, w, h] = layout.footer;
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        let p = layout.pill;
+        let mut canvas = Self {
+            width: w.into(),
+            pixels: vec![BACKGROUND; usize::from(w) * usize::from(h)],
+        };
+        let cy = p.middle;
+        let center = (f32::from(w) / 2.0, f32::from(cy));
+        let size = (p.width, p.height);
+        let edge = p.px(1).max(1) * 2;
+        canvas.capsule((center.0, center.1 + 4.0 * p.scale), size, 0, 4.0 * p.scale);
+        canvas.capsule(center, size, 49, 0.0);
+        canvas.capsule(
+            center,
+            (p.width.saturating_sub(edge), p.height.saturating_sub(edge)),
+            31,
+            0.0,
+        );
+
+        if let (Some((left, right)), Some(action)) = (p.button, state.button()) {
+            let human = state == Bar::Human;
+            let watching = state == Bar::Ai;
+            let status = if human { 245 } else { 183 };
+            let x = (w - p.width) / 2 + p.px(20);
+            let (icon, color) = if matches!(state, Bar::Human | Bar::Returning) {
+                ("@pointer", HUMAN_ICON)
+            } else {
+                ("@eye", [status; 3])
+            };
+            canvas.label(icon, x, cy, p, color);
+            let text_x = x + p.px(14 + mask(state.text()).1 / 2);
+            if human {
+                canvas.label(
+                    state.text(),
+                    text_x,
+                    cy.saturating_sub(p.px(6)),
+                    p,
+                    [status; 3],
+                );
+                canvas.label(RETURN_HINT, text_x, cy + p.px(7), p, [166; 3]);
+            } else {
+                canvas.label(state.text(), text_x, cy, p, [status; 3]);
+            }
+
+            let button = (f32::from(left + right) / 2.0, center.1);
+            let (bw, bh) = (right - left, p.px(26));
+            if focused && watching {
+                canvas.capsule(button, (bw + 3 * edge, bh + 3 * edge), 245, 0.0);
+                canvas.capsule(button, (bw + edge, bh + edge), 31, 0.0);
+            }
+            let (face, ink) = match (watching, human, pressed, hover) {
+                (true, _, true, _) => (196, 24),
+                (true, _, _, true) => (255, 24),
+                (true, _, _, _) => (245, 24),
+                (_, true, true, _) => (66, 245),
+                (_, true, _, true) => (52, 245),
+                (_, true, _, _) => (39, 245),
+                _ => (39, 166),
+            };
+            canvas.capsule(button, (bw, bh), face, 0.0);
+            canvas.label(action, (left + right) / 2, cy, p, [ink; 3]);
+        } else {
+            canvas.label(state.text(), w / 2, cy, p, [183; 3]);
+        }
+        canvas.pixels.into_flattened()
     }
 }
 
 #[test]
-fn desktop_human_bar_keeps_one_return_hint() {
-    for (bar, size, wraps) in [
-        (32, (360, 313), true),
-        (32, (1660, 313), false),
-        (32, (580, 36), true),
-        (64, (360, 313), true),
-        (64, (1660, 313), false),
-        (64, (1000, 80), true),
-    ] {
-        let shown = Layout::fit(size, (960, 276), 1, bar, true);
-        assert_eq!(shown.extra > 0, wraps, "{bar} {size:?}");
-        let [left, start, _] = shown.pill();
-        let (_, status, hint) = shown.caption(Bar::Human, (left, start), shown.unit());
-        let expected = if wraps {
-            (Bar::Human.text(), Some(RETURN_HINT))
-        } else {
-            (HUMAN_HINT, None)
-        };
-        assert_eq!((status, hint), expected, "{bar} {size:?}");
+fn footer_fits_and_never_targets_picture() {
+    for bar in [32, 60, 75, 120, 240] {
+        for width in [180, 300, 360, 540, 960, 1920] {
+            let picture = Layout::fit((width, 800), (960, 540), 1, bar, Bar::Ai).picture;
+            for state in [
+                Bar::Ai,
+                Bar::Human,
+                Bar::Taking,
+                Bar::Returning,
+                Bar::Unavailable,
+                Bar::OtherHuman,
+                Bar::NoPicture,
+                Bar::Lost,
+                Bar::Exited,
+            ] {
+                let shown = Layout::fit((width, 800), (960, 540), 1, bar, state);
+                let [x, y, w, h] = shown.footer;
+                let p = shown.pill;
+                assert_eq!(shown.picture, picture);
+                if width >= 300 && bar >= 60 {
+                    assert_eq!(p.height, p.px(38));
+                    assert!(
+                        p.middle - p.height / 2 >= 8 && h - p.middle - p.height.div_ceil(2) >= 8
+                    );
+                }
+                assert!(x + w <= width && y + h <= 800 && p.width <= w);
+                assert_eq!(y, shown.picture[1] + shown.picture[3]);
+                assert_eq!(p.button.is_some(), state.button().is_some());
+                if let Some((l, r)) = p.button {
+                    let mid = (y + p.middle) as i16;
+                    let first = (x + l) as i16;
+                    assert!(shown.on_button((first, mid)));
+                    assert!(!shown.on_button((first, mid - p.px(13) as i16)));
+                    assert!(!shown.on_button((first - 1, mid)));
+                    assert!(!shown.on_button(((x + r) as i16, mid)));
+                    assert!(!shown.on_button((first, y as i16 - 1)));
+                    let pill_left = (x + (w - p.width) / 2) as i16;
+                    for offset in [20, 34 + mask(state.text()).1 / 2] {
+                        assert!(!shown.on_button((pill_left + p.px(offset) as i16, mid)));
+                    }
+                    assert!(shown.point((first, mid), (960, 540)).is_none());
+                    assert!(p.px(mask(state.text()).1) + p.px(34) <= l - (w - p.width) / 2 + 1);
+                    assert!(p.px(mask(state.button().unwrap()).1) < r - l);
+                } else {
+                    assert!(p.px(mask(state.text()).1) < p.width);
+                }
+            }
+        }
+    }
+    let minimum = Layout::fit((300, FOOTER), (960, 540), 1, FOOTER, Bar::Human);
+    assert_eq!(minimum.picture[3], 0);
+    assert_eq!(minimum.footer[3], FOOTER);
+    assert_eq!(minimum.pill.height, 38);
+}
+
+#[test]
+fn footer_masks_have_ink_and_clear_side_bearings() {
+    let (stride, atlas) = &*MASK_PIXELS;
+    let mut start = 0;
+    for h in ROW_HEIGHTS {
+        for &(name, width) in MASKS {
+            let w = usize::from(width) * h / 16;
+            let pixels = &atlas[start..start + stride * h];
+            assert!(
+                pixels
+                    .chunks_exact(*stride)
+                    .any(|row| row[..w].iter().any(|&v| v > 150)),
+                "{name}"
+            );
+            assert!(
+                pixels[..w]
+                    .iter()
+                    .chain(&pixels[(h - 1) * stride..][..w])
+                    .all(|&v| v < 128),
+                "{name}"
+            );
+            assert!(
+                pixels
+                    .chunks_exact(*stride)
+                    .all(|row| row[0] < 128 && row[w - 1] < 128),
+                "{name}"
+            );
+            start += stride * h;
+        }
+    }
+}
+
+#[test]
+fn footer_masks_and_button_feedback() {
+    for bar in [60, 75, 120] {
+        for state in [Bar::Ai, Bar::Human] {
+            let shown = Layout::fit((900, 600), (800, 400), 1, bar, state);
+            let idle = Footer::render(&shown, state, false, false, false);
+            let hover = Footer::render(&shown, state, true, false, false);
+            let pressed = Footer::render(&shown, state, true, true, false);
+            assert!(idle != hover && hover != pressed && pressed != idle);
+            assert_eq!(
+                idle.chunks_exact(3).any(|p| p == HUMAN_ICON),
+                state == Bar::Human
+            );
+        }
     }
 }
 
@@ -826,6 +983,8 @@ impl Surface {
                 | EventMask::FOCUS_CHANGE
                 | EventMask::BUTTON_PRESS
                 | EventMask::BUTTON_RELEASE
+                | EventMask::ENTER_WINDOW
+                | EventMask::LEAVE_WINDOW
                 | EventMask::POINTER_MOTION;
         }
         let background = layout.pixel(if form { FORM_BG } else { BACKGROUND });
@@ -880,7 +1039,7 @@ impl Surface {
                 hints[5..9].copy_from_slice(&[w, h, w, h]);
             } else {
                 hints[0] = (1 << 4) | (1 << 7);
-                hints[5..7].copy_from_slice(&[w.min(300), h.min(BAR)]);
+                hints[5..7].copy_from_slice(&[w.min(300), h.min(u32::from(FOOTER))]);
                 hints[11..15].copy_from_slice(&[w, h, w, h]);
                 if position.is_some() {
                     hints[0] |= (1 << 2) | (1 << 9); // PPosition | PWinGravity
@@ -1012,81 +1171,6 @@ impl Surface {
         }
         Ok(())
     }
-
-    /// The bar: one state and one button. All of it changes colour with the state.
-    fn bar(&self, x: &X, shown: &Layout, state: Bar, pressed: bool, focused: bool) -> Result<()> {
-        const WHITE: [u8; 3] = [255; 3];
-        let [back, inner, mut button, label] = match state {
-            Bar::Human => [[194, 65, 12], [154, 52, 18], WHITE, [154, 52, 18]],
-            Bar::Taking | Bar::Returning => [[85, 65, 16], [107, 81, 24], [75, 58, 22], WHITE],
-            Bar::Ai => [BACKGROUND, [68, 76, 81], [37, 99, 235], WHITE],
-            _ => [[34, 36, 39], [52, 56, 59], [52, 56, 59], WHITE],
-        };
-        if pressed {
-            button = button.map(|channel| channel / 4 * 3);
-        }
-        let unit = shown.unit();
-        let px = |cells: f32| (cells * unit).round() as i16;
-        let middle = (shown.size.1 - shown.extra - shown.bar / 2) as i16;
-        // The server draws every shape as a line with round ends.
-        let draw = |line: &[[i16; 2]], width: i16, color| -> Result<()> {
-            let pen = ChangeGCAux::new()
-                .foreground(self.layout.pixel(color))
-                .line_width(u32::from(width.unsigned_abs()));
-            x.change_gc(self.gc, &pen)?;
-            let points: Vec<_> = line.iter().map(|&[x, y]| Point { x, y }).collect();
-            x.poly_line(CoordMode::ORIGIN, self.xid, self.gc, &points)?;
-            Ok(())
-        };
-        let [left, start, end] = shown.pill();
-        let (left, status, hint) = shown.caption(state, (left, start), unit);
-        let round = px(6.0);
-        let level = |from, to| [[from, middle], [to, middle]];
-        let total = shown.bar + shown.extra;
-        let background = (shown.size.1 - total + total / 2) as i16;
-        draw(
-            &[[0, background], [shown.size.0 as i16, background]],
-            total as i16,
-            back,
-        )?;
-        draw(&level(left + round, end - round), 2 * round, inner)?;
-        let text = |text, range, shape, color| -> Result<()> {
-            let (pen, strokes) = bar_strokes(text, range, middle, unit, shape);
-            for stroke in strokes {
-                draw(&stroke, pen, color)?;
-            }
-            Ok(())
-        };
-        let right = if state.button().is_some() { start } else { end };
-        let shape = if hint.is_some() && shown.extra == 0 {
-            (-2.8, 0.55)
-        } else {
-            (0.0, 1.0)
-        };
-        let caption = (left + px(5.0), right - px(5.0));
-        text(status, caption, shape, WHITE)?;
-        if let Some(hint) = hint {
-            if shown.extra == 0 {
-                text(hint, caption, (2.4, 0.55), WHITE)?;
-            } else {
-                let offset = f32::from((shown.bar + shown.extra) / 2) / unit;
-                text(
-                    hint,
-                    (caption.0, shown.size.0 as i16 - px(5.0)),
-                    (offset, 0.85),
-                    WHITE,
-                )?;
-            }
-        }
-        if let Some(action) = state.button() {
-            if focused && state == Bar::Ai {
-                draw(&level(start + round, end - round), 2 * round + 2, WHITE)?;
-            }
-            draw(&level(start + round, end - round), 2 * round, button)?;
-            text(action, (start + px(5.0), end - px(5.0)), (0.0, 1.0), label)?;
-        }
-        Ok(())
-    }
 }
 
 fn wait_events(x: &X, end: Instant) -> Result<()> {
@@ -1159,7 +1243,7 @@ fn bar_height(x: &X, fallback: u16) -> Result<u16> {
         .flatten()
         .filter(|value| value.is_finite() && *value > 0.0)
         .reduce(f32::max);
-    Ok((BAR as f32 * scale.unwrap_or(f32::from(fallback)).clamp(0.75, 4.0)).round() as u16)
+    Ok((f32::from(FOOTER) * scale.unwrap_or(f32::from(fallback)).clamp(1.0, 4.0)).round() as u16)
 }
 
 struct Sample {
@@ -1567,7 +1651,7 @@ impl Viewer {
             extent,
             self.scale(),
             self.bar_height,
-            self.desktop() && state == Bar::Human,
+            state,
         );
         if !self.desktop() {
             // The paint witness reads the picture from the corner.
@@ -1578,10 +1662,19 @@ impl Viewer {
         let [left, top, width, height] = shown.picture;
         let resized = (width > 0 && height > 0 && (width, height) != extent)
             .then(|| resize(&self.pixels, extent, (width, height)));
+        // Rasterize before grabbing the X server, only on UI changes.
+        let footer = (self.dirty
+            || self
+                .presented
+                .is_none_or(|(old, _)| old.footer != shown.footer))
+        .then(|| {
+            let hover = self.pointer.is_some_and(|point| shown.on_button(point));
+            Footer::render(&shown, state, hover, self.pressed, self.keyboard_button)
+        });
         let paint = || -> Result<()> {
             if self
                 .presented
-                .is_none_or(|(old, _)| old.picture != shown.picture)
+                .is_none_or(|(old, _)| old.picture != shown.picture || old.footer != shown.footer)
             {
                 self.x.clear_area(false, s.xid, 0, 0, 0, 0)?;
             }
@@ -1594,14 +1687,22 @@ impl Viewer {
                     (limit, state.dim()),
                 )?;
             }
-            if self.dirty {
-                s.bar(&self.x, &shown, state, self.pressed, self.keyboard_button)?;
+            if let Some(rgb) = &footer {
+                let [x, y, w, h] = shown.footer;
+                if !rgb.is_empty() {
+                    s.put_rgb(&self.x, (x, y), (w, h), rgb, (limit, false))?;
+                }
+                let title = if state == Bar::Ai {
+                    "AI has control"
+                } else {
+                    state.text()
+                };
                 s.title(
                     &self.x,
                     &if self.desktop() {
-                        format!("{} · {} · {:.6}", state.text(), self.title, self.session)
+                        format!("{} · {} · {:.6}", title, self.title, self.session)
                     } else {
-                        format!("{} · {:.6} · {}", self.title, self.session, state.text())
+                        format!("{} · {:.6} · {}", self.title, self.session, title)
                     },
                 )?;
             }
@@ -1850,6 +1951,19 @@ impl Viewer {
                 }
             }
             _ => {}
+        }
+        let pointer = match &event {
+            Event::EnterNotify(e) if e.event == xid => Some((e.event_x, e.event_y)),
+            Event::LeaveNotify(e) if e.event == xid => None,
+            Event::MotionNotify(e) if e.event == xid => Some((e.event_x, e.event_y)),
+            _ => self.pointer,
+        };
+        if pointer != self.pointer {
+            if let Some((shown, _)) = self.presented {
+                let over = |point| shown.on_button(point);
+                self.dirty |= self.pointer.is_some_and(over) != pointer.is_some_and(over);
+            }
+            self.pointer = pointer;
         }
         let point = |x, y| {
             self.presented
@@ -2894,6 +3008,7 @@ fn run_viewer(
         pixels: Vec::new(),
         prior_focus: None,
         pressed: false,
+        pointer: None,
         presented: None,
         at: (0, 0),
         hidden: matches!(place, Place::Desktop { .. }),

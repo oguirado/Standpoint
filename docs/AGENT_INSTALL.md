@@ -140,7 +140,7 @@ PREFIX="$WORK/native"
 APP=$(realpath -e "$PREFIX/current/app")
 ```
 
-Use a fresh private prefix. Expect install and verify to report the same revision, generation and manifest digest. Use `"$APP/bin/standpoint"` as the absolute command in the [MCP client template](#connect-your-mcp-client).
+Use a private prefix. Expect install and verify to report the same revision, generation and manifest digest. After a system Python update, the active generation can be verified, upgraded or removed when its files still match its own install receipt. Install and uninstall clear unselected generations recorded as unfinished by the installer and report receiptless generations they keep. Use `"$APP/bin/standpoint"` as the absolute command in the [MCP client template](#connect-your-mcp-client).
 
 ### Supported CPython
 
@@ -164,7 +164,7 @@ Release wheels built from this revision use CPython's stable ABI. One `cp312-abi
 
 Every detail names the required tag. `install.sh bootstrap` keeps its own early checks and messages. For an abi3 release it refuses a contradicting pin or a writable interpreter with `artifact_drift: python` and an older, flagged or foreign CPython with `python_abi_mismatch` or `wrong_python_abi` on both architectures.
 
-The published dependency matrix retains NumPy 2.2.6 and Pillow 11.3.0 for CPython 3.12 and 3.13 on both architectures. CPython 3.14 retains Pillow 11.3.0, which publishes wheels for both architectures, and uses NumPy 2.3.2, the earliest stable NumPy release with wheels for that interpreter on both architectures. [NumPy wheel files](https://pypi.org/project/numpy/2.3.2/#files) · [Pillow wheel files](https://pypi.org/project/pillow/11.3.0/#files)
+Published manifests without a dependency matrix require CPython 3.12. The quick installer and published bootstrap fetch that manifest's pinned dependencies. New manifests on both architectures retain the CPython 3.12 wheelhouse pins and include pinned NumPy 2.2.6 and Pillow 11.3.0 for CPython 3.13. CPython 3.14 uses NumPy 2.3.2 and Pillow 11.3.0. [NumPy wheel files](https://pypi.org/project/numpy/2.3.2/#files) · [Pillow wheel files](https://pypi.org/project/pillow/11.3.0/#files)
 
 | Environment and CPython | Install route | Standpoint build and dependency wheels | Measured stage |
 |---|---|---|---|
@@ -355,7 +355,7 @@ Standpoint starts what you can start yourself: a binary, a script with any inter
 
 The file starts as it is, with its arguments, on the private display, bus and home of the session. So a program shows its first-start dialogs, because its private home is new. Standpoint adds no argument of its own. LibreOffice 24.2 can crash by itself after such a start and then shows "Document Recovery". Pass `--nologo` to start it without its logo and its tip. A program that the desktop starts through a user service, such as a snap package like Ubuntu's Firefox, is refused with its reason in `child_stderr_tail`: use Google Chrome as a Browser session, or the program's own package. Every process that it starts belongs to the session, also after the launcher has ended. The main window is the first ready window that one of these processes shows. A program that hands over to an application on the session bus finds only the private bus. A set-user-ID file runs without the rights of its owner.
 
-The launch receipt records what ran and decides nothing. `program_launcher.image.program` has the `entry` that was started, its `sha256` (`null` above 8 MiB or for a file that you cannot read) and its `interpreter`. `program_launcher.processes` lists the processes from the window up to the launcher, and `program_image` names the file of the process that owns the window. A file that was replaced since its name was resolved is refused with `executable_replaced`. `program_launcher.file_unchanged` is `false` when it was replaced after that.
+The launch receipt records what ran and decides nothing. `program_launcher.image.program` has the `entry` that was started, its `sha256` (recorded for readable scripts up to 64 KiB, otherwise `null`) and its `interpreter`. `program_launcher.processes` lists the processes from the window up to the launcher, and `program_image` names the file of the process that owns the window. A file that was replaced since its name was resolved is refused with `executable_replaced`. `program_launcher.file_unchanged` is `false` when it was replaced after that.
 
 A program that does not open answers with the reason:
 

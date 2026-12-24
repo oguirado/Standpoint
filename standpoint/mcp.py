@@ -26,6 +26,7 @@ from standpoint.control import (
     decode_message, project_reply_remedy, stdio_lines,
 )
 from standpoint.effects import delivery_evidence
+from standpoint.mcp_aliases import Aliases, advertised_schema, is_run_alias
 from standpoint.observation import LENS_SCHEMA, PNG, SCHEMA as OBSERVATION_SCHEMA, TARGET_PAGE_SCHEMA, mcp_observation
 from standpoint.program import _dispatch_trace
 from standpoint.protocol import RUN, RUN_TOOL, endpoint_tools, mcp_input_schema, refusal_message, validate
@@ -544,6 +545,7 @@ class _McpSession:
         self.control = control
         self.identity = identity
         self.initialized = False
+        self.aliases = Aliases()
 
     def response(self, key, message, refusal, call):
         if refusal is not None:
@@ -555,6 +557,7 @@ class _McpSession:
             code = error.code if type(error.code) is int else -32602
             if code == -32602:
                 tools = getattr(self.control, "manifest", {}).get("tools")
+                error.data = self.aliases.error(error.data)
                 text = refusal_message(error, message.get("params"), tools)
                 return _reply(message_id, error={"code": code, "message": text, "data": error.data})
             text = _REFUSALS.get(code, "Internal error")
@@ -584,7 +587,7 @@ class _McpSession:
         elif not self.initialized:
             raise InvalidRequest(-32600)
         elif method == "tools/list":
-            result = {"tools": [tool | {"inputSchema": mcp_input_schema(tool["inputSchema"])}
+            result = {"tools": [tool | {"inputSchema": advertised_schema(tool["name"], mcp_input_schema(tool["inputSchema"]))}
                                 for tool in self.control.manifest["tools"]]}
         elif method == "tools/call":
             name, arguments = params.get("name"), params.get("arguments", {})
@@ -592,8 +595,11 @@ class _McpSession:
                 raise InvalidRequest(-32602, "/name", "type", "tool name")
             if not isinstance(arguments, dict):
                 raise InvalidRequest(-32602, "/arguments", "type", "object")
+            aliases = self.aliases if name.startswith("standpoint_") else None
+            if aliases is not None:
+                arguments = aliases.arguments(name, arguments)
             return _tool_reply(message_id, self.control.dispatcher, name, arguments, self.identity, call.ingress_ns,
-                               call=call)
+                               call=call, aliases=aliases)
         else:
             raise InvalidRequest(-32601)
         return _reply(message_id, result=result)
@@ -885,11 +891,11 @@ def _settled_cancelled_proposal(dispatcher, actor, request, sha, ready):
         return reply
 
 
-def _tool_reply(message_id, dispatcher, name, arguments, identity, started, *, call=None):
+def _tool_reply(message_id, dispatcher, name, arguments, identity, started, *, call=None, aliases=None):
     # Keep request evidence pinned through context publication and the last file read.
     scope = getattr(type(dispatcher), "_mcp_reply_scope", None)
     with scope(dispatcher, arguments) if scope is not None else nullcontext():
-        return _render_tool_reply(message_id, dispatcher, name, arguments, identity, started, call=call)
+        return _render_tool_reply(message_id, dispatcher, name, arguments, identity, started, call=call, aliases=aliases)
 
 
 def _run_wait_view(dispatcher, dispatch, arguments, identity, call, reply):
@@ -957,7 +963,7 @@ def _observe_run_wait(dispatcher, dispatch, lease, identity, call, now):
     return observed if call.refusal(monotonic_ns()) is None else None
 
 
-def _render_tool_reply(message_id, dispatcher, name, arguments, identity, started, *, call):
+def _render_tool_reply(message_id, dispatcher, name, arguments, identity, started, *, call, aliases=None):
     # The cooperative dispatcher binds only an authenticated, request-scoped
     # owner and carries this clock through its last pre-input check.
     cooperative = getattr(dispatcher, "dispatch_mcp_call", None) if call is not None else None
@@ -967,7 +973,10 @@ def _render_tool_reply(message_id, dispatcher, name, arguments, identity, starte
     trace = []
     token = _dispatch_trace.set(trace)
     try:
-        if cooperative is not None:
+        if (aliases is not None and name == RUN_TOOL and is_run_alias(arguments.get("run_id"))
+                and (registry := getattr(dispatcher, "registry", None)) is not None and name in registry._tools):
+            reply = dispatcher._run_refusal("unknown_run")
+        elif cooperative is not None:
             reply = cooperative(name, arguments, identity, call)
             if name == RUN_TOOL:
                 reply = _run_wait_view(dispatcher, cooperative, arguments, identity, call, reply)
@@ -979,7 +988,8 @@ def _render_tool_reply(message_id, dispatcher, name, arguments, identity, starte
         else:
             reply = dispatcher.dispatch_mcp(name, arguments, identity)
     except InvalidRequest as error:
-        error.data = _argument_error_data(error.data, arguments, dispatcher, name, identity)
+        refused = aliases.correction_arguments(arguments) if aliases is not None else arguments
+        error.data = _argument_error_data(error.data, refused, dispatcher, name, identity)
         raise
     finally:
         _dispatch_trace.reset(token)
@@ -1012,6 +1022,8 @@ def _render_tool_reply(message_id, dispatcher, name, arguments, identity, starte
                                           or view.get("schema") == OBSERVATION_SCHEMA and "frame" in view):
                 projected = mcp_observation(view)
                 reply = reply | {key: projected if view is container else container | {"observation": projected}}
+    if aliases is not None:
+        reply = aliases.reply(reply)
     return _encode_tool_reply(message_id, reply, image, started=started, admitted=admitted,
                               dispatched=dispatched, call=call, spans=spans, dispatch_spans=dispatch_spans)
 

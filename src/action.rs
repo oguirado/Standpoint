@@ -71,6 +71,8 @@ pub struct Action {
     pub(crate) y: Option<i32>,
     #[serde(deserialize_with = "nullable")]
     pub(crate) keysym: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) count: Option<u8>,
     #[serde(deserialize_with = "nullable")]
     pub text: Option<String>,
     #[serde(deserialize_with = "nullable")]
@@ -177,7 +179,8 @@ impl Hold {
     /// The keysym of one held or tapped key.
     pub(crate) fn key(name: &str) -> Result<u32> {
         require(name.chars().count() <= 16, "unsupported_key")?;
-        let (keys, _) = chord(name).map_err(|_| Fault::refuse("unsupported_key"))?;
+        let (keys, _) =
+            chord(&name.to_lowercase()).map_err(|_| Fault::refuse("unsupported_key"))?;
         let [key] = keys[..] else {
             return Err(Fault::refuse("unsupported_key"));
         };
@@ -390,8 +393,15 @@ fn keysym(name: &str) -> Option<u32> {
         })
 }
 
-/// The keysyms of a chord, modifiers first, and its name in that order and in lower case.
+/// A bare character keeps its case so the keyboard can reach its actual level.
+/// Chords and key names are canonicalized in lower case, with modifiers first.
 pub(crate) fn chord(name: &str) -> Result<(Vec<u32>, String)> {
+    if name.chars().count() == 1
+        && name != "+"
+        && let Some(sym) = keysym(name)
+    {
+        return Ok((vec![sym], name.to_owned()));
+    }
     let name = name.to_lowercase();
     // The last plus of `ctrl++` is the key.
     let (held, key) = match name.strip_suffix("++") {
@@ -427,6 +437,14 @@ pub(crate) fn sendable(keys: &[u32], browser: bool) -> Result<()> {
                 .any(|name| chord(name).is_ok_and(|(withheld, _)| withheld == keys))
     });
     row.map_or(Ok(()), |(reason, _, _)| Err(Fault::refuse(reason)))
+}
+
+pub(crate) fn caret_chord(keys: &[u32], editing: bool) -> bool {
+    keys.split_last().is_some_and(|(&key, held)| {
+        held.iter().all(|key| matches!(key, 0xffe1 | 0xffe3))
+            && (matches!(key, 0xff50..=0xff57)
+                || editing && matches!(key, 0xff08 | 0xff09 | 0xffff))
+    })
 }
 
 impl Action {
@@ -566,6 +584,22 @@ impl Proposal {
             .ok_or_else(|| Fault::refuse("invalid_expectation_region"))?;
         Ok((r.x, r.y, r.w, r.h))
     }
+
+    pub(crate) fn clipped_raster_region(
+        &self,
+        width: u16,
+        height: u16,
+    ) -> Result<(u16, u16, u16, u16)> {
+        let (x, y, w, h) = self.raster_region()?;
+        if x >= width || y >= height {
+            return Err(Fault::wire(
+                "out_of_bounds",
+                "/decision/expectation/region",
+                &format!("{width}×{height} frame"),
+            ));
+        }
+        Ok((x, y, w.min(width - x), h.min(height - y)))
+    }
     /// The region a visual change is awaited in (whole frame when unset); `None` expects none.
     pub(crate) fn expected_change(&self, w: u16, h: u16) -> Option<(u16, u16, u16, u16)> {
         let e = &self.decision.expectation;
@@ -646,6 +680,15 @@ impl Proposal {
             "invalid_pointer_gesture",
         )?;
         require((a.kind == "hold") == a.hold.is_some(), "invalid_hold")?;
+        if let Some(count) = a.count {
+            require((1..=100).contains(&count), "invalid_key_count")?;
+            require(
+                m == Mode::Visual
+                    && matches!(a.kind.as_str(), "key" | "key_visible")
+                    && caret_chord(&a.chord()?, true),
+                "unsupported_key_count",
+            )?;
+        }
         match a.kind.as_str() {
             "guest_click" | "guest_key" if m != Mode::Visual => {
                 require(

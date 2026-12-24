@@ -1,5 +1,95 @@
 # Changelog
 
+## 0.0.45 — 2026-12-24
+
+### What you will notice
+
+- The public install command works again on ARM and works on filesystems used by containers such as Google Colab. You can remove Standpoint after a system Python update.
+- Use Chrome’s calendar and colour picker. When Standpoint cannot act on a page, it can still show the page and tell you how to recover.
+- Plans accept more ways of writing a step. Standpoint calls a press done only when it can see what the press accomplished.
+- Scrolling a page took about half the time in the paired test. The reply tells you how far it moved and how much is left.
+- Programs open faster, and so do pages opened without a picture.
+- The window has a new control bar with readable lettering.
+- IDs in MCP replies are shorter.
+
+### Browser
+
+- **HIT2** (`d267146`) A position press can name the control or cover it found, and a field click can proceed when that same field gained focus after the look. The change in retries was not measured.
+- **PAINT2** (`1d8be6b`) Pictures wait for the page to paint within the document viewport, while requests for targets alone can proceed without that wait. In paired flights on one x86_64 machine at `e53aa2b`, release testers measured page openings without a picture at 1,433 ms, down from 2,045 ms against 0.0.44, with the first look afterwards taking 123 ms more.
+- **PAINT3** (`26f742a`) Standpoint checks the paint around listed controls and warns when the picture is still incomplete. Its separate effect was not measured.
+- **PAINT4** (`15abb94`) A picture with a paint warning can still take position actions after the native region check. Its separate effect was not measured.
+- **WHEEL1** (`b4fa97f`) A wheel can settle from page movement or from a custom scroller’s visible change, and an unchanged end-of-page wheel stays `UNPROVED`. Its separate timing was not measured.
+- **CARET1** (`52523bf`) A single blinking caret inside the focused field no longer invalidates position input by itself. The remaining caret delay was not measured.
+- **DEAD1** (`e53aa2b`) An unsupported or still-changing page can return a picture and recovery advice without offering input on that picture. Its separate effect was not measured.
+- **POP7** (`2fc7112`) An owned popup remains usable when its opener closes, and a select list inside an open shadow root can be used. Release testers made each previous failure happen in ten of ten trials and saw neither after the fixes.
+- **DOWN9** (`f5d1c28`) Up and Down can settle when the browser collapses a selection to the expected boundary. Timing was not measured.
+
+### Programs
+
+- **OPEN2** (`c461058`) Opening a Program skips repeated hashing of binaries. In paired flights on one x86_64 machine at `e53aa2b`, release testers measured 850 to 730 ms for Tk and 780 to 660 ms for GTK against 0.0.44.
+- **LOSTX1** (`0904102`) A failed private display start distinguishes a display that never became ready from an ordinary startup error. The frequency of each failure was not measured.
+- **PILL1** (`56c7079`) The viewer’s control bar uses Cantarell lettering that scales with the window. Its effect on use was not measured.
+- **KEYS9** (`38c746a`) A bare capital key preserves its case, and shifted symbols are checked against the active keyboard layout. Release testers reproduced the lowercase fault ten times in ten attempts and saw it disappear after the fix, but the shifted-symbol checks were not separately measured.
+- **HIT7** (`e6686e5`) A Program press checks again for changes after hover, and a relative hold in a close-up scales to the intended endpoint. The remaining replacement window was not measured.
+- **PROOF7** (`6acc964`) Visible buttons keep their names in oversized windows, Return and Escape can prove a dialog closed, and typing settles through a terminal’s blinking block cursor or a longer text’s extended wait. Release testers reproduced the old faults ten times in ten attempts each for oversized windows, dialog keys, terminal typing and a 1,000-letter text, and saw them disappear after the fixes.
+
+### Replies
+
+- **FORM2** (`334a36c`) Short Browser plans can infer proof for ordinary actions, including a link or form that navigates and clicks that prove focus. Its separate effect was not measured.
+- **KEYS3** (`234d2b0`) Send repeated navigation or deletion keys with `count` and read `keys_sent` for acknowledged presses. Release testers on the paired x86_64 cut `21a2b3e` saw zero false settlements in ten counted-key trials.
+- **SAY1** (`2638699`) Chrome’s date and colour pickers can stay observable, and end-of-page advice can use a successor the reply already contains. Its separate effect was not measured, and the picker results below are for the combined cut.
+- **SHORT1** (`056103c`) MCP uses shorter names for issued IDs, including those in suggested requests. The change in reply size was not measured.
+- **FORM3** (`2fd3d37`) A Browser plan can recognize a form’s Enter key, and a proved Program position click can ground the following short editing steps. Its separate effect was not measured.
+- **SAY2** (`bc3714a`) Popup advice distinguishes Return to keep a choice from Escape to cancel, including when typing opened the popup. The change in retries was not measured.
+- **WHEEL2** (`eeb687d`) Browser wheel replies can report distance moved and remaining, and visual effect regions are clipped to the picture. In paired flights on one x86_64 machine at `21a2b3e`, release testers measured a page wheel at 519 ms down from 1,121 ms on 0.0.44.
+- **FORM4** (`cf9d9f5`) Short steps can carry explicit proof, a wait or a key target, and plans can verify rich-editor edits, dialogs and click effects through readback. Its separate effect was not measured, and the task results below are for the combined cut.
+- **TRUE9** (`f1a8f9f`) Inferred Browser click proof needs an attributable visible effect, and counted deletion checks the exact edit at the selection or caret. Release testers on the paired x86_64 cut `21a2b3e` saw zero false settlements in 90 dead presses and 20 list trials.
+- **WANT9** (`e188f06`) An offered first Browser click can be sent when the requested proof is unavailable, then stop `UNPROVED` unless the observed result establishes that proof. Its separate effect was not measured.
+
+### Tests
+
+- **LAB5** (Lab `cc7ba46`) The Lab checks MCP aliases, current Run schemas and serial Run discovery against real reply forms. The effect on users was not measured.
+- **SETUP9** (`be8fafc`) Quick install supplies the pinned dependencies for older ARM releases, and verified installations can be replaced or removed after system Python changes. Release testers reproduced the ARM quick install, uninstall after a Python update and upgrade failures ten times in ten attempts each and saw them disappear after the fixes.
+- **LAST9** (`21a2b3e`) An interrupted installer can clear its recorded unfinished generation and report receiptless generations it retained, and document wheels can settle again with movement. Release testers reproduced the interrupted-install fault ten times in ten attempts and saw it disappear after the recovery fix, and the paired wheel timing above includes the document-wheel fix.
+- **DISK9** (`5e719cc`) The installer publishes files using named temporaries on container filesystems that lack the previous publication primitive. Install time was not measured.
+
+### For agents that already use 0.0.44
+
+Use the short IDs from the current MCP connection. They last at most for that connection and may expire earlier as its table fills. The original long IDs are still accepted and remain on disk. A key can carry `count` for supported navigation and deletion keys. Choose the supported chord from the view and use `keys_sent` to check acknowledged presses.
+
+A requested picture can arrive with `browser_visual_pending`. Read the warning and use the offered actions. If you open without a picture and immediately press by position, the action can be refused, so observe before retrying. An effect region is clipped to the current picture or close-up. Points outside it and regions with no overlap return `out_of_bounds`. For an ordinary Chrome popup, send `key_visible` in the popup box with Return to keep the choice or Escape to cancel, then observe again. A display-only picture offers recovery advice and carries no action context.
+
+### Known issues
+
+- SAY1 and SAY2 restore observations and recovery for native pickers. A separate native menu or recognized password or payment suggestion can still block page input. A button beside an open list can still refuse with `stale_focus`. The full native-list matrix was not measured again.
+- CARET1 repairs a narrow case of the blinking-caret refusal. Hover movement and other caret changes can still cause `stale_region`; the earlier 0.64 s delay was not remeasured. HIT2 repairs focus gained by the same Browser receiver, while a changed receiver can still return `stale_target`. An effect elsewhere can still return `UNPROVED`, with `result.changed` when available.
+- HIT7 checks for changes after hover. A button replaced while the pointer first rests on it, within about 0.4 s, can still receive the press.
+- Inner-frame input can still be refused, and a frame that takes the point or focus just after the final check can leave the step `UNPROVED`.
+- Only the first step of a Browser or Program Run may be a press. Later presses still stop before input with `look_first`.
+- A Run that stops after an input omits the new view if you omit `return`. Ask for `"return": "compact"` to get the new view.
+- The earlier visual-editor comparison solved 4 of 20 tasks with either client method. The solve rate with the built-in close-up was not measured.
+- The older Browser click-by-target readings of 228 ms on 0.0.41 and 251 ms on 0.0.42 were from one window. The earlier paired GTK typing readings of 163 to 185 ms since 0.0.43 were not remeasured on that workload.
+- Closing the viewer during a human turn still returns control silently. Observe for the handback and fresh context.
+- QUICK2’s IPv4 retry remains available. Timing on the stalled IPv6 route was not measured. `quick.sh --uninstall` removes the entire version folder, including any files you added to it.
+- A Program that needs the desktop user service, such as Ubuntu’s Firefox snap, still reports a launch refusal. A Program save can still return `UNPROVED` with `program_window_changed` after writing the file.
+- PAINT2 and PAINT3 add checks and warnings for incomplete pictures. A solid-colour page can still look blank, and a dialog at the start of loading can still produce `LAUNCH_FAILED` with `cdp_read_failed`.
+- Whole-page text containers still belong to their issuing view. Read the main receipt as well as any focus receipt to establish text delivery in a Run.
+- A map that ignores the wheel can still yield a settled result when something else changes in the named region. Some canvas drags can still return `UNPROVED` after the intended effect.
+- A counted deletion over an emoji flag can remain unproved, and a capital letter with a repeat count can be refused. A hold shorter than about 0.66 s is still one press. On a loaded machine, GNOME Calculator can return `UNPROVED` for a key that arrived.
+- Five buttons with the same name can still need the picture. Time, date and colour fields are still omitted from the list of controls.
+
+### Release evidence
+
+This version does not save turns on ordinary web tasks. In the first pass at `772214b`, release testers solved 93 of 95 web tasks in 471 turns with a small local model on one GPU and 32 tasks in flight. Three passes on 0.0.44 solved 94 to 95 in 458 to 472 turns. The earlier turn savings disappeared after Run presses began requiring visible proof, and the 442-turn target was missed. One false “done” came from a task that expected a refusal specific to 0.0.44, and the other came from the agent ignoring four `UNPROVED` replies.
+
+On one x86_64 machine at `21a2b3e`, release testers ran paired flights against 0.0.44. A Browser press by name went from 262 to 251 ms, within measurement noise. A Tk press away from the pointer went from 454 to 456 ms, and a drag from 768 to 770 ms. A single key, a single capital letter and a 1,000-letter text were not timed. The wheel timing and false-settlement trials above use this cut. The opening timings use `e53aa2b`.
+
+At `cf9d9f5`, release testers used a small local model on one GPU with 32 tasks in flight. On 40 new web tasks, the two passes solved 39 and 40, with no silently empty picture in 80 openings, compared with 17 of 36 on 0.0.44. The model solved all 59 desktop tasks in 283 turns. It solved 31 of 32 tasks whose content starts lower in 276 turns, down from 329 on 0.0.44.
+
+Calendar and colour picker tasks went from 1 of 6 on 0.0.44 to 5 and 6 of 6. The model solved all 20 pages with banners, cookie notices or chats in both passes, using 270 and 297 turns against 308 and 296. It solved 35 of 38 tasks with previously untried controls, up from 34. One task at a time took 20.0 seconds against 20.8 seconds on 0.0.44, with 6% more turns.
+
+The `lab.lock` pin matches Lab HEAD `7287de7061e4ff1a99a674dc1e17d8947ec40e52`. The revision equality required by the [exact-pair rule](docs/RUNBOOK.md#release-qualification) holds. Full installed exact-pair qualification is pending.
+
 ## 0.0.44 — 2026-12-23
 
 ### What you will notice

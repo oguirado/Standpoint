@@ -25,7 +25,7 @@ Python owns session custody, MCP recovery and observations, including live-frame
 
 ## Support
 
-Version 0.0.44 lets people take over a session in its window and return it to the agent, starts Programs through ordinary launchers, and keeps working on busy Browser pages. Full installed exact-pair qualification is pending. [Release notes](CHANGELOG.md#0044--2026-12-23)
+Version 0.0.45 repairs quick install on ARM, makes Chrome's calendar and colour picker usable, and gives agents shorter IDs and clearer replies when pages cannot be acted on. Full installed exact-pair qualification is pending. [Release notes](CHANGELOG.md#0045--2026-12-24)
 
 | Surface | Evidence |
 |---|---|
@@ -117,3 +117,5 @@ Use the [bug report template](.github/ISSUE_TEMPLATE/bug_report.md) for ordinary
 ## License
 
 Standpoint is licensed under `AGPL-3.0-only`. See [LICENSE](LICENSE). The locked Rust dependency metadata lists compatible permissive terms or a permissive choice, including the Unicode terms required by `unicode-ident`. NumPy uses BSD-3-Clause and Pillow uses permissive HPND or MIT-CMU terms depending on the release. Redistribution of dependency wheels also carries the bundled-library terms. Review the GCC Runtime Library Exception in the NumPy wheel and the FreeType license options in the Pillow wheel when redistributing those builds.
+
+The viewer's pre-rendered labels use Cantarell Regular (SIL Open Font License 1.1).

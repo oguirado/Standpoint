@@ -160,10 +160,11 @@
       }
     },
     "ClipboardKind": {"enum": ["copy", "paste"]},
+    "KeyCount": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Presses of a caret, Tab, BackSpace or Delete chord, with optional Ctrl and Shift."},
     "OwnedKeysym": {
       "type": "string",
       "minLength": 1,
-      "description": "One character or key name of the session's keyboard layout, after any of ctrl+, alt+, shift+ and super+, like a, Return, ctrl+space, shift+F10 or ctrl+shift+Left. A few chords are refused with their reason: in a browser those that close its window or open developer tools.",
+      "description": "One character or key name of the session's keyboard layout, after any of ctrl+, alt+, shift+ and super+, like a, Return, ctrl+space, shift+F10 or ctrl+shift+Left. A bare capital letter or sign uses its own keyboard level. Key names and chords with explicit modifiers are case-insensitive. A few chords are refused with their reason: in a browser those that close its window or open developer tools.",
       "pattern": "^(?:[A-Za-z]+\\+){0,4}(?:[^\\s\\u0000-\\u001f\\u007f-\\u009f]|[A-Za-z0-9_]{2,32})(?![\\s\\S])"
     },
     "OwnedMinimalAction": {
@@ -173,7 +174,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["kind", "keysym"],
-          "properties": {"kind": {"const": "key"}, "keysym": {"$ref": "#/$defs/OwnedKeysym"}}
+          "properties": {"kind": {"const": "key"}, "keysym": {"$ref": "#/$defs/OwnedKeysym"}, "count": {"$ref": "#/$defs/KeyCount"}}
         },
         {
           "type": "object",
@@ -295,6 +296,7 @@
         "x": {"type": "null"},
         "y": {"type": "null"},
         "keysym": {"$ref": "#/$defs/OwnedKeysym"},
+        "count": {"$ref": "#/$defs/KeyCount"},
         "text": {"type": "null"},
         "ms": {"type": "null"},
         "element_id": {"type": "null"},

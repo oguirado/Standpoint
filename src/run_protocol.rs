@@ -454,11 +454,16 @@ pub enum Expect {
     Region {
         r#box: Rect,
     },
+    InferredRegion {
+        r#box: Rect,
+    },
     Value {},
     Document {},
     /// Known delivery alone. The step ends UNPROVED and stops the Run, unless
     /// its own `wait_until`, unmet before the click, is met after it.
     Delivery {},
+    /// Proof chosen by MCP when it lowers a short Browser step.
+    Inferred {},
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -761,17 +766,28 @@ impl Step {
         let (Some(target), Some(expect)) = (&self.target, &self.expect) else {
             return Err(Fault::refuse("invalid_input_step"));
         };
-        target.check(frame, index, self.timeout_ms)?;
-        if let Action::Hold(hold) = &self.action {
-            require(
-                hold.path
-                    .iter()
-                    .all(|p| u32::from(p.x) < frame.width && u32::from(p.y) < frame.height),
-                "outside_frame",
-            )?;
+        let out = |field| {
+            Fault::wire(
+                "out_of_bounds",
+                &format!("/steps/{index}/{field}"),
+                &format!("{}×{} frame", frame.width, frame.height),
+            )
+        };
+        let positioned = matches!(target, Locator::Point { .. });
+        target
+            .check(frame, index, self.timeout_ms)
+            .map_err(|error| if positioned { out("target") } else { error })?;
+        if let Action::Hold(hold) = &self.action
+            && hold
+                .path
+                .iter()
+                .any(|p| u32::from(p.x) >= frame.width || u32::from(p.y) >= frame.height)
+        {
+            return Err(out("action/path"));
         }
-        if let Expect::Region { r#box: area } = expect {
-            area.check(frame)?;
+        if let Expect::Region { r#box: area } | Expect::InferredRegion { r#box: area } = expect {
+            area.check(frame)
+                .map_err(|error| if positioned { out("expect/box") } else { error })?;
         }
         // The server selects the semantic lane. A point or template selects
         // visual input on a graphical surface, never on a serial console.
@@ -831,9 +847,33 @@ impl Step {
         let proof = match expect {
             Expect::State {} => "state",
             Expect::Region { .. } => "region",
+            Expect::InferredRegion { .. }
+                if route == Route::Visual
+                    && self.independent.is_none()
+                    && matches!(target, Locator::Point { .. })
+                    && matches!(self.action, Action::Type { .. } | Action::Key { .. })
+                    && self.precondition.is_none()
+                    && self.wait_until.is_none() =>
+            {
+                "region"
+            }
+            Expect::InferredRegion { .. } => return Err(unsupported("expect", proofs)),
             Expect::Value {} => "value",
             Expect::Document {} => "document",
             Expect::Delivery {} => "delivery",
+            Expect::Inferred {} => {
+                if route != Route::Cdp
+                    || !matches!(target, Locator::Id { .. })
+                    || self.precondition.is_some()
+                {
+                    return Err(unsupported("expect", proofs));
+                }
+                if matches!(self.action, Action::Type { .. }) {
+                    "value"
+                } else {
+                    "state"
+                }
+            }
         };
         let pressed = delivery && route == Route::Cdp && matches!(self.action, Action::Click {});
         if !pressed && !proofs.split(" | ").any(|kind| kind == proof) {

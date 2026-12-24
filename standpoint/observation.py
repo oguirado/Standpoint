@@ -238,17 +238,22 @@ def program_editable(frame, meta):
 
 def _program_click_targets(witness, meta, input_available, click_filter, refusals):
     if witness is None:
-        return [], False, None
+        return [], False, None, False
     try:
         targets = []
         click_refusals = {}
+        clipped = False
         rows = witness.get("click_targets", [])
         omitted = witness.get("click_budget_omitted", False)
         require(isinstance(rows, list) and type(omitted) is bool, "invalid Program target inventory")
         for index, (role, name, bounds, focused) in enumerate(rows):
             require(role in ("button", "togglebutton", "menuitem", "row") and isinstance(name, str)
-                    and _frame_box(bounds, meta) and type(focused) is bool,
+                    and len(bounds) == 4 and all(type(value) is int for value in bounds)
+                    and min(bounds[2:]) > 0 and type(focused) is bool,
                     "invalid Program click target")
+            if not _frame_box(bounds, meta):
+                clipped = True
+                continue
             target = public_target(f"click-{meta['frame_id']}-{index}", role, name, bounds,
                                    enabled=True, focused=focused, editable=False, source="atspi",
                                    actions=["click"] if input_available else [])
@@ -262,9 +267,9 @@ def _program_click_targets(witness, meta, input_available, click_filter, refusal
         count = witness.get("click_budget_omitted_count")
         known_count = omitted and witness.get("ax_readiness") == "ready" and type(count) is int and count > 0
         refusals.update(click_refusals)
-        return targets, omitted, count if known_count else None
+        return targets, omitted, count if known_count else None, clipped
     except (ValueError, KeyError, TypeError):
-        return [], False, None
+        return [], False, None, False
 
 
 _AX_CUT_REASONS = ("ax_node_budget", "ax_child_limit", "ax_depth_limit", "ax_walk_deadline", "ax_viewport_unproved")
@@ -385,7 +390,11 @@ def lens_action(action, area, factor):
         mapped["path"] = [point(place, f"/action/path/{index}") for index, place in enumerate(action["path"])]
     if "by" in action:
         by = action["by"]
-        mapped["by"] = by | {axis: round(by[axis] / factor) for axis in ("dx", "dy")}
+        if "x" in action and "y" in action:
+            mapped["by"] = by | {delta: (action[axis] + by[delta]) // factor - action[axis] // factor
+                                  for axis, delta in (("x", "dx"), ("y", "dy"))}
+        else:
+            mapped["by"] = by | {axis: round(by[axis] / factor) for axis in ("dx", "dy")}
     region = action.get("region")
     if region is None:
         mapped["region"] = area
@@ -730,6 +739,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     coverage = None
     cut_limitations = []
     click_omission_count = None
+    window_clipped = False
     clipboard_ready = clipboard and kind == "browser" and not modal and not visual_pending
     # A private screen takes mouse and keyboard input independently of its accessibility tree.
     raster_actions = set(RASTER_ACTIONS) if raster and workable and (
@@ -743,6 +753,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             semantic_witness = None
         elif witness is not None:
             popups = witness.get("popups", ())
+            window_clipped = witness.get("window_beyond_screen") is True
             # The tree describes one window. The picture shows all of them.
             untold = [dict(zip("xywh", box, strict=True)) for box in witness.get("untold", ())]
             cut_count, cut_limitations = _program_tree_cut(witness, meta)
@@ -753,8 +764,9 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                 text_receiver = witness.get("text_receiver")
     click_refusals = {}
     if kind == "program" and source == "none" and (input_available or {"structure", "targets"} & include):
-        clicks, click_budget_omitted, click_omission_count = _program_click_targets(
+        clicks, click_budget_omitted, click_omission_count, clipped = _program_click_targets(
             semantic_witness, meta, input_available, click_filter, click_refusals)
+        window_clipped |= clipped
         if click_budget_omitted:
             limitations.append("ax_click_budget_omitted")
         if semantic_witness is not None and semantic_witness.get("click_inventory_changed") is True:
@@ -779,6 +791,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             source = "atspi"
         targets = (*targets, *clicks)
         input_available = any(target["actions"] for target in targets)
+    if window_clipped:
+        limitations.append("window_beyond_screen")
     needs_marks = (
         "click_at" in raster_actions and not visual_pending and ("targets" in include or compact and not include)
         and not any(target["name"].strip() or target["actions"] or target["editable"] and target["enabled"]
@@ -797,7 +811,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     labels_on_request = (source in {"cdp", "atspi"} and bool(targets) and not needs_marks
                          and not {"labels", "ocr"} & include)
     browser_complete = kind == "browser" and source == "cdp" and untold is not None
-    program_complete = (kind == "program" and source == "atspi" and coverage is not None
+    program_complete = (kind == "program" and source == "atspi" and coverage is not None and not window_clipped
                         and coverage["status"] == "complete" and not cut_limitations
                         and not witness.get("click_budget_omitted") and not witness.get("click_inventory_changed")
                         and not {"ax_click_budget_omitted", "ax_click_inventory_changed"}.intersection(limitations))

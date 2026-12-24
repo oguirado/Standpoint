@@ -2073,6 +2073,9 @@
         }
       ]
     },
+    "standpoint/mcp_aliases.py": {
+      "purpose": "Issues and resolves connection-scoped aliases for IDs in MCP requests and replies."
+    },
     "standpoint/measurement.py": {
       "purpose": "Joins timing and identity evidence for movement, live rendering and independent readback.",
       "regions": [
@@ -2232,6 +2235,9 @@
           ]
         }
       ]
+    },
+    "tools/viewer_labels.py": {
+      "purpose": "Regenerates the viewer's text and icon coverage masks."
     }
   }
 }

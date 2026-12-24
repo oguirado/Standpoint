@@ -30,7 +30,11 @@ const RELEASE: &str = "runtime/runtime-manifest.json";
 const RECEIPT: &str = "install-receipt.json";
 const LAUNCHER: &str = "app/bin/standpoint";
 const LOCK: &str = ".install.lock";
+const STAGING: &str = ".install-in-progress.json";
+const STAGED: &str = ".install-stage-identity.json";
 const UNINSTALL: &str = ".uninstall-in-progress.json";
+const PUBLISH: &str = ".publish-";
+const DIRECT: &str = ".direct-";
 const PYTHON: &str = "app/bin/python";
 const HELPER: &str = "standpoint-viewer";
 const RECEIPT_SCHEMA: &str = "standpoint.install-receipt/v1";
@@ -127,6 +131,14 @@ struct Inventory {
     lib64: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Staging {
+    name: String,
+    device: u64,
+    inode: u64,
+}
+
 /// Rows proved before deactivation; a rerun finishes from them.
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -197,6 +209,7 @@ const PRODUCT_FILES: &[&str] = &[
     "standpoint/effects.py",
     "standpoint/goal_readback.py",
     "standpoint/mcp.py",
+    "standpoint/mcp_aliases.py",
     "standpoint/measurement.py",
     "standpoint/observation.py",
     "standpoint/outcome.py",
@@ -209,6 +222,7 @@ const PRODUCT_FILES: &[&str] = &[
     "standpoint/task_profiles.py",
     "tools/check_pins.py",
 ];
+#[cfg(test)]
 const LEGACY_CATALOGUE: &str = "profiles/public/tasks.json";
 
 impl Release {
@@ -284,7 +298,7 @@ impl Release {
         let extension = format!("standpoint/_native{}", release.abi.ext_suffix);
         let platlib = &release.abi.platlib;
         require(members.contains("bin/standpoint-host"), "missing_resident")?;
-        if reopen_installed && members.contains(format!("{platlib}/{LEGACY_CATALOGUE}").as_str()) {
+        if reopen_installed {
             for path in [
                 "standpoint/__init__.py",
                 "standpoint/cli.py",
@@ -521,8 +535,10 @@ fn verify_artifacts(
     files: &BTreeMap<String, FileRow>,
 ) -> Result<PathBuf> {
     let check = |path: &str, expected: &FileRow| {
-        require(files.get(path).is_some(), "missing_product_file")?;
-        if files.get(path) == Some(expected) {
+        let actual = files
+            .get(path)
+            .ok_or_else(|| mismatch("missing_product_file", path))?;
+        if actual == expected {
             Ok(())
         } else {
             Err(mismatch("artifact_drift", path))
@@ -639,10 +655,12 @@ fn reopen(
     path: &Path,
     pin: Option<&str>,
     python: Option<&Interpreter>,
-) -> Result<Receipt> {
+    receipt: Option<&Receipt>,
+) -> Result<(Inventory, String, String)> {
     private_dir(generation_fd)?;
     let bytes = input_bytes(
-        open_at(generation_fd, RELEASE, READ, Mode::empty())?,
+        open_at(generation_fd, RELEASE, READ, Mode::empty())
+            .map_err(|e| lookup_error("missing_product_file", RELEASE, e))?,
         4 << 20,
     )?;
     let digest = hex(&Sha256::digest(&bytes));
@@ -651,7 +669,7 @@ fn reopen(
         "installed_release_pin_mismatch",
     )?;
     // Reopen previous generations against the member inventory recorded in their release.
-    let mut release = Release::parse(&bytes, pin.is_none())?;
+    let mut release = Release::parse(&bytes, true)?;
     let cfg = native::input_bytes(
         open_at(generation_fd, "app/pyvenv.cfg", READ, Mode::empty())
             .map_err(|e| lookup_error("invalid_venv_configuration", "app/pyvenv.cfg", e))?,
@@ -665,54 +683,195 @@ fn reopen(
         .find_map(|line| line.strip_prefix("executable = "))
         .map(Path::new)
         .ok_or_else(|| Fault::refuse("invalid_venv_configuration"))?;
-    let system;
-    let python = match python {
-        Some(python) if python.path.as_os_str() == executable.as_os_str() => python,
-        Some(_) if pin.is_some() => return Err(Fault::refuse("invalid_venv_configuration")),
-        _ => {
-            let leaf = exact_leaf(executable)
-                .ok_or_else(|| Fault::refuse("untrusted_venv_interpreter"))?;
-            let parent = executable
-                .parent()
-                .filter(|p| {
-                    matches!(p.as_os_str().as_bytes(), b"/usr/bin" | b"/usr/local/bin")
-                        && p.join(leaf).as_os_str() == executable.as_os_str()
-                })
-                .ok_or_else(|| Fault::refuse("untrusted_venv_interpreter"))?;
-            require(
-                leaf.as_bytes().starts_with(b"python"),
-                "untrusted_venv_interpreter",
-            )?;
-            let dir = open_dir(parent)
-                .map_err(|e| lookup_error("untrusted_venv_interpreter", parent.display(), e))?;
-            let file = open_at(&dir, leaf, READ, Mode::empty())
-                .map_err(|e| lookup_error("untrusted_venv_interpreter", executable.display(), e))?;
-            let system_uid = open_dir(Path::new("/"))?.metadata()?.uid();
-            for entry in [&dir, &file] {
-                let info = entry.metadata()?;
-                require(
-                    info.uid() == system_uid && info.mode() & 0o022 == 0,
-                    "untrusted_venv_interpreter",
-                )?;
+    let mut snapshot = Inventory::default();
+    inventory(generation_fd, "", &mut snapshot, false)?;
+    let strict = (|| {
+        let system;
+        let python = match python {
+            Some(python) if python.path.as_os_str() == executable.as_os_str() => python,
+            Some(_) if pin.is_some() => return Err(Fault::refuse("invalid_venv_configuration")),
+            _ => {
+                system = reopen_interpreter(executable)?;
+                &system
             }
-            system = Interpreter {
-                path: executable.into(),
-                file,
-            };
-            &system
-        }
-    };
-    let admission = check_python(python, &release, path)?;
-    release.admit(admission)?;
-    let snapshot = check_inventory(generation_fd, path, &release, &bytes, python, false)?;
-    Ok(Receipt {
-        schema: RECEIPT_SCHEMA.into(),
-        revision: release.revision,
-        prefix: path.into(),
-        launcher: path.join(LAUNCHER),
-        runtime_manifest_sha256: digest,
-        files: snapshot.files,
+        };
+        let admission = check_python(python, &release, path)?;
+        release.admit(admission)?;
+        check_inventory(
+            generation_fd,
+            path,
+            &release,
+            &bytes,
+            python,
+            false,
+            &mut snapshot,
+        )
+    })();
+    if let Err(error) = strict {
+        let Some(receipt) = receipt.filter(|_| interpreter_drift(&error)) else {
+            return Err(error);
+        };
+        receipt_inventory(generation_fd, path, &bytes, receipt, &snapshot)?;
+    }
+    Ok((snapshot, release.revision, digest))
+}
+
+fn reopen_interpreter(executable: &Path) -> Result<Interpreter> {
+    let leaf = exact_leaf(executable).ok_or_else(|| Fault::refuse("untrusted_venv_interpreter"))?;
+    let parent = executable
+        .parent()
+        .filter(|p| {
+            matches!(p.as_os_str().as_bytes(), b"/usr/bin" | b"/usr/local/bin")
+                && p.join(leaf).as_os_str() == executable.as_os_str()
+        })
+        .ok_or_else(|| Fault::refuse("untrusted_venv_interpreter"))?;
+    require(
+        leaf.as_bytes().starts_with(b"python"),
+        "untrusted_venv_interpreter",
+    )?;
+    let dir = open_dir(parent)
+        .map_err(|e| lookup_error("untrusted_venv_interpreter", parent.display(), e))?;
+    let file = open_at(&dir, leaf, READ, Mode::empty())
+        .map_err(|e| lookup_error("untrusted_venv_interpreter", executable.display(), e))?;
+    let system_uid = open_dir(Path::new("/"))?.metadata()?.uid();
+    for entry in [&dir, &file] {
+        let info = entry.metadata()?;
+        require(
+            info.uid() == system_uid && info.mode() & 0o022 == 0,
+            "untrusted_venv_interpreter",
+        )?;
+    }
+    Ok(Interpreter {
+        path: executable.into(),
+        file,
     })
+}
+
+fn interpreter_drift(error: &Fault) -> bool {
+    (error.code == "artifact_drift" && error.detail == PYTHON)
+        || matches!(
+            error.code.as_str(),
+            "python_identity_mismatch"
+                | "python_abi_mismatch"
+                | "wrong_python_abi"
+                | "untrusted_venv_interpreter"
+                | "python_probe"
+        )
+}
+
+fn read_receipt(file: File) -> Result<Receipt> {
+    let info = file.metadata()?;
+    require(
+        info.is_file()
+            && info.uid() == rustix::process::geteuid().as_raw()
+            && info.nlink() == 1
+            && info.mode() & 0o7000 == 0,
+        "unsafe_installed_file",
+    )?;
+    Ok(serde_json::from_slice(&input_bytes(file, 16 << 20)?)?)
+}
+
+fn receipt_inventory(
+    generation_fd: &File,
+    path: &Path,
+    bytes: &[u8],
+    receipt: &Receipt,
+    actual: &Inventory,
+) -> Result<()> {
+    let mut release = Release::parse(bytes, true)?;
+    let manifest = data_row(bytes, 0o600);
+    require(
+        receipt.schema == RECEIPT_SCHEMA
+            && receipt.prefix == path
+            && receipt.launcher == path.join(LAUNCHER)
+            && receipt.revision == release.revision
+            && receipt.runtime_manifest_sha256 == manifest.sha256
+            && actual.files.get(RELEASE) == Some(&manifest),
+        "install_receipt_mismatch",
+    )?;
+    if let Some(name) = receipt
+        .files
+        .keys()
+        .chain(actual.files.keys())
+        .find(|name| receipt.files.get(*name) != actual.files.get(*name))
+    {
+        return Err(mismatch("install_receipt_mismatch", name));
+    }
+    let python = receipt
+        .files
+        .get(PYTHON)
+        .filter(|row| row.mode == VENV_PYTHON_MODE)
+        .ok_or_else(|| mismatch("install_receipt_mismatch", PYTHON))?;
+    let (platlib, tag) = match release.abi.abi3_minimum() {
+        Some(minimum) => installed_abi3_layout(actual, minimum, &release.abi.ext_suffix)?,
+        None => (release.abi.platlib.clone(), release.abi.tag.clone()),
+    };
+    release.admit(Admission {
+        row: FileRow {
+            mode: python.mode,
+            bytes: python.bytes,
+            sha256: python.sha256.clone(),
+        },
+        platlib,
+        tag,
+    })?;
+    verify_artifacts(generation_fd, &release, &actual.files)?;
+    let parents: BTreeSet<_> = actual
+        .files
+        .keys()
+        .flat_map(|path| Path::new(path).ancestors().skip(1))
+        .collect();
+    if !actual.lib64 && !parents.contains(Path::new("app/lib64")) {
+        return Err(mismatch("invalid_venv_link", "app/lib64"));
+    }
+    for (name, mode) in &actual.directories {
+        let include = name.strip_prefix("app/include/").is_some_and(|version| {
+            ["lib", "lib64"]
+                .iter()
+                .any(|lib| parents.contains(Path::new(&format!("app/{lib}/{version}"))))
+        });
+        let expected_mode = if name == "runtime" { 0o700 } else { 0o755 };
+        if *mode != expected_mode
+            || !(parents.contains(Path::new(name)) || name == "app/include" || include)
+        {
+            return Err(mismatch("installed_inventory_drift", name));
+        }
+    }
+    require(
+        actual.files.get(LAUNCHER) == Some(&data_row(&launcher(path)?, 0o755)),
+        "installed_launcher_drift",
+    )
+}
+
+fn installed_abi3_layout(
+    actual: &Inventory,
+    minimum: u32,
+    ext_suffix: &str,
+) -> Result<(String, String)> {
+    let layouts = actual.directories.keys().filter_map(|path| {
+        let platlib = path.strip_prefix("app/")?;
+        let (lib, rest) = platlib.split_once('/')?;
+        let minor: u32 = rest
+            .strip_prefix("python3.")?
+            .strip_suffix("/site-packages")?
+            .parse()
+            .ok()?;
+        (matches!(lib, "lib" | "lib64")
+            && minor >= minimum
+            && platlib == format!("{lib}/python3.{minor}/site-packages"))
+        .then(|| (platlib.to_owned(), format!("cp3{minor}")))
+    });
+    // Some Python layouts have distinct purelib and platlib directories.
+    let (native, other): (Vec<_>, Vec<_>) = layouts.partition(|(platlib, _)| {
+        actual
+            .files
+            .contains_key(&format!("app/{platlib}/standpoint/_native{ext_suffix}"))
+    });
+    let candidates = if native.is_empty() { other } else { native };
+    let [layout] = candidates.as_slice() else {
+        return Err(Fault::refuse("unproved_installed_platlib"));
+    };
+    Ok(layout.clone())
 }
 
 fn reopen_verified(
@@ -721,22 +880,21 @@ fn reopen_verified(
     pin: Option<&str>,
     python: Option<&Interpreter>,
 ) -> Result<Receipt> {
-    let read = || -> Result<Receipt> {
-        let file = open_at(generation_fd, RECEIPT, READ, Mode::empty())?;
-        let info = file.metadata()?;
-        require(
-            info.is_file()
-                && info.uid() == rustix::process::geteuid().as_raw()
-                && info.nlink() == 1
-                && info.mode() & 0o7000 == 0,
-            "unsafe_installed_file",
-        )?;
-        Ok(serde_json::from_slice(&input_bytes(file, 16 << 20)?)?)
-    };
-    let actual = read().map_err(|error| mismatch("install_receipt_invalid", error))?;
-    let expected = reopen(generation_fd, path, pin, python)?;
-    require(actual == expected, "install_receipt_mismatch")?;
-    Ok(expected)
+    let actual = open_at(generation_fd, RECEIPT, READ, Mode::empty())
+        .map_err(Fault::from)
+        .and_then(read_receipt)
+        .map_err(|error| mismatch("install_receipt_invalid", error))?;
+    let (snapshot, revision, digest) = reopen(generation_fd, path, pin, python, Some(&actual))?;
+    require(
+        actual.schema == RECEIPT_SCHEMA
+            && actual.revision == revision
+            && actual.prefix == path
+            && actual.launcher == path.join(LAUNCHER)
+            && actual.runtime_manifest_sha256 == digest
+            && actual.files == snapshot.files,
+        "install_receipt_mismatch",
+    )?;
+    Ok(actual)
 }
 
 fn selection(prefix: &File) -> Result<Option<String>> {
@@ -759,13 +917,11 @@ fn selection(prefix: &File) -> Result<Option<String>> {
 fn vacant_prefix(prefix: &File) -> Result<()> {
     let mut entries = Dir::read_from(prefix)?;
     while let Some(entry) = entries.read() {
-        require(
-            matches!(
-                entry?.file_name().to_bytes(),
-                b"." | b".." | b".install.lock"
-            ),
-            "foreign_install_prefix",
-        )?;
+        let entry = entry?;
+        let name = entry.file_name();
+        if !matches!(name.to_bytes(), b"." | b".." | b".install.lock") {
+            return Err(mismatch("foreign_install_prefix", name.to_string_lossy()));
+        }
     }
     Ok(())
 }
@@ -843,28 +999,65 @@ fn write_new(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Links a private `name` only once `write` has made its bytes durable, so a failed
-/// or interrupted write leaves no entry behind.
+/// Publishes a durable marker without replacing an existing entry.
 fn publish_new(
     dir: &File,
     name: &str,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<()> {
-    let mut file = open_at(
-        dir,
-        ".",
-        OFlags::RDWR | OFlags::TMPFILE,
-        Mode::RUSR | Mode::WUSR,
-    )?;
-    write(&mut file)?;
-    file.sync_all()?;
-    fd::linkat(
-        CWD,
-        format!("/proc/self/fd/{}", file.as_raw_fd()),
-        dir,
-        name,
-        AtFlags::SYMLINK_FOLLOW,
-    )?;
+    let temp = format!("{PUBLISH}{name}-{}", token()?);
+    let mut file = open_at(dir, &temp, NEW | OFlags::NOFOLLOW, Mode::RUSR | Mode::WUSR)?;
+    let result = (|| -> Result<bool> {
+        write(&mut file)?;
+        file.sync_all()?;
+        match fd::renameat_with(dir, &temp, dir, name, fd::RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(true),
+            Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => {
+                fd::linkat(dir, &temp, dir, name, AtFlags::empty())?;
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    })();
+    if !matches!(result, Ok(true)) {
+        gone(fd::unlinkat(dir, &temp, AtFlags::empty()))?;
+    }
+    result.map(|_| ())
+}
+
+fn reap_publications(prefix: &File) -> Result<()> {
+    let mut entries = Dir::read_from(prefix)?;
+    let mut changed = false;
+    while let Some(entry) = entries.read() {
+        let entry = entry?;
+        let Some((name, (target, token))) = entry
+            .file_name()
+            .to_str()
+            .ok()
+            .and_then(|name| Some((name, name.strip_prefix(PUBLISH)?.rsplit_once('-')?)))
+        else {
+            continue;
+        };
+        if !matches!(target, STAGING | STAGED | UNINSTALL) || !native::digest_form(token, 48) {
+            continue;
+        }
+        let stat = fd::statat(prefix, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        // A crash after linkat can leave both names referring to the marker.
+        if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+            && stat.st_uid == rustix::process::geteuid().as_raw()
+            && stat.st_mode & 0o7777 == 0o600
+            && (stat.st_nlink == 1
+                || (stat.st_nlink == 2
+                    && fd::statat(prefix, target, AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok_and(|at| (at.st_dev, at.st_ino) == (stat.st_dev, stat.st_ino))))
+        {
+            gone(fd::unlinkat(prefix, name, AtFlags::empty()))?;
+            changed = true;
+        }
+    }
+    if changed {
+        prefix.sync_all()?;
+    }
     Ok(())
 }
 
@@ -1624,9 +1817,8 @@ fn check_inventory(
     bytes: &[u8],
     python: &Interpreter,
     stage: bool,
-) -> Result<Inventory> {
-    let mut actual = Inventory::default();
-    inventory(generation_fd, "", &mut actual, false)?;
+    actual: &mut Inventory,
+) -> Result<()> {
     let physical = verify_artifacts(generation_fd, release, &actual.files)?;
     let manifest = data_row(bytes, 0o600);
     require(
@@ -1697,7 +1889,7 @@ fn check_inventory(
     {
         return Err(mismatch("installed_inventory_drift", name));
     }
-    Ok(actual)
+    Ok(())
 }
 
 fn stage(
@@ -1781,7 +1973,17 @@ fn stage(
         generation_fd,
         LAUNCHER,
     )?;
-    let mut before_import = check_inventory(generation_fd, path, release, bytes, python, true)?;
+    let mut before_import = Inventory::default();
+    inventory(generation_fd, "", &mut before_import, false)?;
+    check_inventory(
+        generation_fd,
+        path,
+        release,
+        bytes,
+        python,
+        true,
+        &mut before_import,
+    )?;
     checked(
         command(&app_python, &work).args([
             "-IB",
@@ -1837,7 +2039,7 @@ fn install(
     release: &Release,
     bytes: &[u8],
     inputs: &Inputs,
-) -> Result<Receipt> {
+) -> Result<(Receipt, BTreeSet<String>)> {
     let previous = selection(prefix)?;
     if let Some(name) = &previous {
         reopen_verified(
@@ -1846,13 +2048,30 @@ fn install(
             None,
             Some(&inputs.python),
         )?;
-    } else {
+    }
+    let kept = reap_unfinished(prefix, previous.as_deref())?;
+    if previous.is_none() {
         vacant_prefix(prefix)?;
     }
     let name = format!("gen-{}", token()?);
     let pending = format!(".activate-{name}");
-    fd::mkdirat(prefix, &name, PRIVATE)?;
+    let reservation = serde_json::to_vec(&format!("{DIRECT}{name}"))?;
+    publish_new(prefix, STAGING, |file| file.write_all(&reservation))?;
+    prefix.sync_all()?;
+    if let Err(error) = fd::mkdirat(prefix, &name, PRIVATE) {
+        clear_staging(prefix)?;
+        return Err(error.into());
+    }
     let generation_fd = open_at(prefix, &name, READ | DIR, Mode::empty())?;
+    let metadata = generation_fd.metadata()?;
+    let record = Staging {
+        name: name.clone(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    let bytes_record = serde_json::to_vec(&record)?;
+    publish_new(prefix, STAGED, |file| file.write_all(&bytes_record))?;
+    prefix.sync_all()?;
     let path_to_gen = path.join(&name);
     let mut linked = false;
     let before_rename: Result<Receipt> = (|| {
@@ -1881,8 +2100,7 @@ fn install(
                 fs::remove_dir_all(
                     PathBuf::from(format!("/proc/self/fd/{}", prefix.as_raw_fd())).join(&name),
                 )?;
-                prefix.sync_all()?;
-                Ok(())
+                clear_staging(prefix)
             })();
             return Err(match cleanup {
                 Ok(()) => original,
@@ -1896,7 +2114,8 @@ fn install(
             "activation sync failed for {name}; current={selected:?}: {error}"
         )));
     }
-    Ok(receipt)
+    clear_staging(prefix).map_err(|error| Fault::cleanup(format!("selected {name}: {error}")))?;
+    Ok((receipt, kept))
 }
 
 fn generation_name(name: &str) -> bool {
@@ -1904,7 +2123,96 @@ fn generation_name(name: &str) -> bool {
         .is_some_and(|v| native::digest_form(v, 48))
 }
 
+fn read_staging<T: serde::de::DeserializeOwned>(prefix: &File, name: &str) -> Result<Option<T>> {
+    let file = match open_at(prefix, name, READ, Mode::empty()) {
+        Err(Errno::NOENT) => return Ok(None),
+        result => result?,
+    };
+    let metadata = file.metadata()?;
+    require(
+        metadata.is_file()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o7777 == 0o600
+            && metadata.nlink() == 1,
+        "foreign_staging_record",
+    )?;
+    serde_json::from_slice(&input_bytes(file, 1024)?)
+        .map(Some)
+        .map_err(|error| mismatch("foreign_staging_record", error))
+}
+
+fn clear_staging(prefix: &File) -> Result<()> {
+    gone(fd::unlinkat(prefix, STAGED, AtFlags::empty()))?;
+    prefix.sync_all()?;
+    fd::unlinkat(prefix, STAGING, AtFlags::empty())?;
+    prefix.sync_all()?;
+    Ok(())
+}
+
+fn reap_unfinished(prefix: &File, selected: Option<&str>) -> Result<BTreeSet<String>> {
+    if let Some(reservation) = read_staging::<String>(prefix, STAGING)? {
+        let direct = reservation.strip_prefix(DIRECT);
+        let name = direct.unwrap_or(&reservation);
+        require(generation_name(name), "foreign_staging_record")?;
+        let staging = format!(".stage-{name}");
+        if let Some(record) = read_staging::<Staging>(prefix, STAGED)? {
+            require(record.name == name, "foreign_staging_record")?;
+            if selected != Some(name) {
+                for entry in [name, staging.as_str()] {
+                    let generation = match open_at(prefix, entry, READ | DIR, Mode::empty()) {
+                        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
+                        result => result?,
+                    };
+                    let at = generation.metadata()?;
+                    if (at.dev(), at.ino()) == (record.device, record.inode) {
+                        private_dir(&generation)?;
+                        clear_pending(prefix, name)?;
+                        same_inode(
+                            &generation,
+                            &open_at(prefix, entry, READ | DIR, Mode::empty())?,
+                        )?;
+                        let directory =
+                            PathBuf::from(format!("/proc/self/fd/{}", prefix.as_raw_fd()));
+                        fs::remove_dir_all(directory.join(entry))?;
+                    }
+                }
+            }
+        } else if selected != Some(name) {
+            // The reservation is durable before mkdir. No contents are written
+            // until the inode is recorded, so only an empty staging directory may go.
+            match fd::unlinkat(prefix, direct.unwrap_or(&staging), AtFlags::REMOVEDIR) {
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::NOTEMPTY | Errno::EXIST) => {}
+                result => result?,
+            }
+        }
+        prefix.sync_all()?;
+        clear_staging(prefix)?;
+    }
+    let mut kept = BTreeSet::new();
+    let mut entries = Dir::read_from(prefix)?;
+    while let Some(entry) = entries.read() {
+        let entry = entry?;
+        if let Some(name) = entry
+            .file_name()
+            .to_str()
+            .ok()
+            .filter(|name| generation_name(name))
+            && Some(name) != selected
+            && let Ok(generation) = open_at(prefix, name, READ | DIR, Mode::empty())
+            && matches!(
+                fd::statat(&generation, RECEIPT, AtFlags::SYMLINK_NOFOLLOW),
+                Err(Errno::NOENT)
+            )
+        {
+            eprintln!("kept unproved installation generation {name}");
+            kept.insert(name.to_owned());
+        }
+    }
+    Ok(kept)
+}
+
 fn owned_generations(prefix: &File, path: &Path, python: Option<&Interpreter>) -> Result<Removal> {
+    let selected = selection(prefix)?;
     let mut generations = BTreeMap::new();
     let mut entries = Dir::read_from(prefix)?;
     while let Some(entry) = entries.read() {
@@ -1922,21 +2230,30 @@ fn owned_generations(prefix: &File, path: &Path, python: Option<&Interpreter>) -
             continue;
         }
         let generation = open_at(prefix, name, READ | DIR, Mode::empty())?;
-        reopen(&generation, &path.join(name), None, python)?;
-        let mut owned = Inventory::default();
-        inventory(&generation, "", &mut owned, false)?;
-        match open_at(&generation, RECEIPT, READ, Mode::empty()) {
+        let path = path.join(name);
+        let receipt = match open_at(&generation, RECEIPT, READ, Mode::empty()) {
             Ok(mut receipt) => {
-                owned
-                    .files
-                    .insert(RECEIPT.into(), native::file_row(&mut receipt)?);
+                let row = native::file_row(&mut receipt)?;
+                receipt.rewind()?;
+                Some((read_receipt(receipt), row))
             }
-            Err(Errno::NOENT) => {}
+            Err(Errno::NOENT) if selected.as_deref() != Some(name) => continue,
+            Err(Errno::NOENT) => None,
             Err(e) => return Err(mismatch("unsafe_installed_entry", e)),
+        };
+        let recorded = receipt
+            .as_ref()
+            .and_then(|(receipt, _)| receipt.as_ref().ok());
+        if let Some(actual) = recorded {
+            require(actual.prefix == path, "install_receipt_mismatch")?;
+        }
+        let (mut owned, _, _) = reopen(&generation, &path, None, python, recorded)?;
+        if let Some((_, row)) = receipt {
+            owned.files.insert(RECEIPT.into(), row);
         }
         generations.insert(name.to_owned(), owned);
     }
-    if let Some(name) = selection(prefix)? {
+    if let Some(name) = selected {
         require(
             generations.contains_key(&name),
             "foreign_activation_pointer",
@@ -2083,6 +2400,21 @@ fn remove_generation(prefix: &File, name: &str, owned: &Inventory) -> Result<Vec
     Ok(kept)
 }
 
+fn clear_pending(prefix: &File, name: &str) -> Result<()> {
+    let pending = format!(".activate-{name}");
+    let stat = match fd::statat(prefix, &pending, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => return Ok(()),
+        result => result?,
+    };
+    if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
+        && stat.st_uid == rustix::process::geteuid().as_raw()
+        && fd::readlinkat(prefix, &pending, Vec::new())?.to_bytes() == name.as_bytes()
+    {
+        gone(fd::unlinkat(prefix, &pending, AtFlags::empty()))?;
+    }
+    Ok(())
+}
+
 fn uninstall(
     directory: &File,
     leaf: &OsStr,
@@ -2100,6 +2432,7 @@ fn uninstall(
         }
         None => {
             require(lock.is_some(), "missing_activation")?;
+            reap_unfinished(prefix, selection(prefix)?.as_deref())?;
             let removal = owned_generations(prefix, path, python)?;
             let bytes = serde_json::to_vec(&removal)?;
             publish_new(prefix, UNINSTALL, |file| file.write_all(&bytes))?;
@@ -2116,21 +2449,8 @@ fn uninstall(
         )?;
         gone(fd::unlinkat(prefix, "current", AtFlags::empty()))?;
     }
-    // An interrupted activation leaves `.activate-<generation>`. Only our own link to a
-    // proved generation goes; every other pending name is foreign and kept.
-    let uid = rustix::process::geteuid().as_raw();
     for name in removal.generations.keys() {
-        let pending = format!(".activate-{name}");
-        let stat = match fd::statat(prefix, &pending, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(Errno::NOENT) => continue,
-            result => result?,
-        };
-        if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
-            && stat.st_uid == uid
-            && fd::readlinkat(prefix, &pending, Vec::new())?.to_bytes() == name.as_bytes()
-        {
-            gone(fd::unlinkat(prefix, &pending, AtFlags::empty()))?;
-        }
+        clear_pending(prefix, name)?;
     }
     prefix.sync_all()?;
     let mut kept = BTreeSet::new();
@@ -2347,6 +2667,9 @@ fn run() -> Result<()> {
     private_dir(&prefix)?;
     let (lock, created_lock) = prefix_lock(&prefix, verb)?;
     same_inode(&prefix, &reopen_prefix()?)?;
+    if verb != Verb::Verify && lock.is_some() {
+        reap_publications(&prefix)?;
+    }
     let Some((_, pin, bytes, release)) = &release else {
         let report = uninstall(&directory, leaf, &prefix, lock, path, python.as_ref())?;
         return writeln!(io::stdout().lock(), "{report}")
@@ -2354,7 +2677,7 @@ fn run() -> Result<()> {
     };
     // Install and verify always hold the writer lock.
     let lock = lock.ok_or_else(|| Fault::refuse("missing_activation"))?;
-    let receipt = if let Some(inputs) = inputs {
+    let (receipt, kept) = if let Some(inputs) = inputs {
         match install(&prefix, path, release, bytes, &inputs) {
             Err(error) if created_prefix && created_lock && selection(&prefix)?.is_none() => {
                 let cleanup = (|| -> Result<()> {
@@ -2377,7 +2700,10 @@ fn run() -> Result<()> {
         let name = selection(&prefix)?.ok_or_else(|| Fault::refuse("missing_activation"))?;
         let generation_fd = open_at(&prefix, &name, READ | DIR, Mode::empty())?;
         let generation = path.join(name);
-        reopen_verified(&generation_fd, &generation, Some(*pin), python.as_ref())?
+        (
+            reopen_verified(&generation_fd, &generation, Some(*pin), python.as_ref())?,
+            BTreeSet::new(),
+        )
     };
     let interpreter = if receipt.files.get(PYTHON) == pinned_python.as_ref() {
         "pinned"
@@ -2386,10 +2712,13 @@ fn run() -> Result<()> {
     } else {
         "distro_patch"
     };
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{}", serde_json::json!({"revision": receipt.revision, "generation": receipt.prefix,
+    let mut report = serde_json::json!({"revision": receipt.revision, "generation": receipt.prefix,
         "launcher": receipt.launcher, "runtime_manifest_sha256": receipt.runtime_manifest_sha256, "files": receipt.files.len(),
-        "interpreter": interpreter}))
+        "interpreter": interpreter});
+    if !kept.is_empty() {
+        report["kept"] = serde_json::json!(kept);
+    }
+    writeln!(io::stdout().lock(), "{report}")
         .map_err(|e| Fault::cleanup(format!("selected {}: {e}", receipt.prefix.display())))?;
     Ok(())
 }
@@ -2459,6 +2788,33 @@ fn release_dependency_matrix_selects_only_pinned_interpreters() {
         assert_eq!(
             release.dependencies[0].filename,
             wheel(expected)["filename"].as_str().unwrap()
+        );
+
+        let platlib = format!("lib64/python3.{minor}/site-packages");
+        let mut installed = Inventory::default();
+        installed
+            .directories
+            .insert(format!("app/lib/python3.{minor}/site-packages"), 0o755);
+        installed
+            .directories
+            .insert(format!("app/{platlib}"), 0o755);
+        installed.files.insert(
+            format!("app/{platlib}/standpoint/_native.abi3.so"),
+            admission(minor).row,
+        );
+        let (found, tag) = installed_abi3_layout(&installed, 12, ".abi3.so").unwrap();
+        assert_eq!((&*found, &*tag), (&*platlib, expected));
+        let mut recovered = parse(&valid).unwrap();
+        recovered
+            .admit(Admission {
+                platlib: found,
+                tag,
+                ..admission(minor)
+            })
+            .unwrap();
+        assert_eq!(
+            recovered.dependencies[0].filename,
+            release.dependencies[0].filename
         );
     }
     let refusal = parse(&valid).unwrap().admit(admission(15)).unwrap_err();
@@ -2554,8 +2910,12 @@ fn release_inventory_distinguishes_current_and_installed_legacy() {
             "{extra}"
         );
     }
-    files.retain(|file| file["path"] != format!("{platlib}/profiles/linux.json"));
+    files.retain(|file| {
+        file["path"] != format!("{platlib}/profiles/linux.json")
+            && file["path"] != format!("{platlib}/standpoint/mcp_aliases.py")
+    });
     assert_eq!(refusal(&files, false), "missing_product_resource");
+    assert!(Release::parse(&manifest(&files), true).is_ok());
 
     let mut legacy = vec![resident, product_member(&extension)];
     legacy.extend(

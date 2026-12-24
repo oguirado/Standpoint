@@ -940,6 +940,31 @@
                                    "original_request_id", "proposal_id", "chosen"]}
       }
     },
+    "McpCompactReply": {
+      "description": "First MCP text item for open, observe, propose, wait_verify, Run and close by default. It retains delivery, effects, limits and recovery fields. Pass detail: full for the original diagnostic form. Projection does not change the stored reply.",
+      "type": "object", "required": ["ok", "code", "result"],
+      "not": {"anyOf": [{"required": ["effective_request_sha256"]}, {"required": ["evidence"]}, {"required": ["timing"]}]},
+      "properties": {
+        "ok": {"type": "boolean"}, "code": {"type": "string"}, "next_action": {"type": "string"},
+        "result": {"$ref": "#/$defs/McpCompactResult"},
+        "successor": {"type": "object", "properties": {"observation": {"$ref": "#/$defs/McpCompactView"}}}
+      }
+    },
+    "McpCompactResult": {
+      "$ref": "#/$defs/McpCompactView",
+      "properties": {
+        "observation": {"$ref": "#/$defs/McpCompactView"},
+        "receipts": {"type": "array", "items": {"type": "object", "required": ["index", "status", "reason", "dispatch_count", "custody"]}}
+      }
+    },
+    "McpCompactView": {
+      "type": "object",
+      "properties": {
+        "unnamed_marks_omitted": {"type": "integer", "minimum": 1,
+          "description": "Unnamed visual rows removed from this MCP view in addition to the ordinary target limits."},
+        "capabilities": {"type": "object", "description": "A view repeats capabilities when they change for this session on this MCP connection."}
+      }
+    },
     "Reply": {
       "type": "object",
       "additionalProperties": false,

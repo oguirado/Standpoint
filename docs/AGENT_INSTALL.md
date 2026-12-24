@@ -4,7 +4,13 @@
 
 Open Terminal where your MCP client runs and paste the [README command](../README.md#quick-start). Run any required Ubuntu package command it prints, then repeat the install. It saves the printed entry in `${XDG_DATA_HOME:-$HOME/.local/share}/standpoint/<tag>/mcp.json`. The desktop entry uses `--viewer desktop`. Change it to `--viewer none` for headless use.
 
+When installing as an AI agent, register the printed entry with the client, verify the server is connected and check that `/standpoint` and `/sp` are available through the installed skill or the server's MCP prompts. Tell the person both commands accept a task. For manual import, use `standpoint-skill.zip` beside `mcp.json` when the installer reports it. Use `--no-skill` to skip local skill installation and the ZIP.
+
 Add `--uninstall` after `sh "$quick"` to remove the only installed tag, or add `--uninstall --tag TAG` to select one. Remove the `standpoint` entry from your MCP client and reload it. [Published tags](https://github.com/oguirado/Standpoint/releases)
+
+New installs use the shared `standpoint/home/config` directory beside the versions. A rerun keeps the installed entry's config home. Uninstall preserves the shared directory and stops if the selected tag still contains browser profiles. To migrate them, close Standpoint sessions and Chrome, then move each named profile from the old entry's `XDG_CONFIG_HOME/standpoint/browser-profiles` (or `HOME/.config/standpoint/browser-profiles`) into the same subdirectory of the shared config home. Keep both profiles if their names collide until you decide which to use. To discard profiles still inside the tag, add `--delete-profiles` to uninstall.
+
+Standpoint accepts a group-writable ancestor only for an exclusive local user group. Both `passwd` and `group` in `/etc/nsswitch.conf` must enumerate local accounts using `files`, `compat` or `systemd`. If Standpoint reports an untrusted ancestor, follow its directory and `chmod` remedy.
 
 - **MCP JSON file.** Merge `mcpServers.standpoint` into your client's existing `mcpServers` object and keep the other entries.
 - **Claude Code.** Use `claude mcp add --transport stdio` to register the command below and check it with `claude mcp list`. [Claude Code MCP docs](https://code.claude.com/docs/en/mcp)
@@ -21,9 +27,11 @@ claude mcp add --transport stdio standpoint -- env "${MCP_ARGS[@]}"
 codex mcp add standpoint -- env "${MCP_ARGS[@]}"
 ```
 
-Reload your client and confirm it shows `standpoint` as connected. Paste the request below.
+Reload your client and confirm it shows `standpoint` as connected. Try one of these requests.
 
-> Open a new file in gedit, write one line, save it, read it back, and close the session.
+> Open LibreOffice Calc, write a small budget of three lines with its sum, save it as budget.ods, and read it back.
+
+> Open wikipedia.org in Chrome, search for the James Webb telescope, and tell me the year of its launch.
 
 ## Build from source or install from verified assets
 
@@ -123,7 +131,7 @@ Release wheel copies must match the pinned byte count and SHA-256. Owner-only wr
 
 Bootstrap runs its gedit probe from a short private directory in `/tmp`. The client entry in the receipt uses its own private home beside the installation prefix. Task-free sessions and doctor place sockets that would exceed the Linux AF_UNIX limit in owner-only directories under `/tmp`. A path that still exceeds the limit is reported as `socket_path_too_long` with its byte count and the limit.
 
-For a socket that fits in the runs tree, doctor reports `unsafe runs directory ancestor` with the offending mode before starting the resident. Choose a runs directory with trusted ancestors or make the affected ancestor owner-only (mode `0700`). If doctor reports `unsafe runs directory`, choose a runs directory owned by the current user with mode `0700`.
+The README installer checks the printed MCP entry's session directory, including on reinstall. The runs directory must be owned by the current user with mode `0700`. A group-writable ancestor such as `~/.local` is accepted when it belongs to the current user, its group is their same-name primary group with no other members, and the directory has no extended access ACL. If the check reports an untrusted ancestor, use the command it prints, for example `chmod g-w ~/.local`, then rerun the installer. The check leaves permissions unchanged.
 
 ## Native install
 
@@ -312,7 +320,7 @@ Through your connected client, use a unique `request_id` and `dry_run: false` fo
 
 1. Call `standpoint_launch_list` with `kind: "program"` and `query: "gedit"`. Open the discovered program using `standpoint_session_open` with `launch: {"kind":"program","argv":["gedit","<absolute-path-to-scratch-document>"]}`, `pace: {"min_interval_ms":0}`, `risk_ceiling: "preparar"` and `ready_include: []`. Require `OK`, `result.state: "AGENT"` and an owned display in the chosen range.
 2. Use the ready `result.observation` when it offers `type` on the focused editor. If you need a fresh view, call `standpoint_observe` with the fields of `result.context` and `include: ["targets"]`. Call `standpoint_propose` with the view reply's top-level `context` and `action: {"kind":"type","text":"<generated-marker>"}`. Require `SETTLED` and effect kind `visible-buffer-insert`. [Minimal proposal](RUNBOOK.md#browser-and-program-sessions)
-3. Call `standpoint_wait_verify` with a fresh `request_id`. Set `original_request_id` to the insert proposal's `request_id`. Require the same `SETTLED` evidence and `delivery.dispatch_count: 1`.
+3. Call `standpoint_wait_verify` with a fresh `request_id`. Set `original_request_id` to the insert proposal's `request_id`. Require the same `SETTLED` effect kind and `delivery.dispatch_count: 1`.
 4. If the insert's successor remains current and offers `key`, reuse its reply-level `context`. Otherwise call `standpoint_observe` with the verified `result.next_context` and use the fresh reply's top-level `context`. Call `standpoint_propose` with that context, a fresh `request_id`, `action: {"kind":"key","keysym":"ctrl+s"}` and `successor_include: []`. Require `SETTLED` and effect kind `persisted-program-bytes`, then read the file independently.
 5. Call `standpoint_session_close` with the latest verified context. Require `OK` and `result.state: "CLOSED"` before ending the MCP connection. If a check fails after opening, still close the owned session using the latest context.
 

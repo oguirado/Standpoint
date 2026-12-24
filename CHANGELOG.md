@@ -1,5 +1,101 @@
 # Changelog
 
+## 0.0.46 — 2026-12-24
+
+### What you will notice
+
+- The session window stays bright while the agent waits inside a plan.
+- Plans work on Ubuntu 26.04 with supported CPython versions from 3.12 onward. In 0.0.44 and 0.0.45 the plan tool could disappear there without an explanation.
+- Type `/sp` and a task in Claude Code or Codex after connecting Standpoint.
+- The agent receives much shorter replies.
+- A plan can click a link that opens another page with a ten-second limit.
+- Chrome tabs keep their numbers and longer titles, including after you return control to the agent.
+- Reinstalling the same version keeps its browser profile. See the [upgrade instructions](#upgrading-from-0045) for profiles stored inside 0.0.45.
+- A standard Ubuntu home with a private user group is accepted.
+
+### Window
+
+- **LIVE9** (`4375a4af`) The viewer keeps taking pictures during plan waits and keeps the last picture bright when the session is busy. During a nine-second wait, release testers on one ARM machine with a private desktop and three kinds of pages found the window dark in 76% of samples on 0.0.45 and in none on the new build.
+- **DOOR9** (`4c626cfb`) The viewer can open on desktops that offer only the abstract X11 socket, with the same peer and display authorization checks. Opening time was not measured.
+
+### Browser
+
+- **SMALL9** (`3b60d71a`) Tab numbers survive handback, titles have up to 40 characters, a switch can settle when Chrome confirms the active tab, and address entry accepts a final newline. Single clicks tolerate small paint overflows at the edge of the click region and wait receipts report confirmed page loading (effect on tasks not measured).
+- **ROOM9** (`720ca286`) Document steps use the caller's deadline. An acknowledged click retains its delivery receipt if the new page cannot be verified in time. Short steps accept their own timeout and timeout refusals can report the required minimum (effect on tasks not measured).
+
+### Programs
+
+- **VIEW9** (`dff59782`) A fresh Browser or Program plan that sends input and releases control normally returns a view you can use for the next action, with Program turn counts not measured. In a separate cut without the skill page, release testers ran 95 web tasks with a small local model on one GPU and 32 tasks in flight, using 432 and 435 turns with the view after a plan against 459 and 457 on 0.0.45.
+
+### Replies
+
+- **SLIM9** (`0c024b64`) The ordinary reply keeps action, recovery and delivery information, with full diagnostics available on request. The author's Chrome chat fixture went from 17,446 to 3,114 reply tokens.
+- **SLIMV9** (`6a6115e`) The ordinary `standpoint_wait_verify` reply is as compact as the original `standpoint_propose` reply. Lab checks found the same status and delivery in both for settled, unproved and refused proposals. The later reply can ask you to observe and omit the first view.
+
+### Installation
+
+- **FIX46** The quick installer includes the release manifest reader in its bootstrap archive subset and prints the verified MCP entry.
+- **HOME9** (`5e18e526`) Session directories can sit below group-writable directories owned by an exclusive local user group, as on a standard Ubuntu home. When the check fails, the installer names the directory and gives a remedy (effect on installation not measured).
+- **SKILL9** (`878da5f8`) The installer and MCP prompts make `/standpoint` and `/sp` available for tasks, and the installer can supply a skill ZIP for manual import. In the web-task test below, the skill page saved turns while solving the same number of tasks.
+- **STAY9** (`c516fdcb`) Repairs preserve the installed entry's config home. New versions use a shared config home. Uninstall preserves the shared directory and requires explicit permission to delete profiles stored inside the selected version. [Profile migration](docs/AGENT_INSTALL.md#quick-start) Sign-in retention across public sites was not measured.
+- **PLANS9** (`7db151d4`) Installed Run discovery accepts supported CPython minor versions and keeps the tool listed when its startup probe fails on a matching installation, with the reason and remedy in capabilities and `standpoint doctor`. Probe time was not measured.
+
+### Tests
+
+On 95 web tasks with a small local model on one GPU and 32 tasks in flight, release testers measured 459 and 457 turns on 0.0.45 and 392 and 391 with the skill page, solving 94 in each pass. The model read 14% less text and used 11% fewer turns with one highly variable task excluded. With both the skill and the view after a plan, the two passes took 390 and 395 turns.
+
+In the first agent session for a person, a tester used a chat site for 20 minutes on 0.0.45. All 41 delivered actions reached the right control, each once, and 446,370 tokens passed through the agent's context. A second session has not been measured.
+
+Release testers installed with Ubuntu 26.04's Python 3.14 in a virtual machine with four cores and 6 GB of memory. Installation took 16 seconds, the plan tool appeared in the tool list, a plan for two fields took 1.1 seconds, and the window appeared on the virtual machine's desktop.
+
+In a 50-minute office workload on 0.0.45, 20 agents using a small model got 223 of 418 parts right. The model took 100 times as long as Standpoint in that test.
+
+### Upgrading from 0.0.45
+
+A named browser profile stored inside 0.0.45 stays in that version's folder. Before using the new MCP entry, close Standpoint sessions and Chrome. Move the named profile from the old entry's `XDG_CONFIG_HOME/standpoint/browser-profiles` (or `HOME/.config/standpoint/browser-profiles`) into the matching directory under the new entry's shared config home. If the names collide, keep both copies. Verify the account after opening the moved profile. [Profile migration](docs/AGENT_INSTALL.md#quick-start)
+
+### For agents that already use 0.0.45
+
+Open, Observe, Propose, Wait Verify, Run and Close now return compact replies by default. Hashes, timing, evidence references and full step receipts move to `"detail": "full"`. Keep the latest `capabilities` per session. Compact views resend them when they change. To recover scanned marks when `unnamed_marks_omitted` is present, set `"marks": true` and omit `include` or include `"labels"`.
+
+The session list identifies sessions. Observe without a binding to get the binding in `result.sessions[].context` when you have several sessions. To open an address, use offered `ctrl+t` and verify `capabilities.tab_url=true` before entering the URL. A Run can click to focus its first text field. Check `result.focus_receipts` as well as the text step's receipt.
+
+Omit `return` for the default view after a fresh released Browser or Program Run that sends input. Act on `successor.observation` with `successor.context`. Use `"return": "compact"` to request a view after read-only Runs too, or `"return": "token"` for the terminal reply. A final page wait can return `result.observation` with a top-level action `context`. Read `inputs` before retrying an unfinished plan.
+
+Short steps accept `timeout_ms`. On a timeout refusal, read `result.path` and `result.minimum_ms` when present. Wait receipts include `page_busy: true` only when document loading is confirmed. Use `appears` on a control that signals completion when a chat answer can pause during generation.
+
+### Known issues
+
+- A native menu or recognized password or payment suggestion can still block page input. A button beside an open list can still refuse with `stale_focus`. The full native-list matrix was not remeasured.
+- Hover movement and some caret changes still cause `stale_region`. Changed receivers can return `stale_target`, and an effect elsewhere can return `UNPROVED` with `result.changed` when available. The earlier 0.64-second delay was not remeasured.
+- A Program button replaced during the initial hover, within about 0.4 seconds, can still receive the press.
+- Inner-frame input can be refused, and a frame that takes the point or focus after the last check can leave the step `UNPROVED`.
+- Only the first step of a Browser or Program Run may be a press. A later press still stops before input with `look_first`.
+- VIEW9 repairs the missing default view after a fresh graphical Run sends input and releases custody. Use Observe if the reply has no usable successor.
+- The earlier visual-editor comparison solved 4 of 20 tasks with either client method. The solve rate with the built-in close-up was not measured again.
+- The older Browser click-by-target readings of 228 ms on 0.0.41 and 251 ms on 0.0.42 came from one window. The paired GTK typing readings of 163 to 185 ms since 0.0.43 were not remeasured on that workload.
+- Closing the viewer during a human turn can still return control silently. Observe for the handback and a fresh context. SMALL9 adds the active tab change to the Browser handback view.
+- **Take control** can expire while a click waits more than five seconds for a page. Press it again when the viewer says **AI has control**.
+- If page code blocks the click acknowledgement past its deadline, a Run can return `INPUT_UNCERTAIN`. Never repeat that click. Rejoin using the original Run ID and observe to check what arrived. If observation is unavailable, close the session and open a new one.
+- The IPv4 retry remains available and timing on the stalled IPv6 route was not remeasured. STAY9 protects shared profiles and refuses to uninstall with profiles in the version folder unless you explicitly allow deletion. Uninstall still removes other files you added to that version folder.
+- A Program that needs the desktop user service, such as Ubuntu's Firefox snap, still reports a launch refusal. A Program save can return `UNPROVED` with `program_window_changed` after writing the file.
+- A solid-colour page can look blank, and a dialog at the start of loading can produce `LAUNCH_FAILED` with `cdp_read_failed`.
+- Whole-page text containers still belong to their issuing view. Read the main receipt and any focus receipt to establish text delivery in a Run.
+- A map that ignores the wheel can still yield a settled result when something else changes in the named region. Some canvas drags can return `UNPROVED` after the intended effect.
+- A counted deletion over an emoji flag can remain unproved, and a capital letter with a repeat count can be refused. A hold shorter than about 0.66 seconds is still one press. On a loaded machine, GNOME Calculator can return `UNPROVED` for a key that arrived.
+- Five identically named buttons can still need the picture. Time, date and colour fields are still omitted from the list of controls.
+- During long text entry, a slow page opening or a slow Program, the last picture can be about two and a half seconds late. It stays bright.
+- `quick.sh` still asks for gedit for its own install proof.
+- A page that refuses the connection is reported as `wrong_document`.
+- While you have control, the agent can still request a picture. Chrome masks password fields with dots, while a visible verification code or address can be read. End the agent's turn first if that matters to you.
+- A second Chrome window stops agent calls until it is closed. Updating Chrome during a session ends that session.
+- Choosing an item from a drop-down list takes several calls and accounted for up to a fifth of the turns in the office workload above.
+- A plan that types into LibreOffice Calc stops after each cell.
+
+### Release evidence
+
+The release cut includes the compact verification reply at `6a6115e`. The `lab.lock` pin matches Lab HEAD `1306461726af085e844a5a4095464b9531ab6742`. The revision equality in the [exact-pair rule](docs/RUNBOOK.md#release-qualification) holds. Full installed exact-pair qualification is pending.
+
 ## 0.0.45 — 2026-12-24
 
 ### What you will notice

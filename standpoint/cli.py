@@ -10,12 +10,15 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 import fcntl
 from functools import partial
+import grp
 import json
 import math
 import os
 from pathlib import Path
+import pwd
 import re
 import select
+from shlex import quote
 import shutil
 import signal
 import sqlite3
@@ -336,15 +339,74 @@ def _unmapped_overflow_uid(uid_map, overflow_uid):
     return overflow_uid
 
 
-def _trusted_owner_mode(uid, mode, overflow_uid, *, final_path=False):
-    # Keep in sync with environment.rs::trusted_temporary_owner_mode.
+def _private_group(uid, gid):
+    try:
+        # Match environment.rs::local_account_sources. Enumeration needs local NSS sources.
+        databases = set()
+        for line in Path("/etc/nsswitch.conf").read_text(encoding="utf-8").split("\n"):
+            name, colon, services = line.partition("#")[0].partition(":")
+            name = name.strip(" \t")
+            if not colon or name not in ("passwd", "group", "passwd_compat", "group_compat", "initgroups"):
+                continue
+            sources = re.findall(r"[^ \t\r\f]+", services)
+            if name in databases or not sources or set(sources) - {"files", "compat", "systemd"}:
+                return False
+            # A compat include can consult NIS even without an explicit *_compat row.
+            if name in ("passwd", "group") and "compat" in sources:
+                accounts = Path("/etc", name).read_text(encoding="utf-8")
+                if any(line.lstrip().startswith("+") for line in accounts.splitlines()):
+                    return False
+            databases.add(name)
+        if not {"passwd", "group"} <= databases:
+            return False
+        user = pwd.getpwuid(uid)
+        group, = (entry for entry in grp.getgrall()
+                  if entry.gr_gid == gid or entry.gr_name == user.pw_name)
+        return (user.pw_uid == uid and user.pw_gid == gid == group.gr_gid and user.pw_name == group.gr_name
+                and all(member == user.pw_name for member in group.gr_mem)
+                and [entry for entry in pwd.getpwall()
+                     if entry.pw_gid == gid or entry.pw_uid == uid or entry.pw_name == user.pw_name] == [user])
+    except (KeyError, OSError, ValueError):
+        return False
+
+
+def _private_group_parent(fd, uid, gid):
+    try:
+        # An extended ACL can grant someone else access through the group mode bits.
+        os.getxattr(fd, "system.posix_acl_access")
+    except OSError as error:
+        return error.errno == errno.ENODATA and _private_group(uid, gid)
+    return False
+
+
+def _trusted_owner_mode(uid, mode, overflow_uid, *, final_path=False, gid=None, directory_fd=None):
+    # Keep in sync with environment.rs::trusted_directory_owner_mode.
     caller = os.getuid()
     sticky = bool(mode & stat.S_ISVTX)
     if uid == overflow_uid and uid != caller:
         if final_path:
             return sticky
         return not mode & 0o022 or (bool(mode & 0o002) and sticky)
-    return uid in (0, caller) and (not mode & 0o022 or (uid == 0 and sticky))
+    return (uid in (0, caller) and (not mode & 0o022 or (uid == 0 and sticky))
+            or uid == caller and not final_path and mode & 0o022 == 0o020
+            and directory_fd is not None and _private_group_parent(directory_fd, uid, gid))
+
+
+def _ancestor_remedy(path, info):
+    try:
+        login_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (KeyError, OSError, ValueError):
+        login_home = None
+    label = quote(str(path))
+    for home in (Path(os.environ.get("HOME", "")), login_home):
+        if home is not None and home != Path("/") and path.is_relative_to(home):
+            label = "~" if path == home else "~/" + quote(str(path.relative_to(home)))
+            break
+    problem = f"Untrusted directory {label}."
+    if info.st_uid != os.getuid():
+        return f"{problem} Choose a run directory with trusted ancestors."
+    mode = "go-w" if info.st_mode & stat.S_IWOTH else "g-w"
+    return f"{problem} Run chmod {mode} {label}."
 
 
 @contextmanager
@@ -365,11 +427,12 @@ def _directory_fd(path, *, temporary=False):
         ancestor = Path("/")
         for component in path.parts[1:]:
             parent = os.fstat(fd)
-            if not _trusted_owner_mode(parent.st_uid, parent.st_mode, overflow_uid):
+            if not _trusted_owner_mode(parent.st_uid, parent.st_mode, overflow_uid,
+                                       gid=parent.st_gid, directory_fd=fd):
                 mode = f"{stat.S_IMODE(parent.st_mode):04o}"
+                remedy = _ancestor_remedy(ancestor, parent)
                 raise _UnsafeDirectoryAncestor(
-                    f"unsafe directory ancestor {ancestor} has uid={parent.st_uid} and mode={mode}",
-                    "private_prefix_required", "Choose a run directory with trusted ancestors.", mode=mode)
+                    remedy, "private_prefix_required", remedy, mode=mode)
             ancestor /= component
             try:
                 child = os.open(component, DIRECTORY_FLAGS, dir_fd=fd)
@@ -1280,9 +1343,11 @@ class _SessionViewer:
 
 
 _WINDOW_REFUSALS = {
-    'runtime: {"errno":2,"kind":"not_found"}': "there is no such DISPLAY, or no file at XAUTHORITY",
+    'runtime: {"errno":2,"kind":"not_found"}': "DISPLAY {display} has no file at XAUTHORITY {authority}",
+    "display_unavailable": "no X server answers on DISPLAY {display}",
+    "display_auth_rejected": "DISPLAY {display} refused X11 setup with XAUTHORITY {authority}",
     "display_peer_mismatch": "another user's process serves this DISPLAY",
-    "invalid_authority": "XAUTHORITY is not a private file of yours with an entry for this DISPLAY",
+    "invalid_authority": "XAUTHORITY {authority} is not a private file of yours with an entry for this DISPLAY ({display})",
     "standpoint_display": "Standpoint made this DISPLAY for a session",
 }
 
@@ -1294,7 +1359,9 @@ def _window_line(session, reason=None):
         return f"This session is open in a window on the desktop. {command} opens it again."
     reason, code = " ".join(reason.split()), reason.partition(":")[0]
     if words := _WINDOW_REFUSALS.get(reason, _WINDOW_REFUSALS.get(code)):
-        reason = f"{words} ({code})"
+        location = words.format(display=os.environ.get("DISPLAY", ""),
+                                authority=os.environ.get("XAUTHORITY") or Path.home() / ".Xauthority")
+        reason = f"{location} ({code})"
     return (f"No window: {reason.rstrip('.')}. Run {command} in a terminal of your desktop, "
             "where DISPLAY and XAUTHORITY are its own.")
 
@@ -2780,10 +2847,7 @@ def _doctor_directory_errors():
     try:
         yield
     except _UnsafeDirectoryAncestor as exc:
-        raise WireError(
-            f"unsafe runs directory ancestor (mode={exc.error_detail['mode']}). "
-            "Choose a runs directory with trusted ancestors or make the affected ancestor "
-            "owner-only (mode 0700).") from exc
+        raise WireError(f"unsafe runs directory ancestor (mode={exc.error_detail['mode']}). {exc}") from exc
     except LaunchPrerequisiteError as exc:
         mode = exc.error_detail.get("mode")
         problem = "runs directory unavailable" if mode is None else f"unsafe runs directory (mode={mode})"
@@ -2808,6 +2872,7 @@ def _doctor_dependencies(runtime):
 
 def _doctor(_args, root, runs):
     from standpoint.control import _host_calibration
+    from standpoint.coordinator import _RunUnavailable, _probe_run
 
     check_pins.planner_output_schema(root)
     if (root / ".git").exists():
@@ -2835,8 +2900,11 @@ def _doctor(_args, root, runs):
                 doctor_fds = (runs_fd, run_fd)
         else:
             run = Path(scratch_paths.enter_context(tempfile.TemporaryDirectory(prefix=prefix, dir=runs)))
-        with _owned_host(run, runtime=runtime, doctor_fds=doctor_fds):
-            pass
+        with _owned_host(run, runtime=runtime, doctor_fds=doctor_fds) as peer:
+            probe = _probe_run(root, run, peer=peer) if runtime is not None else _RunUnavailable(
+                "run_manifest_unavailable")
+        plans = ({"available": False, "reason": probe.reason} if isinstance(probe, _RunUnavailable)
+                 else {"available": True})
         dependencies = _doctor_dependencies(runtime)
     capabilities = {tool: shutil.which(tool, path=os.defpath) is not None
                     for tool in dict.fromkeys(("git", "tesseract", *VIEWER_TOOLS, *GRAPHICAL_VM_TOOLS))}
@@ -2874,7 +2942,7 @@ def _doctor(_args, root, runs):
         capabilities["chrome"] = chrome["status"] == "resolved"
     print(json.dumps({"pins_checked": ["planner_output_schema", "native_extension", "resident_peer"],
                       "runtime": "available", "runtime_scope": scope, "extension": extension,
-                      "capabilities": capabilities,
+                      "capabilities": capabilities, "plans": plans,
                       "dependency_hints": {tool: hints[tool] for tool, present in capabilities.items() if not present},
                       "routes": {"prepared_graphical_vm": {"available": not missing, "reasons": missing}},
                       "host_calibration": _host_calibration()}))

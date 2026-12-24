@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+from runpy import run_path
 from secrets import token_hex
 import selectors
 import shlex
@@ -839,7 +840,7 @@ class _EditorProbe:
         visual_kind = f"{kind}_visible"
         deadline = monotonic() + 15
         while True:
-            observed = self.client.call("observe", **self.context, include=["targets"])
+            observed = self.client.call("observe", **self.context, include=["targets"], detail="full")
             actions = observed["capabilities"]["actions"]
             if kind in actions:
                 action_kind, expected_effect = kind, expected
@@ -1234,8 +1235,8 @@ def _bootstrap(args):
         _require(doctor["runtime"] == "available" and doctor["extension"]["revision"] == args.revision,
                  "doctor did not verify the installed build revision")
         doctor["ocr"] = _doctor_ocr(generation / "app" / "bin" / "standpoint-host", work, env)
-        host_sha256, = (file["row"]["sha256"] for file in payload["files"]
-                        if file["path"] == "bin/standpoint-host")
+        pins = run_path(str(wheel_backend.ROOT / "tools/check_pins.py"))
+        host_sha256 = pins["release_file_row"](payload, "bin/standpoint-host")["sha256"]
         probe_root = Path(mkdtemp(prefix="sp-mcp-", dir="/tmp"))
         try:
             probe_env = _private_env(probe_root)

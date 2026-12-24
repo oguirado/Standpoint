@@ -19,6 +19,8 @@ pub const MAX_REQUEST_BYTES: usize = 8192;
 pub const MAX_RECEIPT_BYTES: usize = 1024;
 pub const MAX_REPLY_BYTES: usize = 32768;
 pub const MAX_STEPS: usize = 16;
+// Admission includes target setup and the scaled Run completion reserves.
+pub(crate) const DOCUMENT_CLICK_MIN_MS: u32 = 5000;
 pub(crate) const MAX_STEP_MS: u32 = 15_000;
 pub(crate) const MAX_PAGE_WAIT_MS: u32 = 50_000;
 pub(crate) const MAX_LONG_RUN_MS: u32 = 55_000;
@@ -887,6 +889,15 @@ impl Step {
                 let held = match &self.action {
                     Action::Hold(hold) => u32::from(hold.ms),
                     _ => 0,
+                };
+                let minimum = if route == Route::Cdp
+                    && matches!(
+                        (&self.action, expect),
+                        (Action::Click {}, Expect::Document {})
+                    ) {
+                    DOCUMENT_CLICK_MIN_MS
+                } else {
+                    minimum
                 };
                 Some(minimum + held)
             })

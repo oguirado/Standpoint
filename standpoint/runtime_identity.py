@@ -19,7 +19,7 @@ from threading import Lock
 import types
 
 from contracts.wire import WireError
-from tools.check_pins import contained_file, digest, read_json
+from tools.check_pins import PinError, contained_file, digest, read_json, release_file_row
 
 
 _MODULE = "standpoint._native"
@@ -214,9 +214,10 @@ def check_native_runtime(root):
 
 
 def _release_row(release, path):
-    rows = [member["row"] for member in release["files"] if member["path"] == path]
-    _require(len(rows) == 1 and isinstance(rows[0], dict), f"selected native release row unavailable: {path}")
-    return rows[0]
+    try:
+        return release_file_row(release, path)
+    except PinError as exc:
+        raise NativeRuntimeError(str(exc)) from exc
 
 
 def _selected_native_rows(app, root, release, extension):

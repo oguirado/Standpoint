@@ -8,16 +8,23 @@ fail() { say "standpoint quick: $*"; exit 1; }
 
 tag=
 uninstall=
-usage() { fail "Usage: quick.sh [--uninstall] [--tag TAG]."; }
-if [ "${1-}" = --uninstall ]; then uninstall=1; shift; fi
-case $# in
-    0) ;;
-    2) [ "$1" = --tag ] && [ -n "$2" ] || usage; tag=$2 ;;
-    *) usage ;;
-esac
+no_skill=
+delete_profiles=
+usage() { fail "Usage: quick.sh [--uninstall [--delete-profiles]] [--tag TAG] [--no-skill]."; }
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --uninstall) uninstall=1 ;;
+        --delete-profiles) delete_profiles=1 ;;
+        --no-skill) no_skill=1 ;;
+        --tag) [ -n "${2-}" ] && [ -z "$tag" ] || usage; tag=$2; shift ;;
+        *) usage ;;
+    esac
+    shift
+done
+[ -z "$delete_profiles" ] || [ -n "$uninstall" ] || usage
 check_tag() {
     case $tag in
-        [!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*|'') fail "Invalid release tag." ;;
+        home|[!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*|'') fail "Invalid release tag." ;;
     esac
 }
 [ -z "$tag" ] || check_tag
@@ -40,10 +47,16 @@ lock_base() {
 }
 viewer=
 if [ -n "${DISPLAY-}${WAYLAND_DISPLAY-}" ]; then viewer=desktop; fi
+shared_config() {
+    [ ! -L "$base/home" ] && [ ! -L "$shared" ] &&
+        mkdir -p -- "$shared" && chmod 700 -- "$base/home" "$shared" ||
+        fail "Could not prepare the private configuration directory at $shared."
+}
 entry() {
-    jq -e --arg viewer "$viewer" '
+    jq -e --arg viewer "$viewer" --arg config "${2-}" '
         .mcpServers.standpoint |= (
             .env |= del(.DISPLAY, .XAUTHORITY, .WAYLAND_DISPLAY, .DBUS_SESSION_BUS_ADDRESS) |
+            (if $config == "" then . else .env.XDG_CONFIG_HOME = $config end) |
             .args |= ((if .[-2] == "--viewer" then .[:-2] else . end) +
                 (if $viewer == "" then [] else ["--viewer", $viewer] end))
         )' "$1"
@@ -67,15 +80,188 @@ already_installed() {
     printf '%s\n' "$printed"
     say "Standpoint $tag is already installed."
 }
+sync_skills() {
+    [ -z "$no_skill" ] || return 0
+    /usr/bin/python3 -IBS - "$HOME" "$base/$tag" "$uninstall" <<'PY' >&2
+from hashlib import sha256
+from io import BytesIO
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from zipfile import ZipFile, ZipInfo
+import sys
+
+home, target = map(Path, sys.argv[1:3])
+removing = bool(sys.argv[3])
+marker = b"# standpoint-quick: sha256="
+created = "user.standpoint-quick"
+
+def seal(lines):
+    return marker + sha256(b"".join(lines)).hexdigest().encode() + b"\n"
+
+def publish(path, write, *, replace):
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            write(stream)
+            stream.close()
+            if replace:
+                temporary.replace(path)
+            else:
+                path.hardlink_to(temporary)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+def packaged_page(tag):
+    app = tag / "native/current/app"
+    source = next((path for lib in ("lib", "lib64") for path in
+                   sorted((app / lib).glob("python*/site-packages/skills/standpoint/SKILL.md"))
+                   if path.is_file() and not path.is_symlink()), None)
+    return source.read_bytes() if source else None
+
+def owned_zip(data):
+    body, mark, digest = data.rpartition(marker)
+    return (mark and int.from_bytes(body[-2:], "little") == len(mark + digest)
+            and seal((body[:-2] + b"\0\0",)) == mark + digest)
+
+def make_directory(path):
+    if not path.exists():
+        path.mkdir(mode=0o700)
+        try:
+            os.setxattr(path, created, b"1")
+        except OSError:
+            pass
+
+def remove_directory(path):
+    try:
+        if os.getxattr(path, created) == b"1" and not any(path.iterdir()):
+            path.rmdir()
+    except OSError:
+        pass
+
+if removing:
+    candidates = [tag for tag in target.parent.iterdir() if tag != target.parent / "home"
+                  and not tag.is_symlink() and (tag / "mcp.json").is_file()
+                  and not (tag / "mcp.json").is_symlink()]
+    candidates.sort(key=lambda tag: (tag / "mcp.json").stat().st_mtime_ns, reverse=True)
+    page = next((page for tag in candidates if (page := packaged_page(tag)) is not None), None)
+else:
+    page = packaged_page(target)
+    if page is None:
+        print("This release has no packaged Standpoint skill.")
+        sys.exit(0)
+    bundle = target / "standpoint-skill.zip"
+    present = bundle.exists()
+    if bundle.is_symlink() or present and (not bundle.is_file() or not owned_zip(bundle.read_bytes())):
+        print(f"Kept {bundle} (foreign, edited or symbolic link).")
+    else:
+        stream = BytesIO()
+        with ZipFile(stream, "w") as archive:
+            archive.writestr(ZipInfo("standpoint/SKILL.md"), page)
+        data = stream.getvalue()
+        comment = seal((data,))
+        wanted = data[:-2] + len(comment).to_bytes(2, "little") + comment
+        if not present or bundle.read_bytes() != wanted:
+            publish(bundle, lambda out: out.write(wanted), replace=present)
+        print(f"Import the skill manually from {bundle}.")
+
+for client in (home / ".claude", home / ".codex"):
+    if not client.exists() and not client.is_symlink():
+        continue
+    for name in ("standpoint", "sp"):
+        folder = client / "skills" / name
+        path = folder / "SKILL.md"
+        try:
+            parents = (client, folder.parent, folder)
+            if any(parent.is_symlink() for parent in (*parents, path)):
+                print(f"Kept {path} (symbolic link).")
+                continue
+            present = path.exists()
+            if present:
+                lines = path.read_bytes().splitlines(keepends=True) if path.is_file() else []
+                if len(lines) < 2 or lines[1] != seal(lines[:1] + lines[2:]):
+                    print(f"Kept {path} (foreign or edited).")
+                    continue
+            if removing and page is None:
+                if present:
+                    path.unlink()
+                    print(f"Removed {path}.")
+                remove_directory(folder)
+                remove_directory(folder.parent)
+                continue
+            if removing and not present:
+                continue
+            text = page.replace(b"\nname: standpoint\n", b"\nname: " + name.encode() + b"\n", 1)
+            first, rest = text.split(b"\n", 1)
+            first += b"\n"
+            wanted = first + seal((first, rest)) + rest
+            if present and b"".join(lines) == wanted:
+                print(f"Already installed {path}.")
+                continue
+            make_directory(folder.parent)
+            make_directory(folder)
+            publish(path, lambda stream: stream.write(wanted), replace=present)
+            print(f"{'Updated' if present else 'Installed'} {path}.")
+        except OSError as error:
+            print(f"Could not manage {path}: {error}")
+PY
+}
+profile_warning() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    if ! profiles=$(find "$1" -path '*/standpoint/browser-profiles/*' -prune -print); then
+        say "Could not check for browser profiles in $1."
+        return 2
+    fi
+    [ -n "$profiles" ] || return 1
+    say "Browser profiles in $1:"
+    say "$profiles"
+    say "Close Chrome and the Standpoint sessions, then move these profiles to $shared/standpoint/browser-profiles."
+    say "To remove this version and delete its local profiles, use --uninstall --tag ${1##*/} --delete-profiles."
+}
+other_tag_installed() {
+    for candidate in "$base"/*; do
+        [ "$candidate" != "$base/home" ] && [ "$candidate" != "$base/$tag" ] &&
+            [ ! -L "$candidate" ] && [ -f "$candidate/mcp.json" ] && return 0
+    done
+    return 1
+}
 next_step() {
+    config=$base/$tag/mcp.json
+    launcher=$(jq -er '.mcpServers.standpoint.command' "$config")
+    timeout 5 "${launcher%/*}/python" -IB -c '
+import json, os, sys
+from standpoint.cli import _control_paths, _directory_fd, _parser
+from standpoint.session import LaunchPrerequisiteError
+
+with open(sys.argv[1]) as stream:
+    entry = json.load(stream)["mcpServers"]["standpoint"]
+os.environ.update(entry["env"])
+try:
+    _, runs = _control_paths(_parser().parse_args(entry["args"]))
+    with _directory_fd(runs):
+        pass
+except LaunchPrerequisiteError as error:
+    print(error.error_detail["next_action"], file=sys.stderr)
+    sys.exit(1)
+' "$config" || say "The printed entry's session directory check did not pass."
     say "Register the printed standpoint entry in your MCP client, then reload and check its status."
+    sync_skills || say "The Standpoint skill step did not finish."
     [ -z "$viewer" ] || say "For headless use, change --viewer desktop to --viewer none."
+    if other_tag_installed; then
+        say "Replace the older entry in your MCP client with the entry printed here, then remove the older version with --uninstall --tag OLD_TAG."
+        for candidate in "$base"/*; do
+            [ "$candidate" != "$base/home" ] && [ "$candidate" != "$base/$tag" ] &&
+                [ ! -L "$candidate" ] && [ -f "$candidate/mcp.json" ] || continue
+            profile_warning "$candidate" || :
+        done
+    fi
 }
 if [ -d "$base" ]; then lock_base; fi
+shared=$base/home/config
 if [ -z "$uninstall" ] && already_installed; then next_step; exit 0; fi
 if [ -n "$uninstall" ] && [ -z "$tag" ]; then
     for candidate in "$base"/*; do
-        [ ! -L "$candidate" ] && [ -f "$candidate/mcp.json" ] || continue
+        [ "$candidate" != "$base/home" ] && [ ! -L "$candidate" ] && [ -f "$candidate/mcp.json" ] || continue
         [ -z "$tag" ] || fail "More than one tag is installed. Specify --tag TAG."
         tag=${candidate##*/}
     done
@@ -112,7 +298,11 @@ fi
 work=$(mktemp -d)
 new_target=
 previous=
+retained=
 trap 'rm -rf -- "$work"
+    if [ -n "$retained" ] && [ -d "$previous/tag" ] && [ -e "$target/$retained" ]; then
+        mv -T -- "$target/$retained" "$previous/tag/$retained"
+    fi
     if [ -n "$new_target" ] && [ ! -d "$new_target/previous" ]; then rm -rf -- "$new_target"; fi
     if [ -n "$previous" ]; then
         if [ -d "$previous/tag" ]; then mv -- "$previous/tag" "$target"; fi
@@ -189,6 +379,11 @@ download_installer() {
     chmod 700 "$installer"
 }
 if [ -n "$uninstall" ]; then
+    if [ -z "$delete_profiles" ]; then
+        profile_status=0
+        profile_warning "$target" || profile_status=$?
+        [ "$profile_status" -eq 1 ] || exit 1
+    fi
     if [ -e "$target" ] && [ ! -f "$target/mcp.json" ] && [ ! -d "$target/native" ]; then
         fail "No quick installation found at $target."
     fi
@@ -211,9 +406,17 @@ if [ -n "$uninstall" ]; then
             rmdir -- "$target/native" 2>/dev/null || fail "Native uninstall left files in $target/native."
         fi
     fi
-    rm -rf -- "$target"
+    if [ -d "$target" ]; then
+        rm -rf -- "$target"
+        sync_skills || say "The Standpoint skill removal did not finish."
+    fi
     say "Removed Standpoint $tag. Packages installed with apt and other tags stay."
-    say "Remove the standpoint entry from your MCP client and reload it."
+    say "Persistent configuration stays at $base/home/config."
+    if other_tag_installed; then
+        say "If your MCP client still uses this tag's entry, replace it with the entry for the installed tag and reload it."
+    else
+        say "Remove the standpoint entry from your MCP client and reload it."
+    fi
     exit 0
 fi
 release_metadata
@@ -302,10 +505,11 @@ fetch "$github/archive/$revision.tar.gz" source.tar.gz "The release source archi
 download_installer "$total" "$total"
 root=Standpoint-$revision
 tar -xzf source.tar.gz --strip-components=1 "$root/pyproject.toml" "$root/install/linux/install.sh" \
-    "$root/install/linux/release.py" "$root/install/linux/wheel_backend.py" ||
+    "$root/install/linux/release.py" "$root/install/linux/wheel_backend.py" "$root/tools/check_pins.py" ||
     fail "Could not extract the release bootstrap."
 if [ ! -d "$base" ]; then mkdir -p -- "$base"; fi
 lock_base
+shared=$base/home/config
 if already_installed; then next_step; exit 0; fi
 target=$base/$tag
 [ ! -L "$target" ] || fail "The install directory is a symbolic link."
@@ -322,8 +526,40 @@ sh install/linux/install.sh bootstrap "$@" --release-tag "$tag" --revision "$rev
     --json --python "$python" --manifest-sha256 "$manifest_pin" --installer-sha256 "$installer_pin" \
     > "$work/bootstrap.json"
 jq -e '{mcpServers: {standpoint: .client}} | select(.mcpServers.standpoint.command | type == "string")' \
-    "$work/bootstrap.json" > "$work/mcp.json" && entry "$work/mcp.json" > "$target/mcp.json" ||
+    "$work/bootstrap.json" > "$work/mcp.json" ||
     fail "Bootstrap did not return an MCP entry."
+cache=$previous/tag/mcp.json
+if [ -n "$previous" ] && [ -f "$cache" ] && [ ! -L "$cache" ] &&
+    jq -e '.mcpServers.standpoint.env | objects' "$cache" >/dev/null 2>&1; then
+    jq -e --slurpfile cache "$cache" '
+        $cache[0].mcpServers.standpoint.env as $old |
+        .mcpServers.standpoint.env |=
+            if ($old.XDG_CONFIG_HOME | strings | startswith("/")) // false then
+                .XDG_CONFIG_HOME = $old.XDG_CONFIG_HOME
+            else
+                del(.XDG_CONFIG_HOME) + ($old | {HOME} | map_values(strings))
+            end
+        ' "$work/mcp.json" > "$work/repair.json"
+    entry "$work/repair.json" > "$target/mcp.json"
+    config=$(jq -r '.mcpServers.standpoint.env |
+        (.XDG_CONFIG_HOME | strings) // (((.HOME | strings) // "") + "/.config")' "$target/mcp.json")
+    # Move the retained config's top-level directory out of the repair backup.
+    config=$(realpath -ms -- "$config")
+    case $config in
+        "$target") folder=standpoint ;;
+        "$target"/*) folder=${config#"$target"/}; folder=${folder%%/*} ;;
+        *) folder= ;;
+    esac
+    if [ -n "$folder" ] && [ -d "$previous/tag/$folder" ]; then
+        [ ! -L "$previous/tag/$folder" ] && [ ! -e "$target/$folder" ] && [ ! -L "$target/$folder" ] ||
+            fail "Could not retain the configuration directory at $config."
+        retained=$folder
+        mv -T -- "$previous/tag/$folder" "$target/$folder"
+    fi
+else
+    shared_config
+    entry "$work/mcp.json" "$shared" > "$target/mcp.json"
+fi
 if [ -n "$previous" ]; then
     mv -- "$previous/tag" "$target/previous"
 fi

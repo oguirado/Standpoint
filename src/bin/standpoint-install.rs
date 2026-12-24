@@ -198,6 +198,7 @@ const PRODUCT_FILES: &[&str] = &[
     "lab.lock",
     "profiles/linux.json",
     "pyproject.toml",
+    "skills/standpoint/SKILL.md",
     "standpoint/__init__.py",
     "standpoint/__main__.py",
     "standpoint/cli.py",

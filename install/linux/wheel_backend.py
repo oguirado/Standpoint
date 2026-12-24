@@ -41,6 +41,7 @@ SOURCE_FILES = {
     "lab.lock",
     "profiles/linux.json",
     "pyproject.toml",
+    "skills/standpoint/SKILL.md",
     "standpoint/__init__.py",
     "standpoint/__main__.py",
     "standpoint/cli.py",

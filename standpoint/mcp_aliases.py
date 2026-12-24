@@ -1,6 +1,7 @@
 """Translate only the MCP fields that carry reusable names."""
 
 from collections import OrderedDict
+from copy import deepcopy
 import re
 from secrets import choice, token_hex, token_urlsafe
 from string import ascii_lowercase
@@ -24,6 +25,32 @@ _RESULT = _VIEW | _OFFER | _COVERING | dict(next_context="c", run_id="r", sessio
                                            run={"serial_sessions": ["s"]}, step_correction={"step": _STEP})
 _CORRECTION = {"send_instead": {"arguments": _ARGS}}
 _REPLY = _OFFER | _CORRECTION | dict(result=_RESULT, successor=_OFFER, error_detail=_COVERING)
+SLIM_TOOLS = {"standpoint_session_open", "standpoint_observe", "standpoint_propose",
+              "standpoint_wait_verify", "standpoint_run", "standpoint_session_close"}
+
+
+def reply_options(tool):
+    options = {"detail": {"enum": ["full"], "description": "Include the full diagnostic reply."}}
+    if tool == "standpoint_observe":
+        options["marks"] = {"type": "boolean", "description": "Include unnamed visual marks in targets."}
+    return options if tool in SLIM_TOOLS else {}
+
+
+def _advertise_reply_options(tool, schema):
+    options = reply_options(tool)
+    if not options:
+        return schema
+
+    def extend(form):
+        if "properties" in form or form.get("unevaluatedProperties") is False:
+            return form | {"properties": form.get("properties", {}) | options}
+        return form | {"oneOf": [extend(branch) for branch in form["oneOf"]]}
+
+    if tool == "standpoint_run":
+        # Advertise both execute and rejoin without adding fields to native Run requests.
+        return schema | {"$defs": schema["$defs"] | {mode: extend(schema["$defs"][mode])
+                                                     for mode in ("Execute", "Rejoin")}}
+    return extend(schema)
 
 
 def _pattern(kind):
@@ -39,7 +66,7 @@ def advertised_schema(tool, schema):
     fields = {"standpoint_propose": {"context": "c"}, "standpoint_session_close": {"context": "c"},
               "standpoint_observe": {"cursor": "p"}, "standpoint_run": {"run_id": "r"}}.get(tool)
     if fields is None:
-        return schema
+        return _advertise_reply_options(tool, schema)
 
     def project(node):
         if isinstance(node, dict):
@@ -48,7 +75,7 @@ def advertised_schema(tool, schema):
                     for key, value in node.items()}
         return [project(value) for value in node] if isinstance(node, list) else node
 
-    return project(schema)
+    return _advertise_reply_options(tool, project(schema))
 
 
 def _translate(value, fields, name):
@@ -71,6 +98,7 @@ class Aliases:
         self.counter = 0
         self.by_name = OrderedDict()
         self.by_alias = {}
+        self.capabilities = OrderedDict()
         self.unissued = {"c": token_urlsafe(32), "p": token_hex(16)}
 
     def _shorten(self, kind, value):
@@ -109,6 +137,14 @@ class Aliases:
 
     def reply(self, value):
         return _translate(value, _REPLY, self._shorten)
+
+    def repeated_capabilities(self, session, value):
+        same = self.capabilities.get(session) == value
+        self.capabilities[session] = deepcopy(value)
+        self.capabilities.move_to_end(session)
+        if len(self.capabilities) > _LIMIT:
+            self.capabilities.popitem(last=False)
+        return same
 
     def error(self, value):
         return _translate(value, _CORRECTION, self._shorten)

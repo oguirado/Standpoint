@@ -28,7 +28,7 @@ use x11rb::protocol::xinput;
 use x11rb::{
     connection::{Connection, DiscardMode, RequestConnection, RequestKind, SequenceNumber},
     cookie::{Cookie, VoidCookie},
-    errors::{ConnectionError, ReplyError},
+    errors::{ConnectError, ConnectionError, ReplyError},
     protocol::{Event, res, xkb, xproto::*, xtest},
     rust_connection::{DefaultStream, RustConnection},
 };
@@ -426,7 +426,13 @@ pub fn cookie(path: &Path, n: u16) -> Result<Vec<u8>> {
 }
 /// Connect to a display where the AI may act. Its peer must be `server`, or an X server by name.
 pub fn connect(n: u16, auth: &[u8], server: Option<u32>) -> Result<X> {
-    connect_to(n, auth, |peer| {
+    let path = xsocket(n);
+    let stream = if server.is_some() {
+        crate::ipc::connect_local(&path)?
+    } else {
+        display_socket(&path)?
+    };
+    connect_to(stream, auth, false, |peer| {
         if let Some(pid) = server {
             return Ok(peer == pid);
         }
@@ -440,10 +446,35 @@ pub fn connect(n: u16, auth: &[u8], server: Option<u32>) -> Result<X> {
 /// socket and start the server on demand, because only the window depends on it, while a private
 /// display carries what the AI sees and does, so there `connect` asks for the X server itself.
 pub fn connect_desktop(n: u16, auth: &[u8]) -> Result<X> {
-    connect_to(n, auth, |_| Ok(true))
+    connect_to(display_socket(&xsocket(n))?, auth, true, |_| Ok(true))
 }
-fn connect_to(n: u16, auth: &[u8], admits: impl FnOnce(u32) -> Result<bool>) -> Result<X> {
-    let stream = crate::ipc::connect_local(&xsocket(n))?;
+fn display_socket(path: &Path) -> Result<std::os::unix::net::UnixStream> {
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let dial = |address: SocketAddrUnix| {
+        let fd = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )?;
+        net::connect(&fd, &address).map(|()| fd.into())
+    };
+    match dial(SocketAddrUnix::new(path)?).or_else(|error| match error {
+        Errno::NOENT | Errno::CONNREFUSED => dial(SocketAddrUnix::new_abstract_name(
+            path.as_os_str().as_encoded_bytes(),
+        )?),
+        error => Err(error),
+    }) {
+        Err(Errno::NOENT | Errno::CONNREFUSED) => Err(Fault::refuse("display_unavailable")),
+        result => Ok(result?),
+    }
+}
+fn connect_to(
+    stream: std::os::unix::net::UnixStream,
+    auth: &[u8],
+    desktop: bool,
+    admits: impl FnOnce(u32) -> Result<bool>,
+) -> Result<X> {
     let cred = socket_peercred(&stream).map_err(Fault::runtime)?;
     require(
         cred.uid == getuid() && admits(cred.pid.as_raw_pid() as u32)?,
@@ -451,8 +482,15 @@ fn connect_to(n: u16, auth: &[u8], admits: impl FnOnce(u32) -> Result<bool>) -> 
     )?;
     let (stream, _) = DefaultStream::from_unix_stream(stream)?;
     let stream = TimedStream(stream, AtomicBool::new(false));
-    let x = X::connect_to_stream_with_auth_info(stream, 0, AUTH.into(), auth.into())
-        .map_err(Fault::runtime)?;
+    let x = X::connect_to_stream_with_auth_info(stream, 0, AUTH.into(), auth.into()).map_err(
+        |error| match error {
+            ConnectError::SetupFailed(_) | ConnectError::SetupAuthenticate(_) if desktop => Fault {
+                detail: error.to_string(),
+                ..Fault::refuse("display_auth_rejected")
+            },
+            error => Fault::runtime(error),
+        },
+    )?;
     let version = res::query_version(&x, 1, 2)?.reply()?;
     require(
         (version.server_major, version.server_minor) >= (1, 2),

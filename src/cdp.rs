@@ -536,6 +536,8 @@ struct OwnedTabs {
     context: String,
     window: i64,
     targets: Vec<OwnedTab>,
+    indices: HashMap<String, usize>,
+    next_index: usize,
     births: Vec<(String, Option<String>, bool)>,
     creating: bool,
     created: HashSet<String>,
@@ -550,6 +552,8 @@ impl OwnedTabs {
                 id: root.into(),
                 selected: true,
             }],
+            indices: HashMap::from([(root.into(), 1)]),
+            next_index: 2,
             births: Vec::new(),
             creating: false,
             created: HashSet::new(),
@@ -585,6 +589,7 @@ impl OwnedTabs {
             "Target.targetDestroyed" => {
                 if let Some(id) = params["targetId"].as_str() {
                     self.remove(id);
+                    self.indices.remove(id);
                 }
             }
             _ => {}
@@ -6796,8 +6801,10 @@ impl ProfilePort {
         if !stays && let Some((_, Some(window))) = found.first() {
             tabs.window = *window;
         }
-        let ours = found.into_iter().filter(|(_, at)| *at == Some(tabs.window));
-        tabs.targets = ours
+        found.sort_by_key(|(id, _)| tabs.indices.get(id).copied().unwrap_or(usize::MAX));
+        tabs.targets = found
+            .into_iter()
+            .filter(|(_, at)| *at == Some(tabs.window))
             .map(|(id, _)| OwnedTab { id, selected: true })
             .collect();
         tabs.births.clear();
@@ -6817,6 +6824,8 @@ impl ProfilePort {
         self.port.framed = rows.iter().any(remote_frame);
         let tabs = self.port.tabs.as_mut().expect("owned tab inventory");
         let window = tabs.window;
+        tabs.indices
+            .retain(|id, _| rows.iter().any(|row| row["targetId"] == *id));
         tabs.targets
             .retain(|tab| rows.iter().any(|row| row["targetId"] == tab.id));
         let mut pages = Vec::new();
@@ -6878,21 +6887,25 @@ impl ProfilePort {
             }
             wait *= 2;
         }
-        let tabs = self.port.tabs.as_ref().unwrap();
+        let tabs = self.port.tabs.as_mut().unwrap();
         let mut selected = None;
         let mut view = Vec::new();
         let mut destinations = Vec::new();
-        for ((id, row), seen) in pages
-            .into_iter()
-            .zip(seen)
-            .filter(|((id, _), _)| tabs.contains(id))
-        {
+        for ((id, row), seen) in pages.into_iter().zip(seen) {
+            if !tabs.contains(&id) {
+                continue;
+            }
             let active = seen == Some(true);
             if active {
                 require(selected.is_none(), "rotated_document")?;
                 selected = Some(row.clone());
             }
-            view.push(tab_view_row(row, view.len() + 1, active));
+            let index = tabs.indices.entry(id.clone()).or_insert_with(|| {
+                let index = tabs.next_index;
+                tabs.next_index += 1;
+                index
+            });
+            view.push(tab_view_row(row, *index, active));
             destinations.push((id, row["url"].as_str().unwrap_or_default().to_owned()));
         }
         self.tab_view = view;
@@ -8342,7 +8355,6 @@ impl ProfilePort {
         let tabs = self.port.tabs.as_mut().expect("owned tab inventory");
         let before: HashSet<_> = tabs.targets.iter().map(|tab| tab.id.clone()).collect();
         let mut next = None;
-        let mut switch_url = None;
         let mut navigation = None;
         let mut history = None;
         match input {
@@ -8388,12 +8400,6 @@ impl ProfilePort {
                     .position(|tab| tab.id == doc.target)
                     .ok_or_else(|| Fault::refuse("stale_target"))?;
                 let id = tabs.targets[(index + 1) % tabs.targets.len()].id.clone();
-                let (_, url) = self
-                    .tab_destinations
-                    .get((index + 1) % tabs.targets.len())
-                    .filter(|(target, _)| target == &id)
-                    .ok_or_else(rotated_document)?;
-                switch_url = Some(url.clone());
                 self.port.input_rpc(
                     "Target.activateTarget",
                     json!({"targetId":id}),
@@ -8514,12 +8520,7 @@ impl ProfilePort {
                             && after.target != doc.target)
                             .then_some("close")
                     } else if next.as_ref().is_some_and(|id| before.contains(id)) {
-                        (active
-                            && ids == before
-                            && switch_url
-                                .as_ref()
-                                .is_some_and(|url| *url == actual || *url == after.root.url))
-                        .then_some("switch")
+                        (active && ids == before).then_some("switch")
                     } else {
                         (active && added == 1 && removed == 0 && after.root.url == "about:blank")
                             .then_some("open")
@@ -15974,9 +15975,7 @@ pub(crate) mod page_wait {
                 state.wake = null;
                 if (!text || state.due || performance.now() - state.sampled > 10 * state.cost) state.sample();
                 const now = performance.now();
-                const busy = [...document.querySelectorAll('[aria-busy="true"],[role~="progressbar"],[role~="status"],progress')]
-                    .some(node => node.getClientRects().length > 0 &&
-                        node.checkVisibility({opacityProperty: true, visibilityProperty: true}));
+                const busy = document.readyState !== "complete";
                 resolve({revision: state.revision, held: state.held(now), length: state.text?.length ?? 0,
                          quiet: now - state.since, busy,
                          lost: state.lost === null ? 0 : Math.max(1, now - state.lost)});

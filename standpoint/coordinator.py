@@ -45,7 +45,7 @@ from standpoint.effects import (
 )
 from standpoint.protocol import (
     HUMAN_WAIT_ADVICE, REQUEST, RUN, RUN_INPUT, RUN_TOOL, InvalidRequest, OperationRegistry, RunOperation, _CONTRACTS, _ENVELOPE,
-    _canonical_op, _minimal_decision, _run_schema_matches, chord, clipboard_action, input_arrived, negotiated_run, program_ax_state, remedy,
+    _canonical_op, _minimal_decision, chord, clipboard_action, input_arrived, negotiated_run, program_ax_state, remedy,
     run_inputs, validate, validate_run, visual_text,
 )
 from standpoint.observation import (
@@ -2270,7 +2270,8 @@ class OwnedBrowser:
         if (kind == "type_visible" and tabs is not None and tabs["tab_url"]
                 and "\t" not in action["text"]
                 and re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", action["text"])):
-            return "navigate", dict(kind="tab_url", target=observation.document_id, url=action["text"])
+            url = action["text"].removesuffix("\n")
+            return "navigate", dict(kind="tab_url", target=observation.document_id, url=url)
         return None
 
     @staticmethod
@@ -2639,6 +2640,8 @@ class SessionActor:
         # The human took control and gave it back. The AI has not resumed yet.
         self.human_returned = False
         self.handoff_notice = None
+        self.front_tab = None
+        self.handoff_front_tab = None
         # The program or browser itself has left, and not only its windows.
         self.ended = False
 
@@ -2924,6 +2927,8 @@ class SessionActor:
             notice = {"human_return": {"seconds": seconds, "reason": reason,
                                       "message": f"{cause}A person had control for {seconds} seconds. Look before acting."}}
         self.handoff_notice = notice
+        self.handoff_front_tab = ((self.front_tab, notice["human_return"])
+                                  if notice and self.front_tab is not None else None)
         return Outcome(True, "OK", {**self.snapshot(), "state": self.state, "context": _context(self.lease), **notice})
 
     def _verification(self, proposal, delivery, *, pending=False, **effect):
@@ -3611,10 +3616,11 @@ class SessionActor:
                     expires_ns = observation_expiry(proposal.scale or _request_scale())
                     cutoff = time.monotonic() + observation_remaining_ns(expires_ns) / 1e9
                     documents = settled.browser_documents
-                    # A live successor page can still be loading when the
-                    # resident proves the navigation. Recapture it within a
-                    # bounded window instead of losing the proved outcome.
-                    until = time.monotonic() + (_SUCCESSOR_RECAPTURE_S if documents is not None else 0)
+                    switched = (settled.browser_tab_effect or {}).get("operation") == "switch"
+                    # Chrome already proved the active tab. Capture a receipt frame;
+                    # other document changes still need to join the successor page.
+                    recapture = documents is not None and not switched
+                    until = time.monotonic() + (_SUCCESSOR_RECAPTURE_S if recapture else 0)
                     while True:
                         try:
                             begin_ns = _shadow_clock()
@@ -3623,7 +3629,7 @@ class SessionActor:
                             # Copy the private observer's crop from this same raw successor.
                             _shadow_sample(proposal, after, rgb, begin_ns, cutoff=cutoff)
                             del rgb
-                            if (documents is not None or settled.browser_dialog is not None
+                            if (recapture or settled.browser_dialog is not None
                                     or settled.browser_value_sha256 is not None):
                                 after_id, targets = self.browser.observe(after)
                             break
@@ -3646,7 +3652,7 @@ class SessionActor:
                         # so a click or key reports the current successor page.
                         later = settled.browser_tab_effect is None and after_id != documents[0]
                         require(documents[0] == proposal.document_id and documents[0] != documents[1]
-                                and (after_id == documents[1] or later), "foreign Chrome successor")
+                                and (switched or after_id == documents[1] or later), "foreign Chrome successor")
                     if settled.browser_dialog is not None:
                         require(after_id == proposal.document_id and self.browser.modal and len(targets) == 1
                                 and targets[0]["name"] == settled.browser_dialog, "foreign Chrome dialog")
@@ -4413,8 +4419,19 @@ class SessionActor:
         if not human and request.get("op") == OBSERVE and shows_view(include, compact):
             self.last_look = (type(request) if include else _FacadeRequest, include or (),
                               request["args"].get("ocr_languages"))
-        if not human and self.handoff_notice is not None:
-            observed = replace(observed, result=observed.result | self.handoff_notice)
+        if not human:
+            notice = self.handoff_notice
+            front = next((tab["index"] for tab in observed.result.get("tabs", ()) if tab["active"]), None)
+            if front is not None:
+                if self.handoff_front_tab is not None:
+                    before, returned = self.handoff_front_tab
+                    if before != front:
+                        message = f'{returned["message"]} The front tab changed: {before} → {front}.'
+                        notice = {"human_return": returned | {"message": message}}
+                    self.handoff_front_tab = None
+                self.front_tab = front
+            if notice is not None:
+                observed = replace(observed, result=observed.result | notice)
         return self._with_text(request, observed) if include and "text" in include else observed
 
     def _observe_view(self, request, *, human=False):
@@ -6135,9 +6152,11 @@ class _RunBinding:
                 and (actor.allocation.incarnation, actor.session.id) == (self.host, self.session))
 
     def public_result(self, result):
+        # A document past load may still have work whose origin Chrome cannot prove.
+        rows = [{key: value for key, value in row.items() if key != "page_busy" or value is True}
+                for row in result["receipts"]]
         if not self.step_ends:
-            return result
-        rows = result["receipts"]
+            return result | {"receipts": rows}
         receipts, focus_receipts = [], []
         begin = 0
         for index, end in enumerate(self.step_ends):
@@ -6183,7 +6202,7 @@ class _RunBinding:
         return detail
 
 
-def _short_run_steps(steps, observed, kind, timeout_ms):
+def _short_run_steps(steps, observed, kind, default_timeout_ms):
     """Lower MCP actions into the existing checked and journaled Run operations."""
     offered = {row["id"]: row for row in observed.targets}
     focused = next((row["id"] for row in offered.values() if row["focused"] and row["editable"]), None)
@@ -6211,6 +6230,7 @@ def _short_run_steps(steps, observed, kind, timeout_ms):
             ends.append(len(native_steps) - 1)
             continue
         action = dict(step)
+        timeout_ms = action.pop("timeout_ms", default_timeout_ms)
         options = {key: action.pop(key) for key in ("expect", "wait_until") if key in action}
         action.pop("action", None)
         action.pop("target_id", None)
@@ -6318,6 +6338,12 @@ _RUN_UNAVAILABLE_REMEDIES = {
                               "then restart standpoint mcp.",
     "run_host_unavailable": "Run standpoint doctor with the same --runs directory, resolve the reported "
                             "prerequisite, then restart standpoint mcp.",
+    "run_manifest_unavailable": "Restore the installed runtime manifest and restart standpoint mcp.",
+    "run_runtime_mismatch": "Run standpoint doctor and restore the selected native runtime.",
+    "run_native_branch_unavailable": "Install a Standpoint release that supports Run.",
+    "run_tool_map_row_unavailable": "Restore the runtime manifest with one row for the tool map.",
+    "run_tool_map_mismatch": "Restore the tool map from the selected Standpoint release.",
+    "run_negotiation_failed": "Verify that the host, Python runtime and tool map come from the same Standpoint release.",
 }
 
 
@@ -6377,52 +6403,97 @@ def _stopped_run_advice(actor, observed, binding, step, receipt):
             return ("Use standpoint_propose click on the select's current ID if unfocused, then type the exact option "
                     "label or send Up/Down with key.")
     if actor.kind == "browser" and reason == "deadline" and (step.get("expect") or {}).get("kind") == "document":
-        return "Retry the unsent step with a new run_id and step and Run timeouts above activation_min_room_ms."
+        return "Retry the unsent step with a new run_id and more time in the step and Run."
     return None
 
 
 @dataclass(frozen=True)
 class _RunUnavailable:
-    """A matching installed run branch whose probe resident could not start."""
-
     reason: str
-    build_revision: str
-    tool_map_sha256: str
 
     @classmethod
-    def from_error(cls, error, build_revision, tool_map_sha256):
+    def from_error(cls, error):
         detail = getattr(error, "error_detail", None)
         cause = detail.get("reason") if isinstance(detail, dict) else None
         if cause == "socket_path_too_long":
-            reason = "run_socket_path_too_long"
-        elif cause == "tmpdir_unusable" or (isinstance(error, OSError) and cause is None):
-            reason = "run_socket_unavailable"
-        else:
+            return cls("run_socket_path_too_long")
+        if cause == "tmpdir_unusable" or (isinstance(error, OSError) and cause is None):
+            return cls("run_socket_unavailable")
+        return cls("run_host_unavailable")
+
+
+def _unavailable_run(unavailable):
+    reason = unavailable.reason
+    return RunOperation("Run a bounded plan.", RUN_INPUT, {
+        "available": False, "reason": reason, "remedy": _RUN_UNAVAILABLE_REMEDIES[reason]})
+
+
+def _probe_run(root, state, *, peer=None):
+    """Qualify the installed Run route, using doctor's verified resident when supplied."""
+    from standpoint.cli import _host_binary, _owned_host, _process_identity, _process_start
+    from standpoint.mcp import build_identity
+    from standpoint.runtime_identity import (
+        RUNTIME_MANIFEST, NativeRuntimeError, _readable_field, _release_row, admit_native_runtime,
+    )
+    from tools.check_pins import contained_file, file_digest, read_json
+
+    reason = "run_manifest_unavailable"
+    try:
+        host = _host_binary()
+        app = host.parent.parent.resolve()
+        release = read_json(contained_file(app.parent, RUNTIME_MANIFEST))
+        reason = "run_runtime_mismatch"
+        runtime = admit_native_runtime(root, host, selected_release=release)
+        reason = "run_native_branch_unavailable"
+        module = runtime.module
+        handle = getattr(module, "RunCall", None)
+        if (not callable(getattr(module.Client, "run_capabilities", None))
+                or not callable(getattr(module.Session, "negotiate_run", None))
+                or not isinstance(handle, type) or not _readable_field(handle, "measurements")
+                or not all(callable(getattr(handle, name, None)) for name in ("execute", "cancel", "disconnect"))):
+            return _RunUnavailable(reason)
+        reason = "run_tool_map_row_unavailable"
+        path = contained_file(root, "contracts/tool-map.v1.json")
+        selected_map = _release_row(release, path.relative_to(app).as_posix())
+        reason = "run_tool_map_mismatch"
+        if selected_map["sha256"] != _CONTRACTS.tool_map_sha256 or file_digest(path) != selected_map["sha256"]:
+            return _RunUnavailable(reason)
+        with ExitStack() as stack:
             reason = "run_host_unavailable"
-        return cls(reason, build_revision, tool_map_sha256)
+            if peer is None:
+                probe = Path(mkdtemp(prefix="run-probe-", dir=state))
+                host_exit = {}
 
+                def retire_probe():
+                    pid, birth = host_exit.get("pid"), host_exit.get("start_time")
+                    returncode = host_exit.get("returncode")
+                    if ("pid" not in host_exit or returncode == 0
+                            or (type(returncode) is int and "incarnation" not in host_exit
+                                and host_exit.get("exit_wait", {}).get("outcome") != "expired"
+                                and _process_identity(pid, birth) and _process_start(pid, include_zombie=True) != birth
+                                and not os.path.lexists(host_exit["socket_path"]))):
+                        shutil.rmtree(probe)
 
-def _unavailable_run(unavailable, revision):
-    """Keep the listed D tool for the installed build and map, with no native capabilities."""
-    from tools.check_pins import digest
-
-    # The same build identity predicate as negotiated_run; anything else withdraws the tool.
-    if (not isinstance(unavailable, _RunUnavailable) or not digest(revision, 40)
-            or unavailable.build_revision != revision or unavailable.tool_map_sha256 != _CONTRACTS.tool_map_sha256
-            or unavailable.reason not in _RUN_UNAVAILABLE_REMEDIES):
-        return None
-    row = _CONTRACTS.tool_map["operations"].get(RUN)
-    variants = row.get("variants") if isinstance(row, dict) else None
-    if (not isinstance(row, dict) or row.get("mcp_name") != RUN_TOOL or row.get("lane_profiles") != ["D"]
-            or not isinstance(variants, list) or len(variants) != 1 or not isinstance(variants[0], dict)):
-        return None
-    variant = variants[0]
-    if (variant.get("profiles") != ["D"] or not isinstance(variant.get("description"), str)
-            or not variant["description"]
-            or not _run_schema_matches(variant.get("input_sha256"))):
-        return None
-    return RunOperation(variant["description"], RUN_INPUT, {
-        "available": False, "reason": unavailable.reason, "remedy": _RUN_UNAVAILABLE_REMEDIES[unavailable.reason]})
+                stack.callback(retire_probe)
+                client, _, incarnation = stack.enter_context(_owned_host(probe, runtime=runtime, evidence=host_exit))
+            else:
+                client, process, incarnation = peer
+                runtime.host.check_running(process.pid)
+            reason = "run_negotiation_failed"
+            capabilities = json.loads(client.run_capabilities(incarnation))
+        witness = dict(build_revision=runtime.extension["revision"], tool_map_sha256=selected_map["sha256"],
+                       capabilities=capabilities)
+        operation = negotiated_run(witness, build_identity()["build_revision"])
+        if operation is None or operation.capabilities.get("available", True) is not True:
+            return _RunUnavailable(reason)
+        return operation, getattr(module, "SerialSession", None)
+    except Exception as error:
+        # Discovery failures must keep MCP usable and must never admit input.
+        if reason == "run_host_unavailable":
+            if isinstance(error, NativeRuntimeError):
+                return _RunUnavailable("run_runtime_mismatch")
+            return _RunUnavailable.from_error(error)
+        return _RunUnavailable(reason)
 
 
 def _refuse_unavailable_run(capabilities, _params, _identity, _call):
@@ -6491,79 +6562,34 @@ class TransportCoordinator(Dispatcher):
         from standpoint.mcp import build_identity
 
         witness = self._probe_mcp_run()
-        revision = build_identity()["build_revision"]
         self.serial_factory = None
+        if not callable(self._dispatch_run):
+            witness = _RunUnavailable("run_native_branch_unavailable")
         if isinstance(witness, _RunUnavailable):
-            # A matching build whose run probe could not start keeps the tool and names the cause.
-            operation = _unavailable_run(witness, revision)
+            operation = _unavailable_run(witness)
+            print(f"standpoint: Run unavailable ({witness.reason})", file=sys.stderr)
+            self.handlers[RUN] = partial(_refuse_unavailable_run, operation.capabilities)
+        else:
+            if isinstance(witness, tuple):
+                operation, serial = witness
+            else:
+                # The tool map and Lab supply negotiation witnesses without an installed host.
+                operation = negotiated_run(witness, build_identity()["build_revision"])
+                serial = witness.get("serial") if operation is not None else None
             if operation is None:
                 self.handlers.pop(RUN, None)
-                self.registry.set_run(None)
             else:
-                self.handlers[RUN] = partial(_refuse_unavailable_run, operation.capabilities)
-                self.registry.set_run(operation)
-            return
-        operation = negotiated_run(witness, revision)
-        if operation is None or not callable(self._dispatch_run):
-            self.handlers.pop(RUN, None)
-            self.registry.set_run(None)
-        else:
-            self.handlers[RUN] = self._dispatch_run
-            self.registry.set_run(operation)
-            serial = witness.get("serial")
-            methods = ("start", "bind", "status", "snapshot", "cancel", "negotiate_run", "effect", "stop", "close")
-            if (isinstance(serial, type) and operation.capabilities["evidence_policy"] == "v1"
-                    and all(callable(getattr(serial, method, None)) for method in methods)):
-                self.serial_factory = serial
+                self.handlers[RUN] = self._dispatch_run
+                methods = ("start", "bind", "status", "snapshot", "cancel", "negotiate_run", "effect", "stop", "close")
+                if (isinstance(serial, type) and operation.capabilities["evidence_policy"] == "v1"
+                        and all(callable(getattr(serial, method, None)) for method in methods)):
+                    self.serial_factory = serial
+        self.registry.set_run(operation)
 
     def _probe_mcp_run(self):
-        from standpoint.cli import ROOT, _host_binary, _owned_host, _process_identity, _process_start
-        from standpoint.runtime_identity import NativeRuntimeError, _readable_field, _release_row, admit_native_runtime
-        from tools.check_pins import contained_file, file_digest, read_json
+        from standpoint.cli import ROOT
 
-        try:
-            host = _host_binary()
-            app = host.parent.parent.resolve()
-            release = read_json(contained_file(app.parent, "runtime/runtime-manifest.json"))
-            runtime = admit_native_runtime(ROOT, host, selected_release=release)
-            module = runtime.module
-            handle = getattr(module, "RunCall", None)
-            if (not callable(getattr(module.Client, "run_capabilities", None))
-                    or not callable(getattr(module.Session, "negotiate_run", None))
-                    or not isinstance(handle, type) or not _readable_field(handle, "measurements")
-                    or not all(callable(getattr(handle, name, None)) for name in ("execute", "cancel", "disconnect"))):
-                return None
-            path = contained_file(ROOT, "contracts/tool-map.v1.json")
-            selected_map = _release_row(release, path.relative_to(app).as_posix())
-            if selected_map["sha256"] != _CONTRACTS.tool_map_sha256 or file_digest(path) != selected_map["sha256"]:
-                return None
-            with ExitStack() as stack:
-                try:
-                    probe = Path(mkdtemp(prefix="run-probe-", dir=self.state))
-                    host_exit = {}
-
-                    def retire_probe():
-                        pid, birth = host_exit.get("pid"), host_exit.get("start_time")
-                        returncode = host_exit.get("returncode")
-                        if ("pid" not in host_exit or returncode == 0
-                                or (type(returncode) is int and "incarnation" not in host_exit
-                                    and host_exit.get("exit_wait", {}).get("outcome") != "expired"
-                                    and _process_identity(pid, birth) and _process_start(pid, include_zombie=True) != birth
-                                    and not os.path.lexists(host_exit["socket_path"]))):
-                            shutil.rmtree(probe)
-
-                    stack.callback(retire_probe)
-                    client, _, incarnation = stack.enter_context(_owned_host(probe, runtime=runtime, evidence=host_exit))
-                except NativeRuntimeError:
-                    # A replaced or foreign host is an identity mismatch, never a named unavailability.
-                    return None
-                except (OSError, ValueError, RuntimeError) as error:
-                    return _RunUnavailable.from_error(error, runtime.extension["revision"], selected_map["sha256"])
-                capabilities = json.loads(client.run_capabilities(incarnation))
-            return dict(build_revision=runtime.extension["revision"], tool_map_sha256=selected_map["sha256"],
-                        capabilities=capabilities, serial=getattr(module, "SerialSession", None))
-        except (OSError, ValueError, ImportError, RuntimeError, KeyError, TypeError):
-            return None
+        return _probe_run(ROOT, self.state)
 
     @staticmethod
     def _run_refusal(reason, *, uncertain=False, detail=None):
@@ -6685,13 +6711,14 @@ class TransportCoordinator(Dispatcher):
                                      f"at most {caps['max_request_bytes']} bytes of JSON")
             if context is not None:
                 self.run_bindings[run_id] = binding
+            implicit = "return" not in params
             compact = (reserved is not None and actor.kind in {"browser", "program"}
-                       and params.get("return") == "compact" and call.deadline_ns is not None)
+                       and (implicit or params["return"] == "compact") and call.deadline_ns is not None)
             terminal, projection = (Future(), Future()) if compact else (None, None)
             actor.pending_jobs += 1
             try:
                 future = actor.pool.submit(copy_context().run, self._run_job, actor, binding, run_id, body.decode(),
-                                           call, context, reserved, terminal, projection)
+                                           call, context, reserved, terminal, projection, implicit)
             except RuntimeError:
                 actor.pending_jobs -= 1
                 if context is not None:
@@ -6701,10 +6728,13 @@ class TransportCoordinator(Dispatcher):
             return future.result()
         reply = terminal.result()
         try:
-            return reply | projection.result(timeout=max(0, (call.deadline_ns - time.monotonic_ns()) / 1e9))
+            attachment = projection.result(timeout=max(0, (call.deadline_ns - time.monotonic_ns()) / 1e9))
         except TimeoutError:
             # The terminal is already durable. Cancel only the optional publication.
-            return reply if projection.cancel() else reply | projection.result()
+            attachment = {} if projection.cancel() else projection.result()
+        if implicit and "successor" in attachment and reply["code"] == "COMPLETED":
+            reply = {key: value for key, value in reply.items() if key != "next_action"}
+        return reply | attachment
 
     def _run_grant_live(self, binding, context, reserved):
         # Neither the token index nor the actor table may be locked during native I/O.
@@ -6721,13 +6751,14 @@ class TransportCoordinator(Dispatcher):
                     and observed.metadata["frame_id"] == binding.frame_id
                     and observed.frame is not None and observation_remaining_ns(observed.expires_ns) > 0)
 
-    def _run_job(self, actor, binding, run_id, body, call, context, reserved, terminal, projection):
+    def _run_job(self, actor, binding, run_id, body, call, context, reserved, terminal, projection, implicit):
         # Keep the optional capture inside the original reservation. Its PNG stays
         # pinned until the MCP image block owns the bytes, even through a sweep.
         view = outcome = None
         with self.images.track() if terminal is not None else nullcontext():
             try:
-                reply = self._run_native(actor, binding, run_id, body, call, context, reserved, terminal is not None)
+                reply = self._run_native(actor, binding, run_id, body, call, context, reserved,
+                                         terminal is not None, implicit)
                 lease = reply.pop("_run_view_lease", None)
                 if (lease is not None and actor.lease is lease and actor.pending_jobs == 1
                         and call.admit() is None
@@ -6747,11 +6778,13 @@ class TransportCoordinator(Dispatcher):
                 attachment = self._publish_run_view(actor, lease, call, view, outcome, projection)
                 result = reply["result"]
                 if ("successor" in attachment and reply["code"] == "STOPPED"
-                        and not (result["reason"] == "wait_unmet"
+                        and not (not implicit and result["reason"] == "wait_unmet"
                                  and result["stop_index"] == len(result["receipts"]) - 1
                                  and reply["next_action"].startswith("Look first."))):
                     action = reply["next_action"].replace(_OBSERVE_AFTER_RUN, _USE_RUN_SUCCESSOR, 1)
                     attachment["next_action"] = action.replace("Look first.", _USE_RUN_SUCCESSOR, 1)
+                    if implicit and _USE_RUN_SUCCESSOR not in attachment["next_action"]:
+                        attachment["next_action"] = f'{attachment["next_action"]} {_USE_RUN_SUCCESSOR}'
                 if attachment or (not projection.done() and projection.set_running_or_notify_cancel()):
                     projection.set_result(attachment)
                 if successor := attachment.get("successor"):
@@ -6801,7 +6834,7 @@ class TransportCoordinator(Dispatcher):
         observed.release()
         return {}
 
-    def _run_native(self, actor, binding, run_id, body, call, context, reserved, compact):
+    def _run_native(self, actor, binding, run_id, body, call, context, reserved, compact, implicit):
         started = False
         retained = False
         try:
@@ -6846,7 +6879,9 @@ class TransportCoordinator(Dispatcher):
 
             fresh = context is not None and not started
             steps = json.loads(body)["steps"] if context is not None else None
-            reason, detail = native_fault(error, steps if fresh else None)
+            admission = fresh or getattr(error, "code", None) == "deadline"
+            reason, detail = native_fault(error, steps if admission else None)
+            minimum = detail.get("minimum_ms")
             uncertain = started and (reason is None or reason == "run_reply_uncertain")
             if uncertain and context is not None:
                 retained = True
@@ -6854,20 +6889,28 @@ class TransportCoordinator(Dispatcher):
             if uncertain:
                 return self._run_lost(actor, binding)
             reply = self._run_refusal(reason or "run_negotiation_failed",
-                                      detail=binding.step_detail(detail) if not started else None)
+                                      detail=binding.step_detail(detail) if not started or minimum is not None else None)
+            if minimum is not None:
+                scope = "Run" if detail["path"] == "/timeout_ms" else "step"
+                needed = f"The {scope} timeout needs at least {minimum} ms."
+                reply["next_action"] = f"{needed} Call standpoint_observe to get a fresh action context."
             # A dialog can leave the Run without its visual publication while
             # the same grant still offers the verified dialog key lane.
             advice = (_browser_run_key_advice(actor, reserved[1], reason, steps)
                       if steps and (reason == "stale_frame" or detail.get("path") == "/steps/0/target") else None)
-            if ((advice or fresh and detail.get("path", "/") != "/") and call.admit() is None
+            if ((advice or fresh and detail.get("path", "/") != "/" or minimum is not None) and call.admit() is None
                     and self._run_grant_live(binding, context, reserved)):
-                if "minimum_ms" in detail:
-                    advice = ("No input was sent. Raise timeout_ms to result.minimum_ms and execute "
-                              "with a new run_id on the same context while it stays live."
-                              if detail["path"] == "/timeout_ms" else
-                              "Raise timeout_ms at result.path to at least result.minimum_ms, allow room in the Run, "
-                              "and execute with a new run_id on the same context.")
-                reply["next_action"] = advice or _CORRECT_RUN_STEP
+                if minimum is not None:
+                    if scope == "Run":
+                        reply["next_action"] = (
+                            f"No input was sent. {needed} Raise timeout_ms to result.minimum_ms and execute "
+                            "with a new run_id on the same context while it stays live.")
+                    else:
+                        reply["next_action"] = (
+                            f"{needed} Raise timeout_ms at result.path to at least result.minimum_ms, "
+                            "allow room in the Run, and execute with a new run_id on the same context.")
+                else:
+                    reply["next_action"] = advice or _CORRECT_RUN_STEP
             return reply
         else:
             pending = result["status"] == "PENDING"
@@ -6930,6 +6973,14 @@ class TransportCoordinator(Dispatcher):
                             and result["receipts"][-1]["reason"] == "guest-serial-poweroff"):
                         actor.input_fenced = True
                         actor.state = "HOLD"
+            # The native compact bit is set only for an explicit compact request.
+            compact = (compact and (call.fresh_run() if implicit else getattr(native, "fresh_graphical", False) is True)
+                       and result["status"] in {"COMPLETED", "STOPPED"} and result["receipts"]
+                       and all(row.get("custody") == "released" and row["status"] != "CANCELLED_BEFORE_INPUT"
+                               for row in result["receipts"])
+                       and (not implicit or any(row["dispatch_count"] == 1 for row in result["receipts"])))
+            if implicit and compact:
+                reply.setdefault("next_action", _OBSERVE_AFTER_RUN)
             if not fenced and (lease := self._run_successor(actor, binding, result)) is not None:
                 reply["context"] = _context(lease)
                 if correction and context is not None and call.admit() is None:
@@ -6940,10 +6991,7 @@ class TransportCoordinator(Dispatcher):
                     }
                     reply["next_action"] = (f"{_OBSERVE_AFTER_RUN} Use the newly issued ID for the same control in "
                                             "result.step_correction.step and a new run_id.")
-                if (compact and getattr(native, "fresh_graphical", False) is True
-                        and result["status"] in {"COMPLETED", "STOPPED"} and result["receipts"]
-                        and all(row.get("custody") == "released" and row["status"] != "CANCELLED_BEFORE_INPUT"
-                                for row in result["receipts"])):
+                if compact:
                     reply["_run_view_lease"] = lease
             if native.measurements is not None:
                 reply["_run_measurements"] = json.loads(native.measurements).get("_native_timing")

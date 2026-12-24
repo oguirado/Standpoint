@@ -49,7 +49,8 @@ use std::{
     sync::{
         Arc, Condvar, LockResult, Mutex as StdMutex, MutexGuard, PoisonError, TryLockError,
         TryLockResult, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -79,6 +80,7 @@ struct AuthorityDeadline {
 thread_local! {
     static DEADLINE: Cell<Option<AuthorityDeadline>> = const { Cell::new(None) };
     static TIMING: RefCell<Option<NativeTiming>> = const { RefCell::new(None) };
+    static BROWSER_POLL_VIEW: RefCell<Option<(Binding, Instant)>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -154,7 +156,7 @@ impl Drop for TimingStage {
 }
 
 pub(crate) fn timed<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
-    let _stage = TIMING.with_borrow_mut(|current| {
+    let stage = TIMING.with_borrow_mut(|current| {
         current.as_mut().map(|timing| {
             let now = crate::action::mono_ns();
             let parent = timing.active.map(|(name, _)| name);
@@ -163,7 +165,20 @@ pub(crate) fn timed<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
             TimingStage(parent)
         })
     });
-    work()
+    let result = work();
+    drop(stage);
+    // CDP uses this timing boundary for its idle polls, outside an input write.
+    if name == "poll_wait" {
+        BROWSER_POLL_VIEW.with(|slot| {
+            if let Ok(mut view) = slot.try_borrow_mut()
+                && let Some((view, started)) = view.as_mut()
+                && started.elapsed() >= Duration::from_millis(200)
+            {
+                view.serve_view(AuthorityDeadline::admit(Kind::Ordinary).end());
+            }
+        });
+    }
+    result
 }
 
 fn timed_proposal_hover<T>(proposal: bool, hover: impl FnOnce() -> T) -> T {
@@ -1808,6 +1823,48 @@ fn joined_after(before: &Frame, after: &Frame, ack: &Value, later: u64) -> bool 
         && after.geometry_epoch == before.geometry_epoch
         && drawable(before) == drawable(after)
 }
+const VIEW_SLICE: Duration = Duration::from_millis(60);
+type ViewRequest = (Instant, Box<dyn FnOnce(&mut Binding) + Send>);
+
+#[derive(Default)]
+struct ViewIo {
+    pending: StdMutex<VecDeque<ViewRequest>>,
+    credit: StdMutex<ViewCredit>,
+    requested: AtomicU64,
+}
+
+#[derive(Default)]
+struct ViewCredit {
+    frame: Option<String>,
+    bytes: usize,
+    peak: usize,
+    releases: u64,
+}
+
+struct ViewHandoff(Arc<ViewIo>, Option<String>);
+
+impl Drop for ViewHandoff {
+    fn drop(&mut self) {
+        if let Some(frame) = &self.1
+            && let Ok(mut credit) = self.0.credit.lock()
+        {
+            credit.release(frame);
+        }
+    }
+}
+
+impl ViewCredit {
+    fn release(&mut self, frame: &str) -> bool {
+        if self.frame.as_deref() != Some(frame) {
+            return false;
+        }
+        self.frame = None;
+        self.bytes = 0;
+        self.releases += 1;
+        true
+    }
+}
+
 struct Binding {
     receiver: Option<Box<custody::Receiver>>,
     raster_history: RasterHistory,
@@ -1845,10 +1902,9 @@ struct Binding {
     human_return: Option<(u64, u64, Duration, bool)>,
     human_window_gone: bool,
     view_sequence: u64,
-    view_credit: Option<String>,
-    view_bytes: usize,
-    view_peak: usize,
-    view_releases: u64,
+    view_io: Arc<ViewIo>,
+    next_view: Option<Instant>,
+    view_browser: Option<crate::profile::Candidate>,
     credits: HashSet<String>,
     uncertain: bool,
     /// A person asked for control while an operation held this binding.
@@ -2612,10 +2668,9 @@ impl Binding {
             human_return: None,
             human_window_gone: false,
             view_sequence: 0,
-            view_credit: None,
-            view_bytes: 0,
-            view_peak: 0,
-            view_releases: 0,
+            view_io: Arc::default(),
+            next_view: None,
+            view_browser: None,
             credits: HashSet::new(),
             uncertain: false,
             asked: Arc::default(),
@@ -2980,8 +3035,8 @@ impl Binding {
             if let Some(f) = &self.fixture {
                 f.profile.witness(&self.x, &self.w, true)?;
             }
-            if let Some(b) = &self.owned_browser {
-                b.profile.witness(&self.x, &self.w, true)?;
+            if let Some(profile) = self.view_browser_profile() {
+                profile.witness(&self.x, &self.w, true)?;
             }
             return self.drain();
         };
@@ -3722,6 +3777,7 @@ impl Binding {
         // run's checked press proves its own visible effect.
         let mut feedback = None;
         let (mut pressed, mut sent) = (None, entry);
+        BROWSER_POLL_VIEW.set(self.browser_view().map(|view| (view, entry)));
         let result = timed("cdp", || -> Result<Value> {
             let b = self.owned_browser.as_mut().unwrap();
             let at = b
@@ -3992,6 +4048,9 @@ impl Binding {
             authority_live()?;
             Ok(effect)
         });
+        if let Some((view, _)) = BROWSER_POLL_VIEW.take() {
+            self.view_sequence = view.view_sequence;
+        }
         if click {
             self.owned_browser
                 .as_mut()
@@ -4186,6 +4245,148 @@ impl Binding {
         require((self.geometry, self.control) == epoch, "geometry_changed")?;
         Ok(out)
     }
+    fn view_status(&mut self, session: &str, host: &str) -> Result<Output> {
+        // A program reports the epoch after the focus moves its display has seen; a
+        // refusal here returns on its next operation.
+        let windows = self.watch(|b| {
+            if b.program.is_some() {
+                let _ = b.refresh();
+            }
+            // Who has control is known without the display. Its windows are not.
+            let listed = b.dead.program.is_some() && !b.retired;
+            listed.then(|| b.window_status()).transpose()
+        })?;
+        let credit = self.view_io.credit.lock().map_err(Fault::runtime)?;
+        let mut status = json!({"host":host,"session":session,"holder":self.holder_name(),"control_epoch":self.control,
+         "frames":credit.releases+u64::from(credit.frame.is_some()),"charged_bytes":credit.bytes,
+         "peak_charged_bytes":credit.peak,"released":credit.releases});
+        drop(credit);
+        // Only a screen of our own says so. A borrowed window proves itself with a picture.
+        if self.whole_screen() || self.view_browser.is_some() {
+            status["ended"] = json!(self.ended());
+        }
+        if self.view_browser_profile().is_some() {
+            status["window"] = drawable_identity(&self.w);
+        }
+        if self.receiver.is_some() {
+            status["receiver"] = self
+                .receiver_status()
+                .inspect_err(|_| self.uncertain = true)?;
+        }
+        if self.uncertain && matches!(self.holder, Holder::Ai) {
+            status["input_fenced"] = json!(true);
+        }
+        if let Holder::Human { epoch, .. } = &self.holder {
+            status["human_take_epoch"] = json!(epoch);
+        }
+        if let Some((take, returned, elapsed, lost)) = self.human_return {
+            status["human_return"] = json!({"take_epoch":take,"control_epoch":returned,
+                "seconds":elapsed.as_secs(),"reason":if lost {"viewer_closed"} else {"returned"}});
+        }
+        if let Some(provider) = &self.provider {
+            status["provider"] = json!(provider);
+        }
+        if let Some(windows) = windows {
+            status["program_windows"] = windows;
+        }
+        Ok(json_output(status))
+    }
+
+    fn view_capture(&mut self, session: &str, host: &str) -> Result<Output> {
+        if let Some(provider) = &self.provider {
+            require(
+                provider.allows(Capability::PackedRgb),
+                "unsupported_capability",
+            )?;
+            self.revoke();
+        }
+        let io = Arc::clone(&self.view_io);
+        require(
+            io.credit.lock().map_err(Fault::runtime)?.frame.is_none(),
+            "view_credit_exhausted",
+        )?;
+        let out = self.sample(session, host, true)?;
+        let mut credit = io.credit.lock().map_err(Fault::runtime)?;
+        credit.bytes = out.1.len();
+        credit.peak = credit.peak.max(credit.bytes);
+        credit.frame = out.0["frame_id"].as_str().map(str::to_owned);
+        Ok(out)
+    }
+
+    /// Use the writer's existing passive view at a boundary between probes.
+    fn serve_view(&mut self, until: Instant) {
+        let now = Instant::now();
+        if self.next_view.is_some_and(|next| now < next)
+            || until.saturating_duration_since(now) < VIEW_SLICE
+        {
+            return;
+        }
+        let pending = self.view_io.pending.try_lock().ok().and_then(|mut queue| {
+            queue.retain(|(end, _)| now < *end);
+            queue.pop_front()
+        });
+        if let Some((end, serve)) = pending {
+            let end = end.min(now + VIEW_SLICE);
+            if now < end {
+                self.next_view = Some(now + Duration::from_millis(32));
+                let current = AuthorityDeadline::admit(Kind::Ordinary);
+                let _scope = current.limit_child(end).enter_open(current.end());
+                let timing = TIMING.replace(None);
+                serve(self);
+                TIMING.replace(timing);
+            }
+        }
+    }
+
+    fn viewer_recent(&self) -> bool {
+        let last = self.view_io.requested.load(Ordering::Relaxed);
+        last != 0 && crate::action::mono_ns().saturating_sub(last) < 500_000_000
+    }
+
+    fn viewer_poll_end(&self, end: Instant) -> Instant {
+        if self.viewer_recent() {
+            end.min(Instant::now() + Duration::from_millis(140))
+        } else {
+            end
+        }
+    }
+
+    fn view_browser_profile(&self) -> Option<&crate::profile::Candidate> {
+        self.owned_browser
+            .as_ref()
+            .map(|b| &b.profile)
+            .or(self.view_browser.as_ref())
+    }
+
+    fn hold_view(&self, gesture: &Gesture) -> Option<(Binding, Duration)> {
+        let Gesture::Hold(hold, _) = gesture else {
+            return None;
+        };
+        // A scheduled move or tap can be due before a full frame can be read.
+        if hold.ms < 500 || hold.by.is_some() || !hold.path.is_empty() || !hold.taps.is_empty() {
+            return None;
+        }
+        Some((self.browser_view()?, Duration::from_millis(hold.ms.into())))
+    }
+
+    fn browser_view(&self) -> Option<Binding> {
+        if !self.viewer_recent() || self.surface() != Surface::Screen {
+            return None;
+        }
+        let profile = self.view_browser_profile()?.clone();
+        let x = self.owned.as_ref()?.observe_display().ok()?;
+        watch(&x, self.w.xid).ok()?;
+        let mut view = Binding::new(x, self.w.clone(), None);
+        view.view_browser = Some(profile);
+        view.dead.surface = self.surface();
+        view.geometry = self.geometry;
+        view.control = self.control;
+        view.human_return = self.human_return;
+        view.view_sequence = self.view_sequence;
+        view.view_io = Arc::clone(&self.view_io);
+        Some(view)
+    }
+
     fn capture(&mut self, session: &str, host: &str) -> Result<Output> {
         self.capture_frame(session, host, true)
     }
@@ -4473,6 +4674,7 @@ impl Binding {
         let mut owned_document = None;
         let mut browser_dialog = None;
         let mut browser_popups = Vec::new();
+        let owned_browser_view = self.view_browser_profile().is_some();
         let result = match (&self.profile, &mut self.fixture) {
             (Some(p), _) if self.view.reader.is_some() => {
                 let port = self.view.port()?;
@@ -4491,6 +4693,9 @@ impl Binding {
                         frame
                     })
             }
+            _ if passive && owned_browser_view => timed("observe_capture", || {
+                x11::capture_browser(&self.x, &w, &mut Vec::new())
+            }),
             _ => match &mut self.owned_browser {
                 Some(b) if !passive => {
                     if self.visual.is_none() {
@@ -4556,9 +4761,6 @@ impl Binding {
                     owned_document = Some((before, world_revision, paint));
                     Ok(result)
                 }
-                Some(_) => timed("observe_capture", || {
-                    x11::capture_browser(&self.x, &w, &mut Vec::new())
-                }),
                 _ => timed("observe_capture", pixels),
             },
         };
@@ -4716,7 +4918,7 @@ impl Binding {
             width: picture.width,
             height: picture.height,
             stride: usize::from(picture.width) * 3,
-            depth: if self.owned_browser.is_some() {
+            depth: if owned_browser_view {
                 self.x.setup().roots[0].root_depth
             } else {
                 picture.depth
@@ -4786,6 +4988,49 @@ impl Binding {
         }
         Ok((metadata, rgb))
     }
+    fn legacy_input(&mut self, frame: &str, gesture: Gesture) -> Result<Output> {
+        require(
+            self.editor.is_none() && (self.visual.is_none() || self.owned_browser.is_some()),
+            "act_requires_proposal",
+        )?;
+        self.act(frame, &gesture)
+    }
+
+    fn direct_input(&mut self, op: Operation) -> Result<Output> {
+        use Operation::*;
+        match op {
+            BrowserInput { frame, input, .. } => self.browser_input(&frame, input),
+            Type { frame, text, .. } => self.legacy_input(&frame, Gesture::Text(text)),
+            Key { frame, chord, .. } => {
+                if matches!(chord.as_str(), "Up" | "Down") {
+                    require(self.receiver.is_some(), "unsupported_chord")?;
+                    return self.receiver_key(&frame, chord == "Down");
+                }
+                // Session.key also carries Program window selection over the existing binding.
+                if let Some(index) = chord.strip_prefix("select_window:") {
+                    let index = index
+                        .parse()
+                        .map_err(|_| Fault::refuse("invalid_window_index"))?;
+                    return self.select_program_window(&frame, index);
+                }
+                if matches!(chord.as_str(), "ctrl+n" | "ctrl+shift+n") {
+                    require(self.dead.program.is_some(), "unsupported_chord")?;
+                    let keys = if chord == "ctrl+n" {
+                        vec![0xffe3, 0x6e]
+                    } else {
+                        vec![0xffe3, 0xffe1, 0x6e]
+                    };
+                    let (mut ack, bytes) = self.act(&frame, &Gesture::Chord(keys))?;
+                    ack["xid"] = json!(self.w.xid);
+                    return Ok((ack, bytes));
+                }
+                require(chord == "ctrl+s", "unsupported_chord")?;
+                self.legacy_input(&frame, Gesture::Save)
+            }
+            _ => unreachable!("direct input"),
+        }
+    }
+
     fn act(&mut self, frame: &str, g: &Gesture) -> Result<Output> {
         self.dispatch(frame, g, None, None)
     }
@@ -5291,6 +5536,7 @@ impl Binding {
             }
             _ => None,
         };
+        let hold_view = RefCell::new(self.hold_view(g));
         let mut sent_hold = None;
         let mut attempted = false;
         // The last release of this input has its reply. No later event takes that back.
@@ -5684,8 +5930,14 @@ impl Binding {
                         }
                         // Its own focus can paint next to the pointer.
                         if press.control.is_none() {
-                            press.scoped =
-                                ScopedBrowserPress::arm(&self.x, &self.w, proof, path, &pixels)?;
+                            press.scoped = ScopedBrowserPress::arm(
+                                &self.x,
+                                &self.w,
+                                proof,
+                                path,
+                                &pixels,
+                                unbound_raster_click,
+                            )?;
                         }
                     }
                     proof.pre_input_rgb.replace(Some(pixels));
@@ -6132,10 +6384,20 @@ impl Binding {
                     self.grant.take();
                     attempted = true;
                 };
+                let hold_end = Cell::new(None);
                 let live = || {
                     authority_live()?;
                     run_hover.map_or(Ok(()), |run| run.window.check())?;
-                    require(!self.asked.load(Ordering::Acquire), "control_requested")
+                    require(!self.asked.load(Ordering::Acquire), "control_requested")?;
+                    if let Some((view, length)) = &mut *hold_view.borrow_mut() {
+                        let end = hold_end.get().unwrap_or_else(|| {
+                            let end = Instant::now() + *length;
+                            hold_end.set(Some(end));
+                            end
+                        });
+                        view.serve_view(before_work_end(end - Duration::from_millis(10)));
+                    }
+                    Ok(())
                 };
                 sent_hold = Some(hold.deliver(&self.x, first, owned, live)?);
                 acknowledged = true;
@@ -6414,6 +6676,9 @@ impl Binding {
             }
             Ok(delivery)
         });
+        if let Some((view, _)) = hold_view.into_inner() {
+            self.view_sequence = view.view_sequence;
+        }
         if let Some(press) = browser_press {
             press.readback = press_readback.into_inner();
             press.position_hit = position_hit.into_inner();
@@ -7037,6 +7302,7 @@ impl Binding {
     }
 }
 struct Live {
+    view_io: Arc<ViewIo>,
     run_owner: crate::run_reactor::Owner,
     display: u16,
     pid: u32,
@@ -7095,6 +7361,7 @@ impl Service {
         self.live.insert(
             id,
             Live {
+                view_io: Arc::clone(&b.view_io),
                 run_owner: crate::run_reactor::Owner::default(),
                 display,
                 pid: b.w.pid,
@@ -7832,11 +8099,12 @@ impl Service {
             )?)),
             ProfileOpen(q) => self.profile_open(*q),
             OpenOwnedBrowser(q) => self.open_owned_browser(*q),
-            BrowserInput {
-                session,
-                frame,
-                input,
-            } => self.binding(&session)?.browser_input(&frame, input),
+            Type { ref session, .. }
+            | Key { ref session, .. }
+            | BrowserInput { ref session, .. } => {
+                let mut binding = self.binding(session)?;
+                binding.direct_input(op)
+            }
             OpenAct {
                 run,
                 display,
@@ -8057,49 +8325,9 @@ impl Service {
                     ),
                 }
             }
-            ViewStatus { session } => {
-                let mut b = self.binding(&session)?;
-                // A program reports the epoch after the focus moves its display has seen; a
-                // refusal here returns on its next operation.
-                let windows = b.watch(|b| {
-                    if b.program.is_some() {
-                        let _ = b.refresh();
-                    }
-                    // Who has control is known without the display. Its windows are not.
-                    let listed = b.dead.program.is_some() && !b.retired;
-                    listed.then(|| b.window_status()).transpose()
-                })?;
-                let mut status = json!({"host":self.incarnation,"session":session,"holder":b.holder_name(),"control_epoch":b.control,
-                 "frames":b.view_releases+u64::from(b.view_credit.is_some()),"charged_bytes":b.view_bytes,
-                 "peak_charged_bytes":b.view_peak,"released":b.view_releases});
-                // Only a screen of our own says so. A borrowed window proves itself with a picture.
-                if b.whole_screen() {
-                    status["ended"] = json!(b.ended());
-                }
-                if b.owned_browser.is_some() {
-                    status["window"] = drawable_identity(&b.w);
-                }
-                if b.receiver.is_some() {
-                    status["receiver"] = b.receiver_status().inspect_err(|_| b.uncertain = true)?;
-                }
-                if b.uncertain && matches!(b.holder, Holder::Ai) {
-                    status["input_fenced"] = json!(true);
-                }
-                if let Holder::Human { epoch, .. } = &b.holder {
-                    status["human_take_epoch"] = json!(epoch);
-                }
-                if let Some((take, returned, elapsed, lost)) = b.human_return {
-                    status["human_return"] = json!({"take_epoch":take,"control_epoch":returned,
-                        "seconds":elapsed.as_secs(),"reason":if lost {"viewer_closed"} else {"returned"}});
-                }
-                if let Some(provider) = &b.provider {
-                    status["provider"] = json!(provider);
-                }
-                if let Some(windows) = windows {
-                    status["program_windows"] = windows;
-                }
-                Ok(json_output(status))
-            }
+            ViewStatus { session } => self
+                .binding(&session)?
+                .view_status(&session, &self.incarnation),
             HumanControl { .. } | HumanInput { .. } => {
                 Err(Fault::refuse("invalid_control_channel"))
             }
@@ -8118,43 +8346,6 @@ impl Service {
                 let (session, kind) = op.observation_kind().unwrap();
                 self.observation(session, kind)?(None)
             }
-            Type {
-                session,
-                frame,
-                text,
-            } => self.input(&session, &frame, Gesture::Text(text)),
-            Key {
-                session,
-                frame,
-                chord,
-            } => {
-                if matches!(chord.as_str(), "Up" | "Down") {
-                    let mut b = self.binding(&session)?;
-                    require(b.receiver.is_some(), "unsupported_chord")?;
-                    return b.receiver_key(&frame, chord == "Down");
-                }
-                // Session.key also carries Program window selection over the existing binding.
-                if let Some(index) = chord.strip_prefix("select_window:") {
-                    let index = index
-                        .parse()
-                        .map_err(|_| Fault::refuse("invalid_window_index"))?;
-                    return self.binding(&session)?.select_program_window(&frame, index);
-                }
-                if matches!(chord.as_str(), "ctrl+n" | "ctrl+shift+n") {
-                    let mut b = self.binding(&session)?;
-                    require(b.dead.program.is_some(), "unsupported_chord")?;
-                    let keys = if chord == "ctrl+n" {
-                        vec![0xffe3, 0x6e]
-                    } else {
-                        vec![0xffe3, 0xffe1, 0x6e]
-                    };
-                    let (mut ack, bytes) = b.act(&frame, &Gesture::Chord(keys))?;
-                    ack["xid"] = json!(b.w.xid);
-                    return Ok((ack, bytes));
-                }
-                require(chord == "ctrl+s", "unsupported_chord")?;
-                self.input(&session, &frame, Gesture::Save)
-            }
             Close { .. } | Detach { .. } => unreachable!(),
             Cancel { session, frame } => {
                 let mut b = self.binding(&session)?;
@@ -8172,6 +8363,68 @@ impl Service {
             Release { .. } => Err(Fault::refuse("invalid_credit_channel")),
         }
     }
+    pub(crate) fn view(
+        &self,
+        session: String,
+        capture: bool,
+    ) -> Result<impl FnOnce(Instant) -> Result<Output> + use<>> {
+        let live = self
+            .live
+            .get(&session)
+            .ok_or_else(|| Fault::refuse("retired_session"))?;
+        let (binding, io) = (live.binding.clone(), live.view_io.clone());
+        let cooperative = live.private_display && !live.provider;
+        let host = self.incarnation.clone();
+        let deadline = AuthorityDeadline::admit(Kind::Ordinary);
+        Ok(move |end: Instant| {
+            let _scope = deadline.limit(end).enter();
+            if capture && cooperative {
+                io.requested
+                    .store(crate::action::mono_ns(), Ordering::Relaxed);
+            }
+            let serve = move |b: &mut Binding| {
+                authority_live()?;
+                if capture {
+                    b.live()?;
+                    b.view_capture(&session, &host)
+                } else {
+                    b.view_status(&session, &host)
+                }
+            };
+            match binding.try_lock() {
+                Ok(mut b) => return serve(&mut b),
+                Err(TryLockError::WouldBlock) if cooperative => {}
+                Err(error) => return Err(try_lock_fault(error)),
+            }
+            // Give concurrent windows a turn at the same passive reader.
+            // Each socket and pixel transfer stays on its receiving thread.
+            let (send, receive) = mpsc::sync_channel(1);
+            let now = Instant::now();
+            let end = end.min(now + Duration::from_millis(170));
+            let mut queue = io.pending.lock().map_err(Fault::runtime)?;
+            queue.retain(|(end, _)| now < *end);
+            require(queue.len() < 4, "session_busy")?;
+            queue.push_back((
+                end,
+                Box::new(move |b| {
+                    let result = serve(b);
+                    let frame = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|(meta, _)| meta["frame_id"].as_str());
+                    let credit = ViewHandoff(b.view_io.clone(), frame.map(str::to_owned));
+                    let _ = send.try_send((result, credit));
+                }),
+            ));
+            drop(queue);
+            let (result, mut credit) = receive
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .map_err(|_| Fault::refuse("session_busy"))?;
+            credit.1 = None;
+            result
+        })
+    }
+
     pub(crate) fn observation(
         &self,
         session: String,
@@ -8200,9 +8453,12 @@ impl Service {
                 // The tagged frame string retains the existing ProgramWindow transport.
                 return b.program_readback(body);
             }
+            if kind == Observation::View {
+                return b.view_capture(&session, &host);
+            }
             if let Some(provider) = &b.provider {
                 let capability = match kind {
-                    Observation::View | Observation::Frame => Capability::PackedRgb,
+                    Observation::Frame => Capability::PackedRgb,
                     Observation::Checkbox => Capability::ObserveCheckbox,
                     Observation::Guest => Capability::GuestFrame,
                     Observation::ViewerWidget => Capability::ObserveViewerWidget,
@@ -8210,14 +8466,6 @@ impl Service {
                 };
                 require(provider.allows(capability), "unsupported_capability")?;
                 b.revoke();
-            }
-            if kind == Observation::View {
-                require(b.view_credit.is_none(), "view_credit_exhausted")?;
-                let out = b.sample(&session, &host, true)?;
-                b.view_bytes = out.1.len();
-                b.view_peak = b.view_peak.max(b.view_bytes);
-                b.view_credit = Some(out.0["frame_id"].as_str().unwrap().into());
-                return Ok(out);
             }
             if !(b.human_observation()
                 && matches!(
@@ -8384,22 +8632,29 @@ impl Service {
         id: &str,
         frame: String,
     ) -> Result<impl FnOnce() -> Result<Output> + use<>> {
-        let binding = self
+        let release = self.credit_releaser(id)?;
+        Ok(move || release(frame))
+    }
+
+    pub(crate) fn credit_releaser(
+        &self,
+        id: &str,
+    ) -> Result<impl FnOnce(String) -> Result<Output> + use<>> {
+        let live = self
             .live
             .get(id)
-            .map(|e| e.binding.clone())
             .ok_or_else(|| Fault::refuse("retired_session"))?;
-        Ok(move || {
-            let mut b = binding.lock().map_err(Fault::runtime)?;
-            if b.view_credit.as_ref() == Some(&frame) {
-                b.view_credit = None;
-                b.view_bytes = 0;
-                b.view_releases += 1;
-            } else {
-                release(&mut b.credits, &frame)?;
-            }
-            if b.provider.is_some() {
-                b.revoke();
+        let (binding, io, provider) = (live.binding.clone(), live.view_io.clone(), live.provider);
+        Ok(move |frame: String| {
+            let passive = !provider && io.credit.lock().map_err(Fault::runtime)?.release(&frame);
+            if !passive {
+                let mut b = binding.lock().map_err(Fault::runtime)?;
+                if !provider || !io.credit.lock().map_err(Fault::runtime)?.release(&frame) {
+                    release(&mut b.credits, &frame)?;
+                }
+                if provider {
+                    b.revoke();
+                }
             }
             Ok(json_output(json!({"released":frame})))
         })
@@ -8420,20 +8675,31 @@ impl Service {
             deadline: AuthorityDeadline::admit(Kind::Ordinary),
         }
     }
-    fn input(&mut self, s: &str, f: &str, g: Gesture) -> Result<Output> {
-        let mut b = self.binding(s)?;
-        require(
-            b.editor.is_none() && (b.visual.is_none() || b.owned_browser.is_some()),
-            "act_requires_proposal",
-        )?;
-        b.act(f, &g)
-    }
-    pub fn uncertain(&mut self, session: &str) {
-        if let Some(binding) = self.live.get(session)
-            && let Ok(mut b) = binding.binding.lock()
-        {
-            b.uncertain = true;
-            b.revoke();
+    pub(crate) fn direct_input(
+        &self,
+        session: &str,
+        op: Operation,
+    ) -> impl FnOnce(&mut dyn FnMut(Result<Output>) -> Result<()>) -> Result<()> + use<> {
+        let binding = self.live.get(session).map(|live| live.binding.clone());
+        let deadline = AuthorityDeadline::admit(Kind::Ordinary);
+        move |reply| {
+            let _deadline = deadline.enter();
+            let result = binding.as_ref().map_or_else(
+                || Err(Fault::refuse("retired_session")),
+                |binding| binding.try_lock().map_err(try_lock_fault),
+            );
+            let mut binding = match result {
+                Ok(binding) => binding,
+                Err(error) => return reply(Err(error)),
+            };
+            let result = authority_live().and_then(|()| binding.direct_input(op));
+            let delivered = result.is_ok();
+            let sent = reply(result);
+            if delivered && sent.is_err() {
+                binding.uncertain = true;
+                binding.revoke();
+            }
+            sent
         }
     }
     pub(crate) fn close(&mut self, s: &str, owned: bool, epoch: Option<u64>) -> Result<Output> {
@@ -8691,6 +8957,7 @@ impl Binding {
                         if e.code != "buffer_mismatch" || !retry_poll(until) {
                             return Err(e);
                         }
+                        self.serve_view(until);
                     }
                 }
             }
@@ -10873,6 +11140,15 @@ struct ScopedBrowserPaint {
     paint_ns: u64,
 }
 
+fn scoped_press_bounds((x, y, w, h): RasterBox, (width, height): (u16, u16), pad: u16) -> [u16; 4] {
+    [
+        x.saturating_sub(pad),
+        y.saturating_sub(pad),
+        x.saturating_add(w).saturating_add(pad).min(width),
+        y.saturating_add(h).saturating_add(pad).min(height),
+    ]
+}
+
 impl ScopedBrowserPress {
     // Sample the same X11 root composite as the owned Browser publication.
     fn capture(x: &X, w: &Witness, (left, top, width, height): RasterBox) -> Result<Vec<u8>> {
@@ -10925,6 +11201,7 @@ impl ScopedBrowserPress {
         proof: &RasterProof,
         path: [(u16, u16); 2],
         pixels: &[u8],
+        single_click: bool,
     ) -> Result<Option<Self>> {
         let (left, top, width, height) = proof.region;
         let (right, bottom) = (left + width, top + height);
@@ -10936,13 +11213,10 @@ impl ScopedBrowserPress {
         {
             return Ok(None);
         }
-        let (l, t) = (left.saturating_sub(1), top.saturating_sub(1));
-        let outer = (
-            l,
-            t,
-            right.saturating_add(1).min(w.width) - l,
-            bottom.saturating_add(1).min(w.height) - t,
-        );
+        let slack = if single_click { 4 } else { 0 };
+        let size = (w.width, w.height);
+        let [l, t, r, b] = scoped_press_bounds(proof.region, size, slack + 1);
+        let outer = (l, t, r - l, b - t);
         if outer == proof.region {
             return Ok(None);
         }
@@ -10955,6 +11229,7 @@ impl ScopedBrowserPress {
         }
         let [(x, y), (end_x, end_y)] = path;
         let padding = RASTER_CLICK_RADIUS as u16 - 1;
+        let [left, top, right, bottom] = scoped_press_bounds(proof.region, size, slack);
         let scope = [
             left.max(x.min(end_x).saturating_sub(padding)),
             top.max(y.min(end_y).saturating_sub(padding)),
@@ -11073,6 +11348,14 @@ impl ScopedBrowserPress {
             return Ok(None);
         };
         let (x, y, w, h) = region;
+        // The Run's final capture rejoins the one-pixel ring. The full
+        // sampled area is still checked against each settlement frame.
+        let [left, top, right, bottom] = if hover.is_some() {
+            scoped_press_bounds(region, (source.width, source.height), 1)
+        } else {
+            let (left, top, width, height) = self.outer;
+            [left, top, left + width, top + height]
+        };
         let perimeter: Vec<_> = rgb
             .as_chunks::<3>()
             .0
@@ -11080,7 +11363,9 @@ impl ScopedBrowserPress {
             .enumerate()
             .filter(|(i, _)| {
                 let (px, py) = self.point(*i);
-                !(x..x + w).contains(&px) || !(y..y + h).contains(&py)
+                (left..right).contains(&px)
+                    && (top..bottom).contains(&py)
+                    && (!(x..x + w).contains(&px) || !(y..y + h).contains(&py))
             })
             .flat_map(|(_, pixel)| pixel.iter().copied())
             .collect();
@@ -14925,6 +15210,9 @@ impl Visual {
                 authority_live()?;
                 if raster.is_some() && Instant::now() >= until {
                     break;
+                }
+                if polls > 0 && acknowledged.elapsed() >= Duration::from_millis(200) {
+                    b.serve_view(until);
                 }
                 polls += 1;
                 // Changes replayed by the wait invalidate the old anchor, but

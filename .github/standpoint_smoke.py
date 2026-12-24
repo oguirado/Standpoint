@@ -774,8 +774,9 @@ class Session:
         self.rpc = rpc
         display_range = inputs["display_range"]
         previous_runs = set(RUNS.glob("s*"))
+        # The proof harness checks full schemas, capabilities and evidence references.
         reply, _ = rpc.call("session_open", launch=launch, pace={"min_interval_ms": 0},
-                            risk_ceiling="preparar", **options)
+                            risk_ceiling="preparar", detail="full", **options)
         nested_view_contract(reply, "session_open")
         if not reply["ok"] or reply.get("code") != "OK":
             diagnostic = browser_open_diagnostic(reply) if launch["kind"] == "browser" else {}
@@ -808,7 +809,7 @@ class Session:
 
     def observe(self, predicate, *, reason="expected fresh MCP target was unavailable"):
         def sample():
-            seen, _ = self.rpc.expect("observe", **self.context, include=["targets"])
+            seen, _ = self.rpc.expect("observe", **self.context, include=["targets"], detail="full")
             return seen if predicate(seen) else None
 
         return until(sample, reason)
@@ -821,7 +822,7 @@ class Session:
                         expectation=dict(kind="changed_region" if region else "state_change", region=region),
                         confidence=1.0, need_reasoning=None)
         reply, _ = self.rpc.call("propose", **self.context, observation_id=observation, decision=decision,
-                                 successor_include=[])
+                                 successor_include=[], detail="full")
         nested_view_contract(reply, f"{kind} propose")
         if reply.get("code") != expected or reply["ok"] != (expected == "SETTLED"):
             reason = f"{kind} did not return {expected} (got {reply.get('code')})"
@@ -835,7 +836,7 @@ class Session:
         previous = self.context
         self.context = result["next_context"]
         verified, _ = self.rpc.expect("wait_verify", code="SETTLED", **previous, observation_id=observation,
-                                      proposal_id=result["proposal_id"])
+                                      proposal_id=result["proposal_id"], detail="full")
         require(verified == result and result["delivery"]["dispatch_count"] == 1,
                 "wait_verify did not prove exactly one settled dispatch")
         return result

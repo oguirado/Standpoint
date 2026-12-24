@@ -414,7 +414,7 @@ impl Writer {
             control,
             end,
             read: step.is_read(),
-            page_wait: step.page_wait(),
+            page_wait: step.page_wait() || matches!(step.action, Action::Wait {}),
             browser_click: matches!(step.action, Action::Click {})
                 && matches!(step.expect, Some(Expect::State {}))
                 && step.wait_until.is_none(),

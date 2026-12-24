@@ -2630,8 +2630,155 @@ pub(crate) fn trusted_temporary_owner_mode(
     (uid == 0 || uid == caller) && (mode & 0o022 == 0 || uid == 0 && sticky)
 }
 
+pub(crate) fn trusted_directory_owner_mode(
+    path: &Path,
+    info: &fs::Metadata,
+    overflow_uid: Option<u32>,
+) -> bool {
+    trusted_temporary_owner_mode(info.uid(), info.mode(), overflow_uid, false)
+        || info.uid() == getuid().as_raw()
+            && info.mode() & 0o022 == 0o020
+            && private_group_parent(path, info).is_some()
+}
+
+fn private_group_parent(path: &Path, info: &fs::Metadata) -> Option<()> {
+    let dir = fd::openat2(
+        fd::CWD,
+        path,
+        fd::OFlags::RDONLY | fd::OFlags::DIRECTORY | fd::OFlags::CLOEXEC,
+        fd::Mode::empty(),
+        fd::ResolveFlags::NO_SYMLINKS,
+    )
+    .ok()?;
+    let pinned = fs::File::from(dir);
+    let current = pinned.metadata().ok()?;
+    if (
+        current.dev(),
+        current.ino(),
+        current.uid(),
+        current.gid(),
+        current.mode(),
+    ) != (info.dev(), info.ino(), info.uid(), info.gid(), info.mode())
+        || !matches!(
+            fd::fgetxattr_query(&pinned, "system.posix_acl_access"),
+            Err(Errno::NODATA)
+        )
+    {
+        return None;
+    }
+    private_group(info.uid(), info.gid())
+}
+
+fn local_account_sources(
+    policy: &str,
+    compat_includes: impl Fn(&str) -> Option<bool>,
+) -> Option<()> {
+    // Match cli.py::_private_group. Enumeration needs local NSS sources.
+    let mut seen = [false; 5];
+    for line in policy.lines() {
+        let line = line.split('#').next()?;
+        let Some((name, sources)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim_matches([' ', '\t']);
+        let index = match name {
+            "passwd" => 0,
+            "group" => 1,
+            "passwd_compat" => 2,
+            "group_compat" => 3,
+            "initgroups" => 4,
+            _ => continue,
+        };
+        let mut sources = sources.split_ascii_whitespace().peekable();
+        if seen[index]
+            || sources.peek().is_none()
+            || index < 2
+                && sources.clone().any(|source| source == "compat")
+                && compat_includes(name)?
+            || !sources.all(|source| matches!(source, "files" | "compat" | "systemd"))
+        {
+            return None;
+        }
+        seen[index] = true;
+    }
+    (seen[0] && seen[1]).then_some(())
+}
+
+fn private_group(uid: u32, gid: u32) -> Option<()> {
+    local_account_sources(
+        &fs::read_to_string("/etc/nsswitch.conf").ok()?,
+        |database| {
+            // A compat include can consult NIS even without an explicit *_compat row.
+            let local = fs::read_to_string(Path::new("/etc").join(database)).ok()?;
+            Some(local.lines().any(|line| line.trim_start().starts_with('+')))
+        },
+    )?;
+    let getent = |database| {
+        let output = Command::new("/usr/bin/getent")
+            .arg(database)
+            .env_clear()
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then_some(String::from_utf8(output.stdout).ok()?)
+    };
+    let passwd = getent("passwd")?;
+    let mut name = None;
+    for line in passwd.lines() {
+        let [user, _, number, primary, _, _, _] = line.split(':').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let (number, primary) = (number.parse::<u32>().ok()?, primary.parse::<u32>().ok()?);
+        if number == uid || primary == gid {
+            if name.is_some() || user.is_empty() || number != uid || primary != gid {
+                return None;
+            }
+            name = Some(user);
+        }
+    }
+    let name = name?;
+    if passwd
+        .lines()
+        .filter(|line| line.split(':').next() == Some(name))
+        .count()
+        != 1
+    {
+        return None;
+    }
+    let group = getent("group")?;
+    let mut found = false;
+    for line in group.lines() {
+        let [group, _, number, members] = line.split(':').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let number = number.parse::<u32>().ok()?;
+        if group == name || number == gid {
+            if found
+                || group != name
+                || number != gid
+                || (!members.is_empty() && members.split(',').any(|member| member != name))
+            {
+                return None;
+            }
+            found = true;
+        }
+    }
+    found.then_some(())
+}
+
 fn private_runtime_owner_mode(uid: u32, mode: u32) -> bool {
     uid == getuid().as_raw() && mode & 0o7777 == 0o700
+}
+
+pub(crate) fn untrusted_directory(code: &str, path: &Path, info: &fs::Metadata) -> Fault {
+    let mut detail = format!("Untrusted directory {}.", path.display());
+    if info.uid() == getuid().as_raw() && info.mode() & 0o022 == 0o020 {
+        let path = path.to_string_lossy().replace('\'', "'\\''");
+        detail.push_str(&format!(" Run chmod g-w '{path}'."));
+    }
+    refusal_detail(code, detail)
 }
 
 #[derive(Clone, Copy)]
@@ -2666,10 +2813,18 @@ fn validate_temporary_root(configured: &Path) -> Result<PathBuf> {
     for path in root.ancestors() {
         let info = fs::symlink_metadata(path).map_err(|_| unusable())?;
         let mode = info.mode();
-        if !info.is_dir()
-            || !trusted_temporary_owner_mode(info.uid(), mode, overflow_uid, path == root)
-            || (path == root && mode & 0o2000 != 0)
-        {
+        let trusted = if path == root {
+            mode & 0o2000 == 0 && trusted_temporary_owner_mode(info.uid(), mode, overflow_uid, true)
+        } else {
+            trusted_directory_owner_mode(path, &info, overflow_uid)
+        };
+        if !info.is_dir() {
+            return Err(unusable());
+        }
+        if !trusted {
+            if path != root && info.uid() == getuid().as_raw() && mode & 0o022 == 0o020 {
+                return Err(untrusted_directory("tmpdir_unusable", path, &info));
+            }
             return Err(unusable());
         }
     }
@@ -6760,6 +6915,23 @@ pub(crate) mod tests {
                 .unwrap()
                 .contains("expected value")
         );
+    }
+
+    #[test]
+    fn stay9_local_nss_sources_require_both_account_databases() {
+        let local = "passwd: files systemd # local accounts\ngroup: compat\nhosts: dns\n";
+        assert!(local_account_sources(local, |_| Some(false)).is_some());
+        assert!(local_account_sources(local, |db| Some(db == "group")).is_none());
+        for policy in [
+            local.replace("systemd", "sss"),
+            local.replace("compat", "files ldap"),
+            format!("{local}group_compat: nis\n"),
+            format!("{local}initgroups: sss\n"),
+            format!("{local}passwd: winbind\n"),
+            local.replace("group: compat\n", ""),
+        ] {
+            assert!(local_account_sources(&policy, |_| Some(false)).is_none());
+        }
     }
 
     #[test]

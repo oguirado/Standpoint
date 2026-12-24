@@ -1,13 +1,12 @@
 //! Native passive X11 presentation. Only an acknowledged take opens an input channel. A small process
 //! keeps that channel and releases the human's input if the window closes.
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use serde_json::json;
+use serde_json::{Value, json};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use standpoint_engine::{
     Fault, Result,
     action::mono_ns,
     authority::{Operation, custody::Input},
-    budget::{Kind, RequestBudget},
     frame::{self, Frame},
     ipc::{self, Control},
     require, token,
@@ -1271,8 +1270,8 @@ impl Reader {
             let mut last_status = None::<Instant>;
             while let Ok(known) = work.recv() {
                 let sampled_ns = mono_ns();
-                let budget = RequestBudget::current(Kind::Ordinary);
-                let sample = view(&socket, peer, &session, &budget).map(|(frame, pixels)| {
+                let end = sampled_ns + 220_000_000;
+                let sample = view(&socket, peer, &session, end).map(|(frame, pixels)| {
                     let refresh = known != Some(frame.control_epoch)
                         || last_status.is_none_or(|last| last.elapsed() >= OWNER_REFRESH);
                     let owner = refresh.then(|| {
@@ -2110,10 +2109,20 @@ impl Viewer {
                     Err(e) if self.desktop() && self.frame.is_some() => {
                         if lost(&e) {
                             self.ended = Some(Bar::Lost);
-                        } else if over(self.peer, &e) {
+                        } else if e.code == "retired_session" {
                             return Ok(());
+                        } else if over(self.peer, &e) {
+                            self.ended = Some(Bar::NoPicture);
                         } else if matches!(e.code.as_str(), "stale_process" | "stale_target") {
                             self.ended = Some(Bar::Exited);
+                        } else if matches!(
+                            e.code.as_str(),
+                            "session_busy" | "view_credit_exhausted"
+                        ) || (e.code == "deadline"
+                            && serde_json::from_str::<Value>(&e.detail)
+                                .is_ok_and(|budget| budget["exhausted_phase"] == "queue"))
+                        {
+                            self.last_live = Instant::now();
                         }
                     }
                     Err(e) if !busy(&e) => return Err(e),
@@ -2178,12 +2187,12 @@ fn view(
     socket: &Path,
     peer: ipc::PeerPin,
     session: &str,
-    budget: &RequestBudget,
+    deadline: u64,
 ) -> Result<(Frame, Vec<u8>)> {
     let capture = Operation::ViewCapture {
         session: session.into(),
     };
-    let mut view = ipc::call_pinned_with_budget(socket, capture, Some(peer), budget)?;
+    let mut view = ipc::call_pinned_within(socket, capture, Some(peer), deadline)?;
     let (frame, credit) = (view.frame.take(), view.credit.take());
     credit
         .ok_or_else(|| Fault::refuse("missing_credit"))?
@@ -2423,8 +2432,7 @@ fn run_keeper(
         .as_str()
         .ok_or_else(|| Fault::refuse("invalid_reply"))?;
     let (control, geometry) = loop {
-        let budget = RequestBudget::current(Kind::Ordinary);
-        match view(&socket, peer, &session, &budget).and_then(|(frame, _)| {
+        match view(&socket, peer, &session, end).and_then(|(frame, _)| {
             require(mono_ns() < end, "take_expired")?;
             Ok((
                 Control::take_pinned(&socket, &frame, peer)?,

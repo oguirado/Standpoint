@@ -37,6 +37,18 @@ def read_json(path):
         return json.load(stream, object_pairs_hook=unique_object)
 
 
+def release_file_row(release, path):
+    """Match one release member, ignoring only the CPython minor in platlib."""
+    def location(name):
+        match = re.fullmatch(r"(lib(?:64)?)/python3\.[0-9]+/site-packages/(.+)", name)
+        return match.groups() if match else name
+
+    key = location(path)
+    rows = [member["row"] for member in release["files"] if location(member["path"]) == key]
+    require(len(rows) == 1 and isinstance(rows[0], dict), f"selected native release row unavailable: {path}")
+    return rows[0]
+
+
 def file_digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()

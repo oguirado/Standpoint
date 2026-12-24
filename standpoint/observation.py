@@ -77,20 +77,10 @@ def compact_browser_tabs(tabs):
         # Schemes and runs of up to three digits have compact encodings. Budget
         # every other origin character individually and reserve room for the keys.
         units = re.findall(r"https?://|[0-9]{1,3}|.", origin)
-        origin_units = len(units)
-        if origin_units > 20:
+        if len(units) > 20:
             origin = "".join(units[:17]) + "..."
-            origin_units = 20
-        title = []
-        budget = min(12, 22 - origin_units)
-        for char in tab["title"]:
-            if not char.isprintable():
-                continue
-            budget -= 2 if char in {'"', '\\'} else len(char.encode())
-            if budget < 0:
-                break
-            title.append(char)
-        row = dict(index=tab["index"], title="".join(title), origin=origin, active=tab["active"])
+        title = "".join(char for char in tab["title"] if char.isprintable())[:40]
+        row = dict(index=tab["index"], title=title, origin=origin, active=tab["active"])
         if row["active"] and tab.get("visual_status") == "visual_unpainted":
             row["visual_status"] = "visual_unpainted"
         result.append(row)
@@ -715,6 +705,15 @@ def mcp_observation(view):
     else:
         projected.pop("limitations", None)
     return projected
+
+
+def omit_unnamed_marks(view):
+    rows = view.get("targets", ())
+    if any(row.get("source") in ("atspi", "cdp") and row["name"].strip() for row in rows):
+        targets = [row for row in rows if row.get("source") != "visual" or row["name"].strip()]
+        if omitted := len(rows) - len(targets):
+            return view | {"targets": targets, "unnamed_marks_omitted": omitted}
+    return view
 
 
 def public_observation(context, identity, meta, frame, evidence, *, kind, modal=False, include=None,

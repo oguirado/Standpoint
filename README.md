@@ -1,6 +1,6 @@
 # Standpoint
 
-> If you are an AI agent asked to install Standpoint, read [AGENTS.md](AGENTS.md), then follow [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md).
+> If you are an AI agent asked to install Standpoint, read the repository instructions and follow the installation guide. Register the MCP server, check the skill and tell the person how to use `/standpoint <task>` and `/sp <task>`. [Repository instructions](AGENTS.md) · [Installation guide](docs/AGENT_INSTALL.md)
 
 Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Propose and verify over MCP](docs/RUNBOOK.md#browser-and-program-sessions) · [Why use Standpoint?](docs/WHY.md)
 
@@ -15,9 +15,11 @@ Open Terminal on Linux and paste this command from any folder.
 ```
 
 Installed programs work right away, and web sessions require packaged Google Chrome because Standpoint does not drive Ubuntu's Firefox or Chromium.
-Add the printed entry to your MCP client and paste this request.
+Add the printed entry to your MCP client and try one of these requests.
 
-> Open a new file in gedit, write one line, save it, read it back, and close the session.
+> Open LibreOffice Calc, write a small budget of three lines with its sum, save it as budget.ods, and read it back.
+
+> Open wikipedia.org in Chrome, search for the James Webb telescope, and tell me the year of its launch.
 
 [Register the MCP server](docs/AGENT_INSTALL.md#quick-start) · [Published tags](https://github.com/oguirado/Standpoint/releases)
 
@@ -25,14 +27,14 @@ Python owns session custody, MCP recovery and observations, including live-frame
 
 ## Support
 
-Version 0.0.45 repairs quick install on ARM, makes Chrome's calendar and colour picker usable, and gives agents shorter IDs and clearer replies when pages cannot be acted on. Full installed exact-pair qualification is pending. [Release notes](CHANGELOG.md#0045--2026-12-24)
+Version 0.0.46 keeps the viewer bright during plan waits, adds `/sp` onboarding and shortens MCP replies. Full installed exact-pair qualification is pending. [Release notes](CHANGELOG.md#0046--2026-12-24)
 
 | Surface | Evidence |
 |---|---|
 | Owned Chrome and Program | Installed checks exercised fresh Chrome field input, private clone cleanup and gedit insertion and save. Fixtures cover Chrome autocomplete, stable click geometry, tabs, dialogs, history and refusals, plus Program targets, launch scripts of any kind, Terminal, LibreOffice, Calc and visual keys. Real-account input remains open. |
 | MCP and session lifecycle | Installed discovery, explicit close and EOF cleanup. Fixtures cover capabilities, replay, raw/MCP parity, nested and opaque close contexts, short waits and rejoin, compact observations and OCR line boxes. Spanish audit OCR accuracy remains open. |
 | Prepared and saved VM consoles | Fixtures cover graphical guests, saved VNC/SPICE binding and replay, QEMU serial poweroff and Firecracker admission. The external adapted QEMU route saw `INPUT_UNCERTAIN` on Ctrl+D. Installed native guest qualification remains open. |
-| Release and install | Native bootstrap has installed plain-client gedit save and cleanup evidence. Linux `aarch64` uses signed release assets. Linux `x86_64` follows the hosted release qualification workflow. A passing `0.0.6` hosted smoke was reported and its receipt is absent. Live end-to-end use with a real AI client remains open. The abi3 release manifest pins NumPy and Pillow for CPython 3.12, 3.13 and 3.14 on both architectures. [Release qualification](docs/RUNBOOK.md#release-qualification) · [Measured install coverage](docs/AGENT_INSTALL.md#supported-cpython) |
+| Release and install | Native bootstrap has installed plain-client gedit save and cleanup evidence. Linux `aarch64` uses signed release assets. Linux `x86_64` follows the hosted release qualification workflow. A passing `0.0.6` hosted smoke was reported and its receipt is absent. The release notes record an end-to-end chat session on 0.0.45. No second run has been measured. The abi3 release manifest pins NumPy and Pillow for CPython 3.12, 3.13 and 3.14 on both architectures. [Release qualification](docs/RUNBOOK.md#release-qualification) · [Measured install coverage](docs/AGENT_INSTALL.md#supported-cpython) |
 
 The truth map links implementations to witnesses and limits. See the live tracker for current open issues. [Truth map](MAP.md) · [Open issues](https://github.com/oguirado/Standpoint/issues?q=is%3Aissue+is%3Aopen)
 

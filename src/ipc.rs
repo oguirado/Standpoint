@@ -10,7 +10,7 @@ use crate::{
         serial_run_policy,
     },
     budget::{BudgetReport, Calibration, Kind, RequestBudget, WireBudget},
-    environment::{temporary_overflow_uid, trusted_temporary_owner_mode},
+    environment::{temporary_overflow_uid, trusted_directory_owner_mode, untrusted_directory},
     frame::{self, Frame, MAX_BODY},
     require, run_protocol as run,
     run_reactor::{
@@ -160,10 +160,10 @@ fn private_endpoint_directory(dir: &Path) -> Result<()> {
     let overflow_uid = temporary_overflow_uid();
     for ancestor in dir.ancestors().skip(1) {
         let m = fs::symlink_metadata(ancestor)?;
-        require(
-            m.is_dir() && trusted_temporary_owner_mode(m.uid(), m.mode(), overflow_uid, false),
-            "invalid_endpoint",
-        )?;
+        require(m.is_dir(), "invalid_endpoint")?;
+        if !trusted_directory_owner_mode(ancestor, &m, overflow_uid) {
+            return Err(untrusted_directory("invalid_endpoint", ancestor, &m));
+        }
     }
     Ok(())
 }
@@ -3425,8 +3425,22 @@ fn handle_at(
         return handle_run(&mut s, &shared, &stop, req, p, intake);
     }
     let operation_end = budget.operation_deadline();
-    let guard = match queued_state(&shared, operation_end) {
+    let queue_end = if matches!(req.op.as_str(), "view_capture" | "view_status") {
+        operation_end.min(Instant::now() + Duration::from_millis(100))
+    } else {
+        operation_end
+    };
+    let guard = match queued_state(&shared, queue_end) {
         Ok(guard) => guard,
+        Err(error) if queue_end < operation_end && error.code == "deadline" => {
+            req.operation()?;
+            return reply(
+                &mut s,
+                &req.request_id,
+                Err(Fault::refuse("session_busy")),
+                budget.ipc_deadline(),
+            );
+        }
         Err(error) => {
             return reply(
                 &mut s,
@@ -3866,6 +3880,27 @@ fn handle_queued<'a>(
             }
         }
     }
+    if let Some(session) = action {
+        let _flight = flights.enter(&session);
+        let input = state.direct_input(&session, op);
+        drop(guard);
+        return input(&mut |mut result| {
+            if let Ok((info, _)) = &mut result {
+                attach_native_timing(info);
+            }
+            reply(
+                &mut s,
+                &req.request_id,
+                result.map_err(operation_fault),
+                end,
+            )
+        });
+    }
+    if let Operation::ViewStatus { session } = op {
+        let view = state.view(session, false);
+        drop(guard);
+        return respond(&mut s, view.and_then(|view| view(operation_end)));
+    }
     if let Some((session, kind)) = observation {
         let flight = flights.enter(&session);
         let publication = flights
@@ -3877,9 +3912,15 @@ fn handle_queued<'a>(
             .measured
             .get_mut(&session)
             .and_then(|m| m.sink.begin());
-        let observe = state.observation(session.clone(), kind.clone());
+        let capture_view = kind == crate::authority::Observation::View;
+        let observe = (!capture_view).then(|| state.observation(session.clone(), kind.clone()));
+        let view = capture_view.then(|| state.view(session.clone(), true));
+        let view_credit = capture_view.then(|| state.credit_releaser(&session));
         drop(guard);
-        let result = observe.and_then(|observe| observe(Some(operation_end)));
+        let result = match observe {
+            Some(observe) => observe.and_then(|observe| observe(Some(operation_end))),
+            None => view.unwrap().and_then(|view| view(operation_end)),
+        };
         // Only a live ordinary capture can back a new run. Keep its descriptor
         // (never the raster) until the same credit channel is released.
         let published = publication
@@ -3922,12 +3963,18 @@ fn handle_queued<'a>(
                 stop,
                 sent,
                 || {
-                    let release = shared
-                        .lock()
-                        .map_err(Fault::runtime)?
-                        .0
-                        .release_credit(&session, frame.clone())?;
-                    let result = match release() {
+                    let release = match view_credit {
+                        Some(release) => release?(frame.clone()),
+                        None => {
+                            let release = shared
+                                .lock()
+                                .map_err(Fault::runtime)?
+                                .0
+                                .release_credit(&session, frame.clone())?;
+                            release()
+                        }
+                    };
+                    let result = match release {
                         Err(error)
                             if error.code == "already_released"
                                 && published.as_ref().is_some_and(|p| {
@@ -4025,19 +4072,6 @@ fn handle_queued<'a>(
         info["peer_uid"] = json!(p.uid());
         info["peer_pid"] = json!(p.pid());
         info["peer_gid"] = json!(p.gid());
-    }
-    if let Some(session) = action {
-        if let Ok((info, _)) = &mut result {
-            attach_native_timing(info);
-        }
-        return input_reply(
-            state,
-            &session,
-            &mut s,
-            &req.request_id,
-            result.map_err(operation_fault),
-            end,
-        );
     }
     if let Some(display) = display
         && let Ok((info, _)) = &mut result
@@ -4345,22 +4379,6 @@ fn finish_connections(
     let removed = guard.remove().map_err(Fault::cleanup);
     cleanup.and(viewer).and(removed).and(joined).and(result)
 }
-pub(super) fn input_reply(
-    state: &mut Service,
-    session: &str,
-    stream: &mut UnixStream,
-    id: &str,
-    result: Result<Output>,
-    end: Instant,
-) -> Result<()> {
-    let delivered = result.is_ok();
-    let ack = reply(stream, id, result, end);
-    if delivered && ack.is_err() {
-        state.uncertain(session);
-    }
-    ack
-}
-
 pub fn identify(path: &Path, pin: Option<PeerPin>) -> Result<String> {
     identity(path, pin)?["host"]
         .as_str()

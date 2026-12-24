@@ -1,7 +1,7 @@
 # Standpoint truth map
 
 Use the [code map](docs/CODE_MAP.md) when changing Standpoint’s source. It is optional when using Standpoint.
-REL45 `lab.lock` pins `7287de7061e4ff1a99a674dc1e17d8947ec40e52` [MEASURED]. Full installed exact-pair qualification is absent. Lab receipt `d3d4fcf` records the historical REL37 aarch64 wheel, RECORD and extracted-wheel MCP at Product `e8b622d` with Lab pinned to `7d4272136b1bbc48014d7096161c6229fd7d84c4` [CITED]. [Release](CHANGELOG.md#0045--2026-12-24) · [Release qualification](docs/RUNBOOK.md#release-qualification)
+REL46 `lab.lock` pins `1306461726af085e844a5a4095464b9531ab6742` [MEASURED]. Full installed exact-pair qualification is absent. Lab receipt `d3d4fcf` records the historical REL37 aarch64 wheel, RECORD and extracted-wheel MCP at Product `e8b622d` with Lab pinned to `7d4272136b1bbc48014d7096161c6229fd7d84c4` [CITED]. [Release](CHANGELOG.md#0046--2026-12-24) · [Release qualification](docs/RUNBOOK.md#release-qualification)
 
 ## Promises
 

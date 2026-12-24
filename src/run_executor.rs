@@ -4101,6 +4101,7 @@ impl Source for PredicateProbe<'_> {
         } else if self.once {
             Err(Fault::refuse("assertion_failed"))
         } else {
+            self.b.serve_view(w.deadline());
             Ok(Probe::Silent)
         }
     }
@@ -4166,6 +4167,7 @@ fn changed(
             return Ok(json!([before.generation, before.sequence, after.sequence]));
         }
         require(!once, "assertion_failed")?;
+        b.serve_view(w.deadline());
         require(retry_poll(w.deadline()), "wait_unmet")?;
     }
 }
@@ -4235,6 +4237,9 @@ impl PageProbe<'_> {
         w.check()?;
         self.b.refresh()?;
         current(self.b)?;
+        // CDP gives one probe a fraction of this time. Shorter probes leave
+        // room to answer a viewer between them without cutting the Run.
+        let probe_end = self.b.viewer_poll_end(w.deadline());
         let browser = self
             .b
             .owned_browser
@@ -4244,7 +4249,7 @@ impl PageProbe<'_> {
         let found =
             browser
                 .port
-                .poll_wait(&self.document, &self.b.w, &mut self.progress, w.deadline())?;
+                .poll_wait(&self.document, &self.b.w, &mut self.progress, probe_end)?;
         if found.is_some() {
             Self::document(self.b, w)?;
         }
@@ -4276,11 +4281,15 @@ impl Source for PageProbe<'_> {
                 if matches!(e.code.as_str(), "cdp_read_failed" | "child_deadline")
                     && page_port(self.b).is_ok_and(|port| port.read_cut()) =>
             {
+                self.b.serve_view(w.deadline());
                 return Ok(Probe::Silent);
             }
             found => found?,
         };
         // The page already waited for its next event.
+        if found.is_none() {
+            self.b.serve_view(w.deadline());
+        }
         Ok(found.map_or_else(|| Probe::At(Instant::now()), Probe::Ready))
     }
 }
@@ -4733,6 +4742,7 @@ impl Delivery<'_, '_> {
             .sample_source_access();
         let epoch = (b.geometry, b.control);
         require(b.control < u64::MAX, "invalid_epoch")?;
+        let browser_view = b.browser_view();
         let browser = b
             .owned_browser
             .as_mut()
@@ -4763,6 +4773,7 @@ impl Delivery<'_, '_> {
         b.grant.take();
         self.trace.input_ns = Some(mono_ns());
         let mut attempted = false;
+        BROWSER_POLL_VIEW.set(browser_view.map(|view| (view, Instant::now())));
         let result = browser.port.run_edit(
             (&browser.profile, &b.x, &b.w),
             issued,
@@ -4770,6 +4781,9 @@ impl Delivery<'_, '_> {
             self.window,
             &mut attempted,
         );
+        if let Some((view, _)) = BROWSER_POLL_VIEW.take() {
+            b.view_sequence = view.view_sequence;
+        }
         self.r.motion = browser_motion(click, attempted, &result);
         let effect = match result {
             Err(_) if attempted => {
@@ -5021,6 +5035,7 @@ pub(super) struct BrowserPress<'a, 'w> {
     window: &'a mut StepWindow<'w>,
     pub(super) kind: Input,
     navigation_fallback: Option<&'a mut bool>,
+    receipt_room: Duration,
     area: Rect,
     pressed: &'a mut Vec<u8>,
     moved: &'a mut bool,
@@ -5045,6 +5060,13 @@ impl BrowserPress<'_, '_> {
                 Err(error) => return Err(error),
             }
         }
+        require(
+            self.window
+                .deadline()
+                .saturating_duration_since(Instant::now())
+                >= self.receipt_room,
+            "deadline",
+        )?;
         self.window.prepare_input(self.kind)?;
         Ok(())
     }
@@ -5318,7 +5340,10 @@ impl Delivery<'_, '_> {
         let inferred_document = inferred && document;
         let mut fallback = inferred && !inferred_document && !form;
         let activation = click && !select && !field.editable();
-        let mut kind = if navigation && !requested && !script_state && !fallback {
+        let document_click = document && browser_document_click(step);
+        let mut kind = if document_click {
+            Input::Direct
+        } else if navigation && !requested && !script_state && !fallback {
             Input::Navigation
         } else {
             Input::Browser
@@ -5425,6 +5450,12 @@ impl Delivery<'_, '_> {
             window: self.window,
             kind: if downgrade { Input::Browser } else { kind },
             navigation_fallback: downgrade.then_some(&mut fallback),
+            // Leave room for both CDP button replies before spending the grant.
+            receipt_room: if document_click {
+                Duration::from_millis(2200)
+            } else {
+                Duration::ZERO
+            },
             area,
             pressed: &mut pressed,
             moved: &mut self.r.motion,
@@ -5448,6 +5479,9 @@ impl Delivery<'_, '_> {
             return Err(Fault::refuse("delivery_uncertain"));
         }
         self.trace.acknowledged(self.r);
+        if document_click {
+            self.r.native_outcome = Some("delivered".into());
+        }
         #[cfg(test)]
         if let Some(interpose) = AFTER_BROWSER_TRANSITION_ACK.take() {
             interpose();
@@ -5517,6 +5551,56 @@ impl Delivery<'_, '_> {
         }
         if requested {
             return Ok((effect, Feedback::Delivered));
+        }
+        // The click has its receipt. A bounded CDP proof read can expire
+        // while the document request is still on its way.
+        if document_click
+            && matches!(
+                effect["reason"].as_str(),
+                Some("unsettled_browser_input" | "cdp_read_failed" | "child_deadline" | "deadline")
+            )
+            && let Some(proof) = &readback
+        {
+            let browser = b.owned_browser.as_mut().expect("owned browser transition");
+            owned_cdp_deadline(&mut browser.port)?;
+            if browser.port.input_awaited() {
+                let mut previous = None;
+                loop {
+                    self.window.check()?;
+                    owned_cdp_deadline(&mut browser.port)?;
+                    let surface = (&browser.profile, b.x.as_ref(), &b.w);
+                    require(!browser.port.click_downloads(), "download_started")?;
+                    let after = match browser.port.owned_document(surface.0, surface.1, surface.2) {
+                        Ok(after) => Some(after),
+                        Err(error)
+                            if matches!(
+                                error.code.as_str(),
+                                "rotated_document" | "foreign_or_failed_reply"
+                            ) =>
+                        {
+                            None
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    require(!browser.port.click_downloads(), "download_started")?;
+                    if let Some(after) = after
+                        && browser.port.prove_raster_readback(surface, &after, proof)?
+                    {
+                        if previous.as_ref() == Some(&after) {
+                            effect = json!({"kind":"document_changed","before_document_id":before_doc,
+                                            "after_document_id":browser.document_id(&after)?});
+                            break;
+                        }
+                        previous = Some(after);
+                    } else {
+                        previous = None;
+                    }
+                    require(
+                        retry_poll(self.window.deadline()),
+                        "unsettled_browser_input",
+                    )?;
+                }
+            }
         }
         if effect["kind"] == "unproved" {
             return Err(Fault::refuse(

@@ -45,14 +45,16 @@ Measured with a small open model on one GPU, with the version named above each c
 | Minutes for a job | | 34 to 37 | 11 |
 | 95 short web tasks, answers in all | 459, 457 | 413, 416 | 365 |
 
-In a code editor and on a Git forge the same small model worked by the screen, 60 jobs with each version, at most 40 answers a job:
+In a code editor and on a Git forge the same small model worked by the screen, 60 jobs with each build, at most 40 answers a job. The right column is a build of the morning before the release (`7adf2b8c`, with eight of its changes):
 
-| | 0.0.47 | 0.0.48 |
+| | 0.0.47 | On the way to 0.0.48 |
 |---|---|---|
 | Jobs solved | 48 of 60 | 48 of 60 |
 | Minutes for a job in Visual Studio Code | 16.1 | 13.6 |
 | Minutes for a job on the forge | 12.4 | 8.3 |
 | Plans that sent all their steps | 15 of 91 | 743 of 888 |
+
+A later build, an hour before the release, solved 44 of 60: after one look at the picture alone its plans came without the names of the controls. That was repaired, and ten of the jobs were repeated on 0.0.48 itself: all ten solved. The whole 60 were not.
 
 One small open model did these tasks, on pages and programs that we made ourselves: your work will differ. What is still wrong in the office jobs is mostly the model's arithmetic. [What changed](CHANGELOG.md)
 

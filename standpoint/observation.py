@@ -15,6 +15,8 @@ from standpoint.session import digest, json_bytes, require
 
 
 find_target = ContextVar("find_target", default=None)
+# A compact reply sets False and gets the clearest marks. True asks for every mark.
+all_marks = ContextVar("all_marks", default=None)
 
 SCHEMA = "standpoint.observation/v1"
 TARGET_PAGE_SCHEMA = "standpoint.observation.targets-page/v1"
@@ -36,12 +38,13 @@ _MCP_LIMITATIONS = {
 }
 TEXT_RECEIVER_EFFECTS = {"single_line": "exact-text-single-line", "multiline": "exact-text-multiline"}
 CLIPBOARD_EFFECTS = {kind: f"private-clipboard-{kind}" for kind in sorted(CLIPBOARD_ACTIONS)}
-TEXT_RECEIVER_LIMITS = {"literal_tab_unsupported", "multiline_text_unsupported", "text_receiver_unproved"}
+TEXT_RECEIVER_UNPROVED = "text_receiver_unproved"
 BROWSER_FIRST_PAINT_PENDING = "browser_first_paint_pending"
 # A joined native witness found an initial document barrier or a blank canvas.
 # OCR and visual labels wait for a successor frame while semantic targets remain available.
 BROWSER_VISUAL_PENDING = "browser_visual_pending"
 COMPACT_TARGET_LIMIT = 60
+_NAMELESS_MARK_LIMIT = 40
 OCR_PACKAGE_HINTS = {
     "ocr_binary_unavailable": "Install Ubuntu package tesseract-ocr to read text in pictures.",
     "ocr_data_unavailable": (
@@ -71,6 +74,11 @@ def observation_remaining_ns(expires_ns):
     return expires_ns - time.monotonic_ns()
 
 
+def readable(text):
+    """A name or a message without what a terminal obeys or what turns the order of its letters."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", text)
+
+
 def compact_browser_tabs(tabs):
     """Keep title and origin text short even for pages with noisy metadata."""
     result = []
@@ -83,6 +91,8 @@ def compact_browser_tabs(tabs):
             origin = "".join(units[:17]) + "..."
         title = "".join(char for char in tab["title"] if char.isprintable())[:40]
         row = dict(index=tab["index"], title=title, origin=origin, active=tab["active"])
+        if "popup" in tab:
+            row["popup"] = tab["popup"]
         if row["active"] and tab.get("visual_status") == "visual_unpainted":
             row["visual_status"] = "visual_unpainted"
         result.append(row)
@@ -155,7 +165,7 @@ def public_target(identity, role, name, bounds, *, enabled, focused, editable, s
     if role == "slider" and source == "cdp":
         # A focused slider takes its value through type. No key effect names a slider value.
         actions = [action for action in actions if action != "key"]
-    row = {"id": identity, "role": role, "name": name, "box": dict(zip(("x", "y", "w", "h"), bounds, strict=True)),
+    row = {"id": identity, "role": role, "name": readable(name), "box": dict(zip(("x", "y", "w", "h"), bounds, strict=True)),
            "enabled": enabled, "focused": focused, "editable": editable, "source": source, "actions": actions}
     if select:
         row["select"] = select
@@ -673,6 +683,11 @@ def shows_view(include, compact):
     return (compact and sections != {"description"}) or bool(sections & {"image", "targets", "choices"})
 
 
+def names_unread(include):
+    """Whether a look at a Program asks for its picture alone. The reply then needs neither its tree nor its marks."""
+    return set(include or ()) == {"image"} and find_target.get() is None and not all_marks.get()
+
+
 def _numbered_choices(targets, submits):
     presses = sorted((row for row in targets if row["source"] in {"cdp", "atspi"} and row["enabled"]
                       and "click" in row["actions"] and row["name"].strip()),
@@ -730,6 +745,8 @@ def omit_unnamed_marks(view):
         targets = [row for row in rows if row.get("source") != "visual" or row["name"].strip()]
         if omitted := len(rows) - len(targets):
             return view | {"targets": targets, "unnamed_marks_omitted": omitted}
+    if not rows and (withheld := (view.get("visual_marks") or {}).get("left_out")):
+        return view | {"visual_marks": {"left_out": withheld}}
     return view
 
 
@@ -740,7 +757,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                        click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None,
                        first_paint_pending=False, visual_pending=False, visual_lane=False,
                        untold=None, popups=(), text_receiver=None, clipboard=False, target_pages=None,
-                       retained_click_refusals=None, choice_bindings=None, submits=(), inherited_picture=False, semantic=False):
+                       retained_click_refusals=None, choice_bindings=None, submits=(), inherited_picture=False, semantic=False,
+                       bare=False):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
     choices_only = "choices" in include and not ({"targets", "labels"} & include)
     workable = shows_view(include, compact)
@@ -761,7 +779,9 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     raster_actions = set(RASTER_ACTIONS) if raster and workable and (
         compact or kind in ("browser", "program") and visual_lane) else set()
     program_raster = kind == "program" and bool(raster_actions)
-    if kind == "program" and (source == "none" or program_raster):
+    # Input by position works without names. Any other input still needs them.
+    unread = bare and kind == "program" or bool(raster_actions) and (bare or kind == "program" and names_unread(include))
+    if kind == "program" and not unread and (source == "none" or program_raster):
         witness, semantic_witness, reason, ax = _read_program_witness(frame, meta)
         edit, reason = _edit_witness(semantic_witness, reason, meta)
         if reason == "ax_witness_unavailable":
@@ -779,7 +799,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             if program_raster:
                 text_receiver = witness.get("text_receiver")
     click_refusals = {}
-    if kind == "program" and source == "none" and (input_available or {"structure", "targets"} & include):
+    if kind == "program" and not unread and source == "none" and (input_available or {"structure", "targets"} & include):
         clicks, click_budget_omitted, click_omission_count, clipped = _program_click_targets(
             semantic_witness, meta, input_available, click_filter, click_refusals)
         window_clipped |= clipped
@@ -817,6 +837,10 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     if semantic:
         raster_actions.clear()
         program_raster = False
+    # A Program without names has only marks read from its picture. They go to a caller that asks for controls.
+    nameless = kind == "program" and find_target.get() is None and not any(row["name"].strip() for row in targets)
+    withheld = nameless and include and not ({"targets", "labels"} & include or all_marks.get())
+    clearest = nameless and all_marks.get() is False
     needs_marks = (
         "click_at" in raster_actions and not visual_pending and ("targets" in include or compact and not include)
         and not any(target["name"].strip() or target["actions"] or target["editable"] and target["enabled"]
@@ -827,9 +851,9 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         compact = True
     window_shortcuts = bool(raster_actions)
     # Visual marks belong to the compact inventory. The full form keeps its AX rows.
-    scan_marks = compact and "click_at" in raster_actions and not choices_only
+    scan_marks = compact and "click_at" in raster_actions and not (choices_only or unread)
     limit = COMPACT_TARGET_LIMIT
-    labels_on_request = (source in {"cdp", "atspi"} and bool(targets) and not needs_marks
+    labels_on_request = (source in {"cdp", "atspi"} and bool(targets) and not (needs_marks or nameless)
                          and not {"labels", "ocr"} & include)
     browser_complete = kind == "browser" and source == "cdp" and untold is not None
     program_complete = (kind == "program" and source == "atspi" and coverage is not None and not window_clipped
@@ -900,13 +924,17 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     image_reason = None
     if "image" in include:
         image_reason = None if on_request else "requested"
-    elif compact and not choices_only and raster_actions and not visual and not any(target["actions"] for target in targets):
+    elif (compact and not (choices_only or bare) and raster_actions and not visual
+          and not any(target["actions"] for target in targets)):
         image_reason = "no_actionable_target"
     image = _image(frame, evidence) if image_reason else {"status": "on_request" if on_request else "omitted"}
     if image_reason and "sha256" not in image:
         raster_actions.clear()
         visual, left_out = [], []
         mark_limits = None
+    if withheld:
+        # The next action still finds them on this frame.
+        visual, left_out, mark_count = [], [*left_out, *visual], 0
     point_hints = {}
     if "click_at" in raster_actions:
         for target in targets:
@@ -961,16 +989,16 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     if ocr["status"] != "available" and (not compact or "ocr" in include):
         limitations.append("ocr_" + ocr["status"])
     ocr_reasons = set()
+    confidence = dict.fromkeys(filterable or (row["id"] for row in inventory if clearest and row["source"] == "visual"))
     if label_marks:
-        confidence = dict.fromkeys(filterable) if filterable else None
         with _dispatch_span("marks", enabled=kind == "program"):
             ocr_reasons.update(_label_targets(frame, meta, inventory, geometry, raw_limits, ocr, reason, ocr_options,
-                                              confidence=confidence))
+                                              confidence=confidence or None))
             if not read_ocr and ocr["status"] == "failed" and any(
                 row["source"] == "visual" and not row["name"] for row in inventory
             ):
                 ocr_reasons.add("ocr_failed")
-        if confidence is not None:
+        if filterable:
             unreadable = {row["id"] for row in inventory if row["id"] in filterable and (
                 ((score := confidence[row["id"]]) is not None and score < _OCR_READABLE_CONFIDENCE)
                 or (browser_complete and not row["name"] and row.get("label_reason") == "ocr_no_text")
@@ -979,6 +1007,15 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             inventory = [row for row in inventory if row["id"] not in unreadable]
             mark_count -= len(unreadable)
             retained_marks -= len(unreadable)
+    if clearest:
+        marks = [row for row in inventory if row["source"] == "visual"]
+        shown = sorted((row for row in marks if row["name"].strip()), key=lambda row: -(confidence[row["id"]] or 0))
+        shown = shown[:_NAMELESS_MARK_LIMIT]
+        left_out.extend(row for row in marks if row not in shown)
+        inventory = [*(row for row in inventory if row["source"] != "visual"), *shown]
+        mark_count -= retained_marks - len(shown)
+        retained_marks = len(shown)
+
     def click_limits(rows):
         ids = {row["id"] for row in rows}
         return {f"{click_refusals[target]}:{target}" for target in ids & click_refusals.keys()} | {
@@ -1049,7 +1086,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         limitations.append("targets_omitted")
     elif pending:
         limitations.append(BROWSER_FIRST_PAINT_PENDING)
-    elif not inventory:
+    elif not (inventory or left_out or unread):
         limitations.append("targets_unavailable")
     if visual_pending:
         limitations.append(BROWSER_VISUAL_PENDING)
@@ -1086,11 +1123,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         if isinstance(text_receiver, str) and text_receiver in TEXT_RECEIVER_EFFECTS:
             effects.append(TEXT_RECEIVER_EFFECTS[text_receiver])
         else:
-            limitations.append("text_receiver_unproved")
-        if text_receiver == "single_line" or kind == "browser" and text_receiver != "multiline":
-            limitations.append("literal_tab_unsupported")
-        if text_receiver == "single_line":
-            limitations.append("multiline_text_unsupported")
+            limitations.append(TEXT_RECEIVER_UNPROVED)
     if "select_window" in actions:
         effects.append("program-window-focus")
     if clipboard_ready:
@@ -1099,7 +1132,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     limitations.extend("moving_place:" + ",".join(map(str, place)) for place in meta.get("moving", ()))
     frame_view = {"id": meta["frame_id"], "sequence": meta["sequence"], "generation": meta["sequence"],
                   "geometry_epoch": meta["geometry_epoch"], "width": meta["width"], "height": meta["height"],
-                  "sha256": meta["sha256"], "coordinate_space": "guest" if kind == "vm" else "surface"}
+                  "sha256": meta["sha256"], "coordinate_space": "surface"}
     if place := meta.get("screen"):
         # Every box and point stays in the pixels of the picture.
         frame_view["placement"] = "at {},{} on a {}x{} screen".format(*place)
@@ -1107,7 +1140,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         "schema": SCHEMA, "session_id": context["session_id"], "observation_id": identity, "context": context,
         # The frame digest is SHA-256 of packed RGB24. The PNG and inventory have separate digests.
         "frame": frame_view,
-        "surface": {"kind": kind, "mode": {"browser": "private_profile", "vm": "guest_viewer"}.get(kind, "owned"),
+        "surface": {"kind": kind, "mode": "private_profile" if kind == "browser" else "owned",
                     "window_id": str(meta["xid"]), "modal": modal},
         "capabilities": {"image": "sha256" in image, "ocr": "ocr" in include and ocr["status"] == "available",
                          "cdp": structure["source"] == "cdp" or any(t["source"] == "cdp" for t in inventory),

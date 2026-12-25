@@ -10,9 +10,9 @@ When installing as an AI agent, register the printed entry with the client, veri
 
 Add `--uninstall` after `sh "$quick"` to remove the only installed tag, or add `--uninstall --tag TAG` to select one. Remove the `standpoint` entry from your MCP client and reload it. [Published tags](https://github.com/oguirado/Standpoint/releases)
 
-New installs use the shared `standpoint/home/config` directory beside the versions. A rerun keeps the installed entry's config home. Uninstall preserves the shared directory and stops if the selected tag still contains browser profiles. To migrate them, close Standpoint sessions and Chrome, then move each named profile from the old entry's `XDG_CONFIG_HOME/standpoint/browser-profiles` (or `HOME/.config/standpoint/browser-profiles`) into the same subdirectory of the shared config home. Keep both profiles if their names collide until you decide which to use. To discard profiles still inside the tag, add `--delete-profiles` to uninstall.
+New installs use the shared `standpoint/home/config` directory beside the versions. A rerun keeps the installed entry's config home. Uninstall preserves the shared directory and stops if a kept session of the selected tag still runs, which it names, or if the tag still contains browser profiles. To migrate them, close Standpoint sessions and Chrome, then move each named profile from the old entry's `XDG_CONFIG_HOME/standpoint/browser-profiles` (or `HOME/.config/standpoint/browser-profiles`) into the same subdirectory of the shared config home. Keep both profiles if their names collide until you decide which to use. To discard profiles still inside the tag, add `--delete-profiles` to uninstall.
 
-Standpoint accepts a group-writable ancestor only for an exclusive local user group. Both `passwd` and `group` in `/etc/nsswitch.conf` must enumerate local accounts using `files`, `compat` or `systemd`. If Standpoint reports an untrusted ancestor, follow its directory and `chmod` remedy.
+Standpoint accepts a group-writable ancestor only for an exclusive local user group. In `/etc/nsswitch.conf`, `passwd` and `group`, and `passwd_compat`, `group_compat` and `initgroups` when present, must use only `files`, `compat` or `systemd`. With `compat`, `/etc/passwd` and `/etc/group` must have no line that begins with `+`. If Standpoint reports an untrusted ancestor, follow its directory and `chmod` remedy.
 
 - **MCP JSON file.** Merge `mcpServers.standpoint` into your client's existing `mcpServers` object and keep the other entries.
 - **Claude Code.** Use `claude mcp add --transport stdio` to register the command below and check it with `claude mcp list`. [Claude Code MCP docs](https://code.claude.com/docs/en/mcp)
@@ -48,6 +48,27 @@ Install Standpoint on each machine with the [README command](../README.md#quick-
 
 `-Y` enables trusted X11 forwarding so the windows from all machines appear on your desktop and share its viewer numbering. Use an SSH key that works without a password prompt, with the key already unlocked if you use an agent. The remote machine can be headless. Sign in to sites once on each machine using its persistent Browser profile. In Codex, set `supports_parallel_tool_calls = true` for each entry to let calls run together.
 
+For several screens of one machine in one conversation, add `"--batch"` after `"mcp"` in the entry and give the AI [this page](BOARD_AGENT.md).
+
+## A computer of its own for an agent
+
+Give an agent a whole machine and it works there without touching yours. Any machine with Linux and ssh will do, such as a virtual machine, a spare computer or a rented server. It needs no desktop running.
+
+1. Install Standpoint in the machine with the [README command](../README.md#quick-start), and add Chrome and the programs the job needs.
+2. Register the machine in your MCP client under a name of its own.
+
+   ```json
+   {"mcpServers": {"ada": {"command": "ssh", "args": ["-Y", "MACHINE", ".local/bin/standpoint", "mcp"]}}}
+   ```
+
+   Write `standpoint` instead when `ssh MACHINE which standpoint` finds it. Leave `-Y` out if nobody needs to see the windows, and add `"--viewer", "none"` at the end.
+3. Sign in once. Ask the agent to open the site with a [persistent profile](RUNBOOK.md#keep-sign-ins-in-a-persistent-profile). Its window appears on your desktop. Press **Take control**, sign in, press **Return to AI** and leave. Later sessions with the same profile name find the sign-in.
+4. Take a snapshot of the machine before a job, with the program that runs it. Going back to it undoes files, programs and sign-ins. It cannot undo what was already sent, bought or published.
+
+A snapshot with sign-ins is as secret as a password. Whoever starts a copy of it is signed in as you. Keep it where you would keep a password, and end those sessions on the sites if a copy gets out.
+
+[Work in the machine, or in one where nothing can be installed](RUNBOOK.md#a-computer-of-its-own-for-an-agent)
+
 ## Build from source or install from verified assets
 
 Use an owned scratch file, private server environment and fresh browser profile. Access to an account profile requires explicit consent.
@@ -62,7 +83,7 @@ Use an owned scratch file, private server environment and fresh browser profile.
 **Needed for specific features**
 
 - Reading text in pictures and labeling visual marks uses Tesseract. On Ubuntu, use `apt install tesseract-ocr tesseract-ocr-eng` for English. Install the matching `tesseract-ocr-<language>` package for each additional language you request.
-- The managed private viewer uses Openbox, xdotool and xmessage. On Ubuntu the packages are `openbox`, `xdotool` and `x11-utils`. The current prepared graphical VM route uses Xvfb and a private D-Bus session.
+- The managed private viewer uses Openbox, xdotool and xmessage. On Ubuntu the packages are `openbox`, `xdotool` and `x11-utils`.
 - Browser sessions use packaged Google Chrome (`google-chrome-stable` where available). Program sessions can open the installed application directly.
 
 Run `standpoint doctor` to see which checked capabilities are unavailable and their Ubuntu package hints.
@@ -112,7 +133,7 @@ Source builds need supported CPython headers, the locked Rust workspace and its 
 For a [published release](https://github.com/oguirado/Standpoint/releases), verify the assets before bootstrapping.
 
 - `aarch64` uses `git verify-tag "$TAG"` with the maintainer's trusted key and `sha256sum --check --strict SHA256SUMS` in the asset directory.
-- `x86_64` on Ubuntu 24.04 with CPython 3.12 uses `gh attestation verify SHA256SUMS-x86_64 --repo oguirado/Standpoint --signer-workflow oguirado/Standpoint/.github/workflows/release-x86_64.yml --source-digest "$REV"` and `sha256sum --check --strict SHA256SUMS-x86_64`. A patched Ubuntu system CPython can use the prebuilt assets when its dpkg checksum, mode, ABI and pinned dependency wheels match. Check `provenance.interpreter: distro_patch` and both interpreter digests.
+- `x86_64` on Ubuntu 24.04 with CPython 3.12 uses `gh attestation verify SHA256SUMS-x86_64 --repo oguirado/Standpoint --signer-workflow oguirado/Standpoint/.github/workflows/release-x86_64.yml --source-digest "$REV"` and `sha256sum --check --strict SHA256SUMS-x86_64`.
 
 Set `TAG` to the verified release tag and `REV` to its full commit. Verify that the checked-out or extracted installer source matches `REV`. Set `MANIFEST_SHA256` and `INSTALLER_SHA256` from trusted verified checksums for `runtime-manifest.json` and `standpoint-install`, or their published `-x86_64` names. Match the offline wheels and Python to the manifest. Set `RELEASE` to the local asset directory. When staging the x86_64 release, use the local names `runtime-manifest.json`, `standpoint-install` and `standpoint-viewer` and preserve verified modes.
 
@@ -147,6 +168,10 @@ Bootstrap runs its gedit probe from a short private directory in `/tmp`. The cli
 
 The README installer checks the printed MCP entry's session directory, including on reinstall. The runs directory must be owned by the current user with mode `0700`. A group-writable ancestor such as `~/.local` is accepted when it belongs to the current user, its group is their same-name primary group with no other members, and the directory has no extended access ACL. If the check reports an untrusted ancestor, use the command it prints, for example `chmod g-w ~/.local`, then rerun the installer. The check leaves permissions unchanged.
 
+At startup, `mcp`, `control` and `doctor` check the requested `--runs` directory or `STANDPOINT_RUNS` and its parents. If the directory is missing or fails the checks, Standpoint uses its private default under the user's runtime directory. `doctor` reports both paths and the reason in `runs_notice`. The first reply of `control` and the first tool reply of `mcp` have them in `result.runs_notice`, and `mcp` also puts them before its `instructions`. The same checks apply to the default. Plans and individual actions use the selected folder.
+
+To leave a Program or Browser running through an SSH disconnect or client restart, [open it with a session name](RUNBOOK.md#keep-a-session-across-connections). Run `standpoint sessions` on the machine that owns it.
+
 ## Native install
 
 To install manually, prepare a verified release using the build and manifest checks under [Locked offline wheel install](#locked-offline-wheel-install), or use a supplied release with both digests from its release owner. Set `INSTALLER` and `MANIFEST` to the release's `standpoint-install` and `runtime-manifest.json`.
@@ -166,22 +191,18 @@ Use a private prefix. Expect install and verify to report the same revision, gen
 
 ### Supported CPython
 
-Release wheels built from this revision use CPython's stable ABI. One `cp312-abi3-linux_<arch>` wheel carries `standpoint/_native.abi3.so`, and CPython 3.12, 3.13 and 3.14 can import it on the matching architecture. The release manifest records `abi.tag` `cp312-abi3-linux_<arch>`, `abi.soabi` `abi3` and `abi.ext_suffix` `.abi3.so`. Releases published before this change, including `0.0.23` (`cp312-cp312-linux_x86_64` and `cp312-cp312-linux_aarch64`), target exactly CPython 3.12. On a host without CPython 3.12, use one of these options for those releases:
-
-- Use an Ubuntu 24.04 host or container with its system CPython 3.12.
-- Build a private CPython 3.12 without `sudo` and pass its absolute path as `--python`, then build the release locally with that interpreter as described under [Locked offline wheel install](#locked-offline-wheel-install) so the manifest pins it.
+Release wheels built from this revision use CPython's stable ABI. One `cp312-abi3-linux_<arch>` wheel carries `standpoint/_native.abi3.so`, and CPython 3.12, 3.13 and 3.14 can import it on the matching architecture. The release manifest records `abi.tag` `cp312-abi3-linux_<arch>`, `abi.soabi` `abi3` and `abi.ext_suffix` `.abi3.so`.
 
 `install.sh native` and `install.sh bootstrap` admit the same interpreters:
 
 - The pinned interpreter row always qualifies.
 - A pinned row whose size contradicts its sha256 admits no interpreter.
 - For an abi3 release, any other interpreter row qualifies when root or the installing user owns the CPython without setuid, setgid or group/other write, and its own tag is `cp3XY-cp3XY-linux_<arch>` with `3.XY` at or above the wheel minimum. This includes the pinned bytes under another mode, such as an owner-only `0700` copy. Free-threaded and other ABI-flagged builds do not qualify. The installer moves the release members into that interpreter's venv `platlib`, for example `lib/python3.14/site-packages`, and keeps the supplied manifest and its digest. `venv --copies` gives every copied interpreter in `app/bin` mode `0755`, so install and verify expect the admitted bytes at that mode. When that installed copy differs from the pin, install and verify report `"interpreter": "abi3"` instead of `"pinned"`, and bootstrap records `provenance.interpreter: abi3` with `local_interpreter_sha256` on both `x86_64` and `aarch64`. Verify reconstructs the venv the interpreter itself creates, including the CPython 3.13+ `.gitignore`, prompt and `include` layout and the CPython 3.14 UTF-8 interpreter alias. For a manifest with `dependencies_by_python`, CPython 3.12 selects the original `dependencies` and later versions select their pinned rows by interpreter tag. A manifest created before those rows were added can still be pinned for a different interpreter through `install/linux/wheel_backend.py` with the target CPython and its offline wheelhouse.
-- For a legacy `cp312-cp312-linux_x86_64` release, `/usr/bin/python3.12` may differ from the pinned digest when `/usr/bin/python3` selects it, it is root-owned without setuid, setgid or group/other write, its mode matches the pin, its bytes match the dpkg md5sum of the installed Ubuntu `python3.12-minimal:amd64` package and its ABI matches `abi.tag`. Install and verify then report `"interpreter": "distro_patch"`, keep the supplied manifest and its digest, and verify re-proves the package identity. Any other legacy interpreter must match the pin exactly.
 
 `standpoint-install` refuses any other interpreter before installation with a named reason:
 
-- `python_abi_mismatch: wheel cp312-abi3 needs CPython 3.12 or later, found cp311 (PATH)` names a CPython older than an abi3 wheel minimum. For a legacy release, `python_abi_mismatch: wheel cp312, found cp314 (PATH)` names a different CPython version. Pass a CPython for the wheel tag.
-- `python_identity_mismatch` gives the path, the expected and found sha256 digests, sizes and modes, and the attribute that kept the interpreter from qualifying, such as group write on an interpreter offered for an abi3 release. Pass the pinned interpreter, an interpreter that only root or you can write, or, for a legacy release on Ubuntu 24.04 `x86_64`, the dpkg-verified `/usr/bin/python3.12`.
+- `python_abi_mismatch: wheel cp312-abi3 needs CPython 3.12 or later, found cp311 (PATH)` names a CPython older than an abi3 wheel minimum. Pass a CPython for the wheel tag.
+- `python_identity_mismatch` gives the path, the expected and found sha256 digests, sizes and modes, and the attribute that kept the interpreter from qualifying, such as group write on an interpreter offered for an abi3 release. Pass the pinned interpreter or an interpreter that only root or you can write.
 - `wrong_python_abi` means an admitted interpreter reports a different ABI than the manifest, or ABI flags or another platform for an abi3 wheel. It reports the observed tag and SOABI.
 
 Every detail names the required tag. `install.sh bootstrap` keeps its own early checks and messages. For an abi3 release it refuses a contradicting pin or a writable interpreter with `artifact_drift: python` and an older, flagged or foreign CPython with `python_abi_mismatch` or `wrong_python_abi` on both architectures.
@@ -190,11 +211,8 @@ Published manifests without a dependency matrix require CPython 3.12. The quick 
 
 | Environment and CPython | Install route | Standpoint build and dependency wheels | Measured stage |
 |---|---|---|---|
-| Ubuntu 26.04.1 x86_64 host, 3.12.16 | Published release installer | Public v0.0.40 with pinned NumPy 2.2.6 and Pillow 11.3.0 | Installed, passed the probes and cleaned up [CITED]. |
-| Ubuntu 26.04.1 x86_64 host, 3.14.4 | Published release installer | Public v0.0.40 abi3 wheel with NumPy and Pillow pins for CPython 3.12 | Install returned `artifact_drift` on the dependency wheels [CITED]. |
 | Ubuntu 26.04.1 x86_64 host, 3.12.16 | Native matrix installer | PYVER1 candidate for v0.0.41 with NumPy 2.2.6 and Pillow 11.3.0 | Installed, opened a private GTK Program, delivered an MCP click and closed with owned objects absent [CITED]. |
 | Ubuntu 26.04.1 x86_64 host, 3.14.4 | Public install guide | Published v0.0.41 with NumPy 2.3.2 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 27 s [CITED]. An outside user also confirmed the CPython 3.14.4 path on a GitHub-hosted runner. [Runner result](https://github.com/beingDurgesh/Standpoint/actions/runs/51251977786) |
-| Ubuntu 26.04.1 x86_64 host, 3.12.16 | Public install guide | Published v0.0.41 with NumPy 2.2.6 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 22 s [CITED]. |
 | Ubuntu 26.04.1 x86_64 host, 3.14.4 | Public install guide | Published v0.0.42 with NumPy 2.3.2 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 26 s [CITED]. |
 | Ubuntu 26.04.1 x86_64 host, 3.12.16 | Public install guide | Published v0.0.42 with NumPy 2.2.6 and Pillow 11.3.0 | Installed, saved a file through MCP and cleaned up in 20 s [CITED]. |
 | Ubuntu 26.04 GNOME desktop, CPython version unrecorded | Desktop session trial | v0.0.44 development cut `b2a13cc` | A person took and returned control in Chrome, LibreOffice Calc and GIMP. The sessions continued in all 10 trials and left nothing behind on close [CITED]. |
@@ -265,7 +283,6 @@ jq -er --arg python "$PYTHON_TAG" '
   --no-index --no-cache-dir --no-compile --no-deps "$WHEEL"
 "$PIP_PYTHON" -IB -m pip --isolated check
 SP=("$PIP_PYTHON" -IB -m standpoint)
-HOST_BIN="$PIP_APP/bin/standpoint-host"
 ```
 
 Require an `OK` wheel checksum and `No broken requirements found.`
@@ -374,7 +391,7 @@ Numbered `choices` offer no protection, and `submits: true` is the only flag tha
 
 Standpoint starts what you can start yourself: a binary, a script with any interpreter, a wrapper that starts something else, or a file in `/opt`, in your home or in a build folder. `standpoint_launch_list` with `kind: "program"` offers what is on the search path. Open an entry with `standpoint_session_open` and the Program argv, such as `["gnome-terminal"]`, `["soffice", "--writer"]` or `["/opt/tool/start.sh", "--new"]`. A name is looked up in `PATH`, then in the usual folders of a login, `~/.local/bin` and `~/bin`. A path must be absolute.
 
-The file starts as it is, with its arguments, on the private display, bus and home of the session. So a program shows its first-start dialogs, because its private home is new. Standpoint adds no argument of its own. LibreOffice 24.2 can crash by itself after such a start and then shows "Document Recovery". Pass `--nologo` to start it without its logo and its tip. A program that the desktop starts through a user service, such as a snap package like Ubuntu's Firefox, is refused with its reason in `child_stderr_tail`: use Google Chrome as a Browser session, or the program's own package. Every process that it starts belongs to the session, also after the launcher has ended. The main window is the first ready window that one of these processes shows. A program that hands over to an application on the session bus finds only the private bus. A set-user-ID file runs without the rights of its owner.
+The file starts as it is, with its arguments, on the private display, bus and home of the session. So a program shows its first-start dialogs, because its private home is new. At the beginning of an item of `argv` and of `cwd`, `~/` is the home of the account that runs the server. Give it a working folder with `cwd`, variables with `env` and a home that stays with `home`, as in `{"kind":"program","argv":["code","."],"cwd":"/home/me/game","home":"game"}`. The person's own home and `sudo` need `--allow home,sudo` in the client entry. [Choose the environment of a program](RUNBOOK.md#choose-the-environment-of-a-program) Standpoint adds no argument of its own. LibreOffice 24.2 can crash by itself after such a start and then shows "Document Recovery". Pass `--nologo` to start it without its logo and its tip. A program that the desktop starts through a user service, such as a snap package like Ubuntu's Firefox, is refused with its reason in `child_stderr_tail`: use Google Chrome as a Browser session, or the program's own package. Every process that it starts belongs to the session, also after the launcher has ended. The main window is the first ready window that one of these processes shows. A program that hands over to an application on the session bus finds only the private bus. A set-user-ID file runs without the rights of its owner unless the launch asks for `privileges`.
 
 The launch receipt records what ran and decides nothing. `program_launcher.image.program` has the `entry` that was started, its `sha256` (recorded for readable scripts up to 64 KiB, otherwise `null`) and its `interpreter`. `program_launcher.processes` lists the processes from the window up to the launcher, and `program_image` names the file of the process that owns the window. A file that was replaced since its name was resolved is refused with `executable_replaced`. `program_launcher.file_unchanged` is `false` when it was replaced after that.
 
@@ -382,31 +399,18 @@ A program that does not open answers with the reason:
 
 | `error_detail.reason` | Meaning |
 |---|---|
-| `program_not_found` | No file has this name or path. |
+| `program_not_found` | No file has this name or path. Write `~/` and the path below it for a program in this account's home, or take a name from `standpoint_launch_list`. |
 | `program_not_executable` | The file cannot run. `child_stderr_tail` has the reason of the system. |
 | `launcher_exited` | The program ended without a window. `exit_status` is its exit code, or the negative signal number. `child_stderr_tail` has the last lines that it wrote. |
-| `window_unproved` | The program still runs, or left a process behind, and no window came up in time. |
+| `window_unproved` | The program still runs, or left a process behind, and no window came up within 109.75 seconds. |
+| `cwd_unavailable` | The working folder does not exist or this account cannot enter it. |
+| `home_not_allowed`, `sudo_not_allowed` | The person has not allowed it on this server. `next_action` says how. |
 
 Observe the window and use its advertised actions. Close with the latest context and require `CLOSED`, which proves that no process of the session is left.
 
 Before saying a visual task is done, use `standpoint_observe` with `area` to inspect the result up close.
 
 The external `x86_64` audit read the expected GNOME Terminal output while the action returned `UNPROVED`. Independent installed verification of Terminal action settlement and LibreOffice Writer readback remains open. Check both the readback and the verification result for your run. [Audit #26](https://github.com/oguirado/Standpoint/issues/26)
-
-## Open a prepared VM over headless serial
-
-Supply a compatible hypervisor, kernel and initramfs. The guest must implement `standpoint-line/v1`, including the `SP-READY` handshake and nonce-bound input acknowledgements. This channel has fixture/test evidence. Installed qualification requires independently provisioned guest assets.
-
-Controlled MCP fixtures cover both native QEMU profiles, serial replay and poweroff. They exercise a clean, reaped exit and stuck or nonzero exits that return `INPUT_UNCERTAIN`. Firecracker fixtures cover registration, missing-KVM refusal and cleanup. The earlier external `x86_64` audit used an adapted QEMU TCG route and reported `INPUT_UNCERTAIN` on Ctrl+D. It skipped Firecracker because KVM was unavailable. Independent installed qualification remains open for native `x86_64` QEMU serial and Firecracker. [#21](https://github.com/oguirado/Standpoint/issues/21)
-
-Place an owner-private `standpoint.prepared-vm/v1` record under `$XDG_CONFIG_HOME/standpoint/vms`. Set `console` to `{"kind":"serial","protocol":"standpoint-line/v1"}` and use `readiness.kind: "serial_prompt"` with a positive `timeout_ms`. Use a supervised launch and pin the executable and each asset with its SHA-256 digest. Compute the record's `digest` with `standpoint.prepared_vm.record_digest`. Omit the viewer.
-
-- For QEMU, supply an absolute `qemu-system-x86_64` or `qemu-system-aarch64` executable followed by `-accel` with `kvm` or `tcg`, then the `-kernel` and `-initrd` pairs with absolute asset paths. Standpoint selects `q35` with `ttyS0` for `x86_64` and `virt` with `ttyAMA0` for `aarch64`. Use `kvm` when the host and guest support it and the process can access `/dev/kvm`.
-- For Firecracker, set `launch.backend: "firecracker"`, pass only the absolute executable in `launch.argv`, and set the absolute `launch.kernel` and `launch.initrd` paths. The host needs accessible KVM. Optional read-only drive images need matching asset pins. Optional TAP interfaces must already be configured on the host.
-
-Call `standpoint_launch_list` with `kind: "vm"` and choose a candidate with `console_kind: "serial"`. Open with `launch.kind: "vm"`, its `preparation_id` and its revision as a string. Read the bounded `text_screen` and the advertised `serial_grammar` limitation. Use the current context for `type` and `key` actions. Verify command effects and read the guest output from a fresh observation.
-
-At an empty prompt, Ctrl+D requests poweroff. A clean, reaped launcher yields `SETTLED` with a verified `guest-serial-poweroff` effect. The session then lists as `HOLD` until close. If delivery returns `INPUT_UNCERTAIN`, check guest liveness independently. Close with the latest lease context and check for `CLOSED` and proved removal.
 
 ## Run the broader installed smoke
 

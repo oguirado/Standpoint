@@ -8,15 +8,8 @@ use standpoint_engine::{
     environment, frame,
     ipc::{self, Credit, Received},
     vision::{BoxPx, OcrBudget, Raster, VisualMarks},
-    vm::endpoint,
 };
-use std::{
-    ffi::c_int,
-    path::PathBuf,
-    sync::{Arc, OnceLock},
-    thread,
-    time::Instant,
-};
+use std::{ffi::c_int, path::PathBuf, sync::OnceLock, thread, time::Instant};
 
 pyo3::create_exception!(_native, HostError, PyValueError);
 
@@ -83,89 +76,6 @@ impl RunCall {
 
     fn disconnect(&self, py: Python<'_>) {
         py.detach(|| self.call.disconnect())
-    }
-}
-
-/// No file descriptor crosses this boundary. In particular a Python
-/// observation cannot read the PTY or mint a new native context itself.
-#[pyclass(frozen, module = "standpoint._native")]
-struct SerialSession(Arc<ipc::SerialSession>);
-
-#[pymethods]
-impl SerialSession {
-    #[new]
-    fn new(
-        py: Python<'_>,
-        home: PathBuf,
-        id: &str,
-        revision: u64,
-        pin: &str,
-        ingress_ns: u64,
-    ) -> PyResult<Self> {
-        let owner = py
-            .detach(|| ipc::SerialSession::reserve(&home, id, revision, pin, ingress_ns))
-            .map_err(error)?;
-        Ok(Self(Arc::new(owner)))
-    }
-
-    fn start(&self, py: Python<'_>) -> PyResult<String> {
-        py.detach(|| self.0.start())
-            .map(|v| v.to_string())
-            .map_err(error)
-    }
-
-    fn bind(&self, py: Python<'_>, directory: PathBuf) -> PyResult<String> {
-        py.detach(|| self.0.bind(&directory))
-            .map(|v| v.to_string())
-            .map_err(error)
-    }
-
-    fn status(&self, py: Python<'_>, generation: &str) -> PyResult<u64> {
-        py.detach(|| self.0.status(generation)).map_err(error)
-    }
-
-    fn snapshot(&self, py: Python<'_>) -> PyResult<String> {
-        py.detach(|| self.0.snapshot())
-            .map(|v| v.to_string())
-            .map_err(error)
-    }
-
-    fn cancel(&self, py: Python<'_>, context: &str) -> PyResult<()> {
-        py.detach(|| self.0.retire(context)).map_err(error)
-    }
-
-    #[pyo3(signature = (generation, body, *, ingress_ns))]
-    fn negotiate_run(
-        &self,
-        py: Python<'_>,
-        generation: &str,
-        body: &str,
-        ingress_ns: u64,
-    ) -> PyResult<RunCall> {
-        let call = py
-            .detach(|| self.0.negotiate(generation, body.as_bytes(), ingress_ns))
-            .map_err(error)?;
-        Ok(RunCall {
-            call,
-            measurements: OnceLock::new(),
-            fresh_graphical: OnceLock::new(),
-        })
-    }
-
-    fn effect(&self, py: Python<'_>) -> PyResult<String> {
-        py.detach(|| self.0.effect())
-            .map(|v| v.to_string())
-            .map_err(error)
-    }
-
-    fn stop(&self, py: Python<'_>) {
-        py.detach(|| self.0.stop())
-    }
-
-    fn close(&self, py: Python<'_>) -> PyResult<String> {
-        py.detach(|| self.0.close())
-            .map(|v| v.to_string())
-            .map_err(error)
     }
 }
 
@@ -484,19 +394,6 @@ struct Session {
 }
 
 impl Client {
-    fn endpoint_request(
-        &self,
-        py: Python<'_>,
-        host: String,
-        command: endpoint::Operation,
-    ) -> PyResult<Received> {
-        let pin = self
-            .pin
-            .ok_or_else(|| error(Fault::refuse("peer_pin_required")))?;
-        py.detach(|| ipc::endpoint_call(&self.socket, pin, &endpoint::Request { host, command }))
-            .map_err(error)
-    }
-
     fn bind(&self, py: Python<'_>, op: Operation) -> PyResult<Session> {
         let r = py
             .detach(|| ipc::call_pinned(&self.socket, op, self.pin))
@@ -524,72 +421,6 @@ impl Client {
             }),
         }
     }
-    #[staticmethod]
-    fn connect_endpoint(py: Python<'_>, socket: PathBuf) -> PyResult<Self> {
-        let pin = py.detach(|| ipc::pin_peer(&socket)).map_err(error)?;
-        Ok(Self {
-            socket,
-            pin: Some(pin),
-        })
-    }
-
-    fn endpoint(
-        &self,
-        py: Python<'_>,
-        host: String,
-        command: &Bound<'_, PyAny>,
-    ) -> PyResult<String> {
-        let command = decoded(pythonize::depythonize(command), "invalid_endpoint_request")?;
-        Ok(self.endpoint_request(py, host, command)?.result.to_string())
-    }
-
-    fn endpoint_frame(
-        &self,
-        py: Python<'_>,
-        host: String,
-        selector: &Bound<'_, PyAny>,
-        session: String,
-    ) -> PyResult<Frame> {
-        Frame::from_received(self.endpoint_request(
-            py,
-            host,
-            endpoint::Operation::Observe {
-                selector: decoded(pythonize::depythonize(selector), "invalid_endpoint_request")?,
-                session,
-            },
-        )?)
-    }
-
-    fn endpoint_proposal(
-        &self,
-        py: Python<'_>,
-        host: String,
-        selector: &Bound<'_, PyAny>,
-        session: &str,
-        body: &str,
-        rejoin: bool,
-    ) -> PyResult<String> {
-        let proposal = standpoint_engine::action::Proposal::decode(body).map_err(error)?;
-        if proposal.session != session {
-            return Err(error(Fault::refuse("foreign_endpoint_binding")));
-        }
-        Ok(self
-            .endpoint_request(
-                py,
-                host,
-                endpoint::Operation::Submit {
-                    selector: decoded(
-                        pythonize::depythonize(selector),
-                        "invalid_endpoint_request",
-                    )?,
-                    proposal,
-                    rejoin,
-                },
-            )?
-            .result
-            .to_string())
-    }
-
     fn verify_peer(&self, py: Python<'_>) -> PyResult<String> {
         py.detach(|| ipc::identify(&self.socket, self.pin))
             .map_err(error)
@@ -862,10 +693,14 @@ impl Session {
     }
     /// `deadline_ns` is the parent's absolute `CLOCK_MONOTONIC` deadline. The
     /// capture refuses once it is spent and otherwise ends with it.
-    #[pyo3(signature = (*, deadline_ns=None))]
-    fn capture(&self, py: Python<'_>, deadline_ns: Option<u64>) -> PyResult<Frame> {
-        let op = Operation::Capture {
-            session: self.id.clone(),
+    /// Without `names`, a Program's accessibility tree waits for `program_editable`.
+    #[pyo3(signature = (*, deadline_ns=None, names=true))]
+    fn capture(&self, py: Python<'_>, deadline_ns: Option<u64>, names: bool) -> PyResult<Frame> {
+        let session = self.id.clone();
+        let op = if names {
+            Operation::Capture { session }
+        } else {
+            Operation::CapturePicture { session }
         };
         let r = match deadline_ns {
             None => self.request(py, op)?,
@@ -1099,7 +934,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_class::<Client>()?;
     m.add_class::<RunCall>()?;
-    m.add_class::<SerialSession>()?;
     m.add_class::<ProposalCall>()?;
     m.add_class::<NativeBudget>()?;
     m.add_class::<Session>()?;

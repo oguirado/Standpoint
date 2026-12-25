@@ -14,14 +14,40 @@
       "items": {"type": "string", "minLength": 0, "maxLength": 8192, "pattern": "^[^\\u0000]*(?![\\s\\S])"},
       "minItems": 1,
       "maxItems": 128,
-      "prefixItems": [{"$ref": "#/$defs/Executable"}],
-      "description": "The combined UTF-8 argument lengths including one separator per argument must not exceed 8192 bytes. In a gedit launch with a single absolute document path, its basename must use 1 to 255 UTF-8 bytes, with no slash, control character, leading dot or hyphen, or whitespace at either end."
+      "prefixItems": [{"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^(?:~?/[^\\u0000]+|[A-Za-z0-9_.+-]+)(?![\\s\\S])"}],
+      "description": "~/ at the beginning of an argument is the home of the account that runs the server. The combined UTF-8 argument lengths including one separator per argument must not exceed 8192 bytes. In a gedit launch with a single absolute document path, its basename must use 1 to 255 UTF-8 bytes, with no slash, control character, leading dot or hyphen, or whitespace at either end."
+    },
+    "Variables": {
+      "type": "object",
+      "maxProperties": 128,
+      "additionalProperties": {"oneOf": [
+        {"type": "string", "minLength": 0, "maxLength": 32768, "pattern": "^[^\\u0000]*(?![\\s\\S])"},
+        {"type": "null"}
+      ]},
+      "description": "Environment variables to add. null takes one away. The language, time zone and proxy of the person pass on by themselves, except into a persistent browser profile."
     },
     "Program": {
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "argv"],
-      "properties": {"kind": {"const": "program"}, "argv": {"$ref": "#/$defs/Argv"}}
+      "properties": {
+        "kind": {"const": "program"},
+        "argv": {"$ref": "#/$defs/Argv"},
+        "cwd": {
+          "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^~?/[^\\u0000]*(?![\\s\\S])",
+          "description": "Working folder. A folder of the session unless named."
+        },
+        "env": {"$ref": "#/$defs/Variables"},
+        "home": {
+          "type": "string", "minLength": 1, "maxLength": 64,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*(?![\\s\\S])",
+          "description": "new: an empty home that goes with the session (default). mine: the home, PATH and variables of the person, once they start the server with --allow home. Any other name: a home of its own that stays for later sessions."
+        },
+        "privileges": {
+          "type": "boolean",
+          "description": "Let sudo work inside, once the person starts the server with --allow sudo."
+        }
+      }
     },
     "ProgramAccessibility": {
       "description": "Witnessed Program accessibility readiness, independent of editable focus and visual input.",
@@ -122,18 +148,9 @@
       "properties": {
         "kind": {"const": "browser"},
         "executable": {"$ref": "#/$defs/Executable"},
+        "env": {"$ref": "#/$defs/Variables"},
         "profile": {"oneOf": [{"$ref": "#/$defs/FreshProfile"}, {"$ref": "#/$defs/CloneProfile"}, {"$ref": "#/$defs/PersistentProfile"}]},
         "url": {"type": "string", "minLength": 1, "maxLength": 8192, "pattern": "^[^\\u0000]+(?![\\s\\S])"}
-      }
-    },
-    "PreparedVm": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["kind", "preparation_id", "revision"],
-      "properties": {
-        "kind": {"const": "vm"},
-        "preparation_id": {"type": "string", "minLength": 1, "maxLength": 256},
-        "revision": {"type": "string", "minLength": 1, "maxLength": 256}
       }
     },
     "Receiver": {
@@ -147,7 +164,7 @@
       }
     },
     "Launch": {
-      "oneOf": [{"$ref": "#/$defs/Program"}, {"$ref": "#/$defs/Browser"}, {"$ref": "#/$defs/PreparedVm"}, {"$ref": "#/$defs/Receiver"}]
+      "oneOf": [{"$ref": "#/$defs/Program"}, {"$ref": "#/$defs/Browser"}, {"$ref": "#/$defs/Receiver"}]
     }
   }
 }

@@ -1,27 +1,15 @@
 use crate::{
     Fault, Result,
-    action::{
-        Ledger,
-        run_journal::{RunAdmission as JournalAdmission, RunScope},
-    },
     authority::{
         Operation, Output, Service,
         run_executor::{Published, Report, RunJob},
-        serial_run_policy,
     },
     budget::{BudgetReport, Calibration, Kind, RequestBudget, WireBudget},
     environment::{temporary_overflow_uid, trusted_directory_owner_mode, untrusted_directory},
     frame::{self, Frame, MAX_BODY},
     require, run_protocol as run,
-    run_reactor::{
-        Control as RunControl, Input as RunInput, Owner, RunClock, Source, Stamp, StepExecutor,
-        StepWindow, Transport,
-    },
+    run_reactor::{Control as RunControl, Input as RunInput, Owner},
     token,
-    vm::{
-        endpoint as vm_endpoint,
-        run_serial::{Serial, SerialControl, Snapshot},
-    },
 };
 use nix::sys::socket::{UnixCredentials, getsockopt, sockopt::PeerCredentials};
 use rustix::{
@@ -32,7 +20,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsStr,
     fs,
     io::{ErrorKind, Read, Write},
     net::Shutdown,
@@ -50,7 +37,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HEADER: usize = 256 * 1024;
+/// Room for a plan of the largest size. It is a string in its request, where a quote that JSON had
+/// written with one backslash takes four bytes.
+const HEADER: usize = 2 * crate::run_protocol::MAX_REQUEST_BYTES + 128 * 1024;
+/// The longest header of an ordinary reply.
+const REPLY_HEADER: usize = 256 * 1024;
 fn request_kind(op: Option<&str>) -> Kind {
     match op {
         Some("open_owned_browser" | "open_program") => Kind::OwnedOpen,
@@ -106,19 +97,6 @@ fn connect_until(path: &Path, end: Instant) -> Result<UnixStream> {
             Err(error) => return Err(Fault::runtime(error)),
         }
     }
-}
-
-pub fn check_viewer_placement(
-    wayland: Option<&OsStr>,
-    display: Option<&str>,
-    xauthority: Option<&OsStr>,
-) -> Result<()> {
-    require(
-        wayland.is_none_or(OsStr::is_empty)
-            || (display.is_some_and(|d| crate::x11::local_display(d).is_ok())
-                && xauthority.is_some_and(|p| !p.is_empty())),
-        "wayland_unsupported",
-    )
 }
 
 pub(crate) fn endpoint(path: &Path) -> Result<&Path> {
@@ -321,8 +299,8 @@ struct Reply<T> {
 /// Bytes an ordinary reply header leaves for its result value.
 pub(crate) fn result_room() -> usize {
     let frame = encode_reply(&"0".repeat(48), Ok((Value::Null, vec![])), None)
-        .map_or(HEADER, |(header, _)| header.len());
-    HEADER.saturating_sub(frame) + "null".len()
+        .map_or(REPLY_HEADER, |(header, _)| header.len());
+    REPLY_HEADER.saturating_sub(frame) + "null".len()
 }
 fn encode_reply(
     id: &str,
@@ -342,7 +320,7 @@ fn encode_reply(
         native_timing,
     };
     let mut header = serde_json::to_vec(&envelope)?;
-    if header.len() > HEADER {
+    if header.len() > REPLY_HEADER {
         let frame_timing = envelope.native_timing.take();
         let result_timing = envelope
             .result
@@ -363,6 +341,7 @@ fn reply(s: &mut UnixStream, id: &str, result: Result<Output>, end: Instant) -> 
         .then(crate::authority::native_timing)
         .flatten();
     let (header, body) = encode_reply(id, result, native_timing)?;
+    require(header.len() <= REPLY_HEADER, "invalid_length")?;
     send_header(s, &header, &body, end)
 }
 fn receive(s: &mut UnixStream, id: &str, end: Instant, capture: Option<&str>) -> Result<Received> {
@@ -621,15 +600,15 @@ fn checked_call(
     }
     let expected = match &op {
         Operation::Capture { session }
-        | Operation::ViewCapture { session }
-        | Operation::CaptureGuest { session } => Some(session.as_str()),
+        | Operation::CapturePicture { session }
+        | Operation::ViewCapture { session } => Some(session.as_str()),
         _ => None,
     };
     wire_call(
         path,
         pin,
         request,
-        expected.map(|s| (s, matches!(op, Operation::CaptureGuest { .. }))),
+        expected,
         matches!(op, Operation::Propose { .. }),
         budget,
     )
@@ -660,33 +639,6 @@ fn peer_pin(socket: &UnixStream, metadata: &fs::Metadata) -> Result<PeerPin> {
     })
 }
 
-pub fn endpoint_call(
-    path: &Path,
-    pin: PeerPin,
-    request: &vm_endpoint::Request,
-) -> Result<Received> {
-    use vm_endpoint::Operation::*;
-    let capture = match &request.command {
-        Observe { session, .. } => Some((session.as_str(), true)),
-        _ => None,
-    };
-    let budget = request_budget(
-        if matches!(request.command, Detach { .. } | Retire { .. }) {
-            Kind::Teardown
-        } else {
-            Kind::Ordinary
-        },
-    );
-    wire_call(
-        path,
-        Some(pin),
-        json!({"op":"endpoint","args":request}),
-        capture,
-        matches!(request.command, Submit { rejoin: false, .. }),
-        Some(&budget),
-    )
-}
-
 fn put_budget(request: &mut Value, budget: &RequestBudget) -> Result<()> {
     if let Some(wire) = budget.wire() {
         request["budget"] = serde_json::to_value(wire)?;
@@ -698,7 +650,7 @@ fn wire_call(
     path: &Path,
     pin: Option<PeerPin>,
     request: Value,
-    capture: Option<(&str, bool)>,
+    capture: Option<&str>,
     proposing: bool,
     budget: Option<&RequestBudget>,
 ) -> Result<Received> {
@@ -718,24 +670,19 @@ fn wire_call(
         put_budget(&mut request, budget)?;
     }
     send(&mut s, &request, &[], end).map_err(|error| budget.annotate(error, "ipc_write"))?;
-    let mut received =
-        receive(&mut s, &id, end, capture.map(|(session, _)| session)).map_err(|e| {
-            let e = if e.detail == "deadline" {
-                budget.annotate(e, "ipc_read")
-            } else {
-                e
-            };
-            if proposing {
-                proposal_reply_error(e)
-            } else {
-                e
-            }
-        })?;
+    let mut received = receive(&mut s, &id, end, capture).map_err(|e| {
+        let e = if e.detail == "deadline" {
+            budget.annotate(e, "ipc_read")
+        } else {
+            e
+        };
+        if proposing {
+            proposal_reply_error(e)
+        } else {
+            e
+        }
+    })?;
     if let Some(frame) = &received.frame {
-        require(
-            frame.guest.is_some() == capture.is_some_and(|(_, guest)| guest),
-            "invalid_frame_source",
-        )?;
         received.credit = Some(Credit {
             channel: s,
             op: Operation::Release {
@@ -895,7 +842,7 @@ impl RunBinding {
     ) -> Option<Arc<RunFrame>> {
         let f: Frame = serde_json::from_value(output.0.clone()).ok()?;
         f.verify(session, output.1.len()).ok()?;
-        if f.host != self.host || f.guest.is_some() {
+        if f.host != self.host {
             return None;
         }
         // Same ceiling as observation_lifetime. The frame credit and grant
@@ -944,8 +891,7 @@ impl RunFrame {
 
     fn claim(&self, body: &[u8], binding: &str) -> Result<run::Claim> {
         require(
-            self.route != run::Route::Serial
-                && self.width > 0
+            self.width > 0
                 && self.height > 0
                 && self.control_epoch > 0
                 && self.sequence > 0
@@ -1015,15 +961,6 @@ fn run_budget(
 enum RunAdmission {
     Execute {
         frame: RunFrame,
-    },
-    // Only the local, pinned PTY owner can mint this admission. A GUI
-    // resident cannot supply one in a remote negotiation.
-    #[serde(skip_deserializing)]
-    Serial {
-        context: String,
-        generation: String,
-        epoch: u64,
-        sequence: u64,
     },
     // The journal validated every saved step identity before this read-only
     // snapshot. Pin its complete bytes, including timing, at negotiation.
@@ -1132,34 +1069,6 @@ impl RunReady {
                 .claim(body, &self.binding)
                 .map(RunProof::Live)
                 .map(Some),
-            RunAdmission::Serial {
-                context,
-                generation,
-                epoch,
-                sequence,
-            } => {
-                require(
-                    crate::native::digest_form(context, 48)
-                        && crate::native::digest_form(generation, 32)
-                        && *epoch > 0
-                        && *sequence > 0,
-                    "invalid_context",
-                )?;
-                let live = run::Observation {
-                    context,
-                    capabilities: &serial_run_policy(),
-                    route: run::Route::Serial,
-                    width: 0,
-                    height: 0,
-                    regions: &[],
-                };
-                let run::Admission::Execute { claim, .. } =
-                    run::admit(body, &self.binding, None, Some(&live))?
-                else {
-                    return Err(Fault::refuse("invalid_context"));
-                };
-                Ok(Some(RunProof::Live(claim)))
-            }
             RunAdmission::Rejoin {
                 plan_digest,
                 reply_sha256,
@@ -1202,10 +1111,7 @@ impl RunReady {
             "invalid_length",
         )?;
         let reply = match (&self.admission, claim) {
-            (
-                RunAdmission::Execute { .. } | RunAdmission::Serial { .. },
-                Some(RunProof::Live(claim)),
-            ) => {
+            (RunAdmission::Execute { .. }, Some(RunProof::Live(claim))) => {
                 require(claim.binding == self.binding, "wrong_binding")?;
                 run::Reply::decode(body, claim)?
             }
@@ -1230,19 +1136,6 @@ impl RunReady {
             _ => return Err(Fault::refuse("wrong_binding")),
         };
         require(reply.run_id == self.run_id, "wrong_run")?;
-        if let RunAdmission::Serial {
-            epoch, sequence, ..
-        } = self.admission
-        {
-            let mut cursor = (epoch, sequence);
-            for receipt in &reply.receipts {
-                require(
-                    (receipt.epoch[0], receipt.sequence[0]) == cursor,
-                    "receipt_mismatch",
-                )?;
-                cursor = (receipt.epoch[1], receipt.sequence[1]);
-            }
-        }
         Ok(reply)
     }
 }
@@ -1703,12 +1596,10 @@ impl PreparedRun {
         let end = budget.operation_deadline();
         let mut guard = queued_state(shared, end)?;
         if let Some(pending) = guard.1.opening.get(&offer.session).cloned() {
-            require(pending.selector.is_none(), "endpoint_scope_required")?;
             guard = await_open(shared, guard, &pending, stop, end)?;
         }
         require(!stop.load(Ordering::Acquire), "host_stopping")?;
         require(guard.0.incarnation == offer.host, "foreign_host")?;
-        require(!guard.1.managed(&offer.session), "endpoint_scope_required")?;
         let binding = guard.1.runs.get(&offer.session).cloned();
         require(
             binding
@@ -2069,19 +1960,7 @@ impl ProposalCall {
 
 /// Pinned, single-use attempt. Bind this object to the RPC before execute().
 /// A new negotiation (including ID-only rejoin) always gets a different ticket.
-pub struct RunCall(RunAttempt);
-
-enum RunAttempt {
-    Peer(Box<RunClient<UnixStream>>),
-    Serial(SerialCall),
-}
-
-struct SerialCall {
-    // Order Start and step handoffs against cancel/EOF. Never take the
-    // reactor lock under RunWake's internal latch.
-    pending: Mutex<Option<Box<SerialAttempt>>>,
-    wake: RunWake,
-}
+pub struct RunCall(RunClient<UnixStream>);
 
 struct RunClient<S> {
     id: String,
@@ -2136,40 +2015,19 @@ impl RunCall {
             body,
             budget,
         )?;
-        Ok(Self(RunAttempt::Peer(Box::new(call))))
-    }
-
-    fn interrupt(&self, command: RunCommand, reason: &'static str) {
-        match &self.0 {
-            RunAttempt::Peer(client) => client.interrupt(command, reason),
-            RunAttempt::Serial(call) => {
-                let _handoff = call.pending.lock().unwrap_or_else(PoisonError::into_inner);
-                call.wake.interrupt(command);
-            }
-        }
+        Ok(Self(call))
     }
 
     pub fn cancel(&self) {
-        self.interrupt(RunCommand::Cancel, "cancelled")
+        self.0.interrupt(RunCommand::Cancel, "cancelled")
     }
 
     pub fn disconnect(&self) {
-        self.interrupt(RunCommand::Disconnect, "disconnected")
+        self.0.interrupt(RunCommand::Disconnect, "disconnected")
     }
 
     pub fn execute(&self) -> Result<RunResult> {
-        match &self.0 {
-            RunAttempt::Peer(client) => client.execute(),
-            RunAttempt::Serial(call) => {
-                let attempt = call
-                    .pending
-                    .lock()
-                    .map_err(Fault::runtime)?
-                    .take()
-                    .ok_or_else(|| Fault::refuse("run_already_started"))?;
-                attempt.start(call)
-            }
-        }
+        self.0.execute()
     }
 }
 
@@ -2291,574 +2149,11 @@ impl<S: RunChannel> RunClient<S> {
     }
 }
 
-// The supervisor and serial resident share a process. Bind the attempt to
-// this exact resident (including PID birth), not a peer chosen by the caller.
-// The same Start boundary, interrupt latch and sealed reply apply locally.
-struct SerialAttempt {
-    owner: Arc<SerialSession>,
-    budget: RequestBudget,
-    body: Vec<u8>,
-    input: run::Request,
-    ready: RunReady,
-    claim: Option<RunProof>,
-    saved: Option<run::Reply>,
-}
-
-impl SerialAttempt {
-    fn start(self, call: &SerialCall) -> Result<RunResult> {
-        remaining(self.budget.operation_deadline())?;
-        require(
-            run_principal(&UnixCredentials::new())? == self.owner.principal,
-            "wrong_binding",
-        )?;
-        require(!self.owner.stopped.load(Ordering::Acquire), "host_stopping")?;
-        match call.wake.state().reason {
-            Some(RunCommand::Cancel) => return Err(Fault::refuse("cancelled")),
-            Some(RunCommand::Disconnect) => return Err(Fault::refuse("disconnected")),
-            _ => (),
-        }
-        let id = token()?;
-        let _timing = crate::authority::TimingRequest::start();
-        let reply = match self.saved {
-            // A journal hit is read-only. Its verification is the dispatch.
-            Some(reply) => Self::rejoin(
-                &self.ready,
-                self.claim.as_ref(),
-                reply,
-                self.budget.operation_deadline(),
-            )?,
-            None => crate::authority::timed("dispatch", || {
-                self.owner
-                    .execute(&self.body, &self.input, self.budget, call)
-            })
-            .map_err(terminal_error)?,
-        };
-        let report = Report {
-            fresh_execute: false,
-            reply,
-            fresh_graphical: false,
-            trace: vec![],
-            journal: vec![],
-            shadow: vec![],
-        };
-        let (seal, bytes) = RunSeal::seal(&id, &self.ready, &report).map_err(run_uncertain)?;
-        seal.open(&id, &self.ready, &bytes, self.claim.as_ref())
-            .map_err(run_uncertain)
-    }
-
-    // A fresh TimingRequest has no earlier span, so a saved reply that needs
-    // no work leaves nothing to seal: a coarse clock then refuses every valid
-    // read-only rejoin. Verify the reply inside the measured dispatch and
-    // repeat that read-only check until the clock has advanced across it.
-    fn rejoin(
-        ready: &RunReady,
-        claim: Option<&RunProof>,
-        reply: run::Reply,
-        end: Instant,
-    ) -> Result<run::Reply> {
-        loop {
-            crate::authority::timed("dispatch", || {
-                ready.verify_reply(&serde_json::to_vec(&reply)?, claim)
-            })
-            .map_err(terminal_error)?;
-            if crate::authority::native_timing().is_some() {
-                return Ok(reply);
-            }
-            remaining(end)?;
-            thread::sleep(Duration::from_micros(1));
-        }
-    }
-}
-
-/// The sole PTY reader lives here. No descriptor crosses the Python boundary.
-pub struct SerialSession {
-    principal: String,
-    host: String,
-    session: String,
-    opening: RequestBudget,
-    control: SerialControl,
-    stopped: AtomicBool,
-    state: Mutex<SerialState>,
-}
-
-struct SerialState {
-    console: Serial,
-    ledger: Option<Ledger>,
-    generation: Option<String>,
-    epoch: u64,
-    published: Option<(Snapshot, Instant)>,
-}
-
-fn serial_clock(parent: RequestBudget, cleanup: Duration) -> Result<RunClock> {
-    RunClock::new(
-        parent,
-        crate::budget::MAX_TIMEOUT_MS,
-        parent.operation_deadline(),
-        cleanup,
-        Duration::from_millis(50),
-    )
-}
-
-/// A read only bounds a window. It never authorizes input.
-fn serial_read_step(timeout_ms: u32) -> run::Step {
-    run::Step {
-        action: run::Action::Assert {},
-        target: None,
-        expect: None,
-        precondition: None,
-        wait_until: None,
-        independent: None,
-        timeout_ms,
-    }
-}
-
-/// An exclusive writer has ended the previous window by the time a selection
-/// refuses. Stop or expire a detached window with the selection's own code,
-/// then commit the next ordinal's zero-dispatch refusal through it exactly
-/// once. That owner is bound to neither the call nor the console, so the
-/// refusal fences no live successor and reaches no PTY.
-fn commit_serial_refusal(
-    detached: (Owner, RunControl, StepWindow<'_>),
-    fault: &str,
-    executor: &mut dyn StepExecutor,
-    ordinal: u8,
-    next: &run::Step,
-) -> Result<()> {
-    let (owner, control, mut refused) = detached;
-    let stamp = Stamp {
-        generation: 0,
-        sequence: 0,
-    };
-    let expected = match fault {
-        code @ ("closed" | "takeover") => {
-            if code == "closed" {
-                owner.close();
-            } else {
-                owner.takeover();
-            }
-            code
-        }
-        code @ ("cancelled" | "disconnected") => {
-            if code == "cancelled" {
-                control.cancel();
-            } else {
-                control.disconnect();
-            }
-            code
-        }
-        "event_overflow" => {
-            owner.consumer(Transport::Serial, stamp)?.overflow();
-            fault
-        }
-        "event_order" => {
-            let mut consumer = owner.consumer(Transport::Serial, stamp)?;
-            // The initial stamp never follows itself.
-            require(
-                consumer.event(stamp).is_err_and(|e| e.code == fault),
-                "input_uncertain",
-            )?;
-            fault
-        }
-        // Already expired: the read shares the run cut and starts before
-        // every successor.
-        "deadline" => fault,
-        _ => {
-            owner.input_uncertain();
-            "input_uncertain"
-        }
-    };
-    require(
-        refused.check().is_err_and(|e| e.code == expected),
-        "input_uncertain",
-    )?;
-    executor.execute(ordinal, next, &mut refused).map(drop)
-}
-
-impl SerialSession {
-    pub fn reserve(
-        home: &Path,
-        id: &str,
-        revision: u64,
-        pin: &str,
-        ingress_ns: u64,
-    ) -> Result<Self> {
-        let parent = ingress_budget(Some(ingress_ns), Kind::OwnedOpen)?;
-        let opening = serial_clock(parent, Duration::from_secs(3))?;
-        let principal = run_principal(&UnixCredentials::new())?;
-        let host = token()?;
-        let session = token()?;
-        let scope = RunScope {
-            principal: &principal,
-            incarnation: &host,
-            session: &session,
-        };
-        let console = Serial::reserve(home, id, revision, pin, scope, 1, &opening)?;
-        Ok(Self {
-            principal,
-            host,
-            session,
-            opening: parent,
-            control: console.control(),
-            stopped: AtomicBool::new(false),
-            state: Mutex::new(SerialState {
-                console,
-                ledger: None,
-                generation: None,
-                epoch: 1,
-                published: None,
-            }),
-        })
-    }
-
-    fn scope(&self) -> RunScope<'_> {
-        RunScope {
-            principal: &self.principal,
-            incarnation: &self.host,
-            session: &self.session,
-        }
-    }
-
-    fn state(&self) -> Result<MutexGuard<'_, SerialState>> {
-        require(
-            run_principal(&UnixCredentials::new())? == self.principal,
-            "wrong_binding",
-        )?;
-        self.state.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => Fault::refuse("session_busy"),
-            TryLockError::Poisoned(_) => Fault::refuse("input_uncertain"),
-        })
-    }
-
-    pub fn start(&self) -> Result<Value> {
-        let mut state = self.state()?;
-        let clock = serial_clock(self.opening, Duration::from_secs(3))?;
-        state.console.start(&clock)?;
-        let writer = state.console.ticket(self.scope(), clock)?.acquire()?;
-        let snap = state.console.snapshot(self.scope(), writer.clock())?;
-        require(snap.epoch == state.epoch, "wrong_binding")?;
-        let pid = state
-            .console
-            .pid()
-            .ok_or_else(|| Fault::refuse("VM_LAUNCH_EXITED"))?;
-        let ready = json!({"pid":pid,"birth":crate::x11::start(pid)?,"generation":snap.generation});
-        state.generation = Some(snap.generation);
-        Ok(ready)
-    }
-
-    /// Bind the journal to the already claimed private allocation directory.
-    pub fn bind(&self, directory: &Path) -> Result<Value> {
-        let mut state = self.state()?;
-        require(
-            state.generation.is_some() && state.ledger.is_none(),
-            "wrong_binding",
-        )?;
-        state.ledger = Some(Ledger::new(directory)?);
-        Ok(json!(serial_run_policy()))
-    }
-
-    /// Recheck the holder, record, pins, child and both slave descriptors
-    /// without calling snapshot: that would retire an outstanding grant.
-    pub fn status(&self, generation: &str) -> Result<u64> {
-        let mut state = self.state()?;
-        require(
-            state.ledger.is_some() && state.generation.as_deref() == Some(generation),
-            "wrong_binding",
-        )?;
-        let clock = serial_clock(request_budget(Kind::Ordinary), Duration::ZERO)?;
-        let end = clock.work_end();
-        let mut writer = state.console.ticket(self.scope(), clock)?.acquire()?;
-        let window = writer.step(&serial_read_step(1000), end, end)?;
-        state.console.arm(&window)?;
-        window.check()?;
-        Ok(state.epoch)
-    }
-
-    pub fn snapshot(&self) -> Result<Value> {
-        let mut state = self.state()?;
-        state.published = None;
-        let clock = serial_clock(request_budget(Kind::Ordinary), Duration::ZERO)?;
-        let end = clock.work_end();
-        let writer = state.console.ticket(self.scope(), clock)?.acquire()?;
-        let snap = state.console.snapshot(self.scope(), writer.clock())?;
-        require(
-            state.generation.as_ref() == Some(&snap.generation) && state.epoch == snap.epoch,
-            "wrong_binding",
-        )?;
-        let mut value = json!(snap);
-        value["expires_ns"] = json!(crate::action::mono_ns() + remaining(end)?.as_nanos() as u64);
-        state.published = Some((snap, end));
-        Ok(value)
-    }
-
-    pub fn retire(&self, context: &str) -> Result<()> {
-        let mut state = self.state()?;
-        if state
-            .published
-            .as_ref()
-            .is_some_and(|(s, _)| s.context == context)
-        {
-            state.published = None;
-        }
-        Ok(())
-    }
-
-    pub fn effect(&self) -> Result<Value> {
-        Ok(json!(self.state()?.console.last_effect()))
-    }
-
-    pub fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        self.control.close();
-    }
-
-    pub fn close(&self) -> Result<Value> {
-        self.stop();
-        let clock = serial_clock(request_budget(Kind::Teardown), Duration::ZERO)?;
-        let mut state = self.settle(&clock)?;
-        state.published = None;
-        let cleanup = state.console.close(&clock)?;
-        state.ledger = None;
-        state.generation = None;
-        Ok(json!(cleanup))
-    }
-
-    // Teardown outranks the holders of `state`. An interrupted execute, status
-    // or observation release is still unwinding, or its holder panicked:
-    // neither may keep the guest, PTY or reservation. Wait inside the cleanup
-    // cut, then take over what the holder left.
-    fn settle(&self, clock: &RunClock) -> Result<MutexGuard<'_, SerialState>> {
-        require(
-            run_principal(&UnixCredentials::new())? == self.principal,
-            "wrong_binding",
-        )?;
-        let end = clock.cleanup_end();
-        loop {
-            match self.state.try_lock() {
-                Ok(state) => return Ok(state),
-                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
-                Err(TryLockError::WouldBlock) => {
-                    remaining(end).map_err(|_| Fault::cleanup("session_busy"))?;
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
-        }
-    }
-
-    pub fn negotiate(
-        self: &Arc<Self>,
-        generation: &str,
-        body: &[u8],
-        ingress_ns: u64,
-    ) -> Result<RunCall> {
-        let offer = RunOffer {
-            host: self.host.clone(),
-            session: self.session.clone(),
-            sha256: frame::digest(body),
-            ingress_ns,
-        };
-        let input = offer.decode(body)?;
-        let budget = run_budget(
-            ingress_budget(Some(ingress_ns), Kind::Ordinary)?,
-            &input,
-            None,
-        );
-        remaining(budget.operation_deadline())?;
-        let state = self.state()?;
-        require(
-            state.generation.as_deref() == Some(generation),
-            "wrong_binding",
-        )?;
-        let ledger = state
-            .ledger
-            .as_ref()
-            .ok_or_else(|| Fault::refuse("wrong_binding"))?;
-        let (admission, saved) = match self.lookup(ledger, body) {
-            Ok(reply) => (
-                RunAdmission::Rejoin {
-                    plan_digest: reply.plan_digest.clone(),
-                    reply_sha256: frame::digest(&serde_json::to_vec(&reply)?),
-                },
-                Some(reply),
-            ),
-            Err(error) if error.code == "invalid_context" => {
-                let (snap, expires) = state
-                    .published
-                    .as_ref()
-                    .ok_or_else(|| Fault::refuse("invalid_context"))?;
-                remaining(*expires)?;
-                (
-                    RunAdmission::Serial {
-                        context: snap.context.clone(),
-                        generation: snap.generation.clone(),
-                        epoch: snap.epoch,
-                        sequence: snap.sequence,
-                    },
-                    None,
-                )
-            }
-            Err(error) => return Err(error),
-        };
-        let ready = RunReady {
-            ticket: token()?,
-            binding: offer.binding(&self.principal)?,
-            ingress_ns,
-            sha256: offer.sha256.clone(),
-            run_id: run_id(&input).into(),
-            admission,
-        };
-        ready.authenticate(&offer, &self.principal)?;
-        let claim = ready.claim(body, &input)?;
-        let attempt = SerialAttempt {
-            owner: Arc::clone(self),
-            ready,
-            claim,
-            saved,
-            body: body.to_vec(),
-            input,
-            budget,
-        };
-        Ok(RunCall(RunAttempt::Serial(SerialCall {
-            pending: Mutex::new(Some(Box::new(attempt))),
-            wake: RunWake::default(),
-        })))
-    }
-
-    fn lookup(&self, ledger: &Ledger, body: &[u8]) -> Result<run::Reply> {
-        let JournalAdmission::Rejoin(reply) = ledger.admit_run(self.scope(), body, None)? else {
-            return Err(Fault::refuse("unknown_run"));
-        };
-        Ok(reply)
-    }
-
-    fn execute(
-        &self,
-        body: &[u8],
-        input: &run::Request,
-        budget: RequestBudget,
-        call: &SerialCall,
-    ) -> Result<run::Reply> {
-        let run::Request::Execute(plan) = input else {
-            return Err(Fault::refuse("unknown_run"));
-        };
-        let mut state = self.state()?;
-        let SerialState {
-            console,
-            ledger,
-            generation,
-            published,
-            epoch,
-        } = &mut *state;
-        let ledger = ledger
-            .as_ref()
-            .ok_or_else(|| Fault::refuse("wrong_binding"))?;
-        // A late Start may race a replacement observation or an earlier claim.
-        // A journal hit is always read-only, even for an execute retry.
-        match self.lookup(ledger, body) {
-            Ok(reply) => return Ok(reply),
-            Err(error) if error.code == "invalid_context" => (),
-            Err(error) => return Err(error),
-        }
-        let (snapshot, expires) = published
-            .as_ref()
-            .ok_or_else(|| Fault::refuse("invalid_context"))?;
-        require(
-            snapshot.context == plan.context
-                && snapshot.epoch == *epoch
-                && Some(&snapshot.generation) == generation.as_ref(),
-            "stale_frame",
-        )?;
-        let clock = RunClock::new(
-            budget,
-            plan.timeout_ms,
-            *expires,
-            Duration::from_millis(10),
-            Duration::from_millis(50),
-        )?;
-        let end = clock.work_end();
-        let ticket = console.ticket(self.scope(), clock)?;
-        call.wake.bind(ticket.control());
-        let mut writer = ticket.acquire()?;
-        // The exclusive writer ends the previous window at every selection.
-        // A cut or a close that lands there still owes the next ordinal its
-        // refusal, so hold one detached read window in reserve. It starts
-        // before the claim, shares the run cut and has the shortest successor
-        // timeout: it has expired whenever a selection reports `deadline`.
-        // Nothing binds it to this call or to the console.
-        let mut local = None;
-        let mut detached = None;
-        if let Some(ms) = plan.steps.iter().skip(1).map(|step| step.timeout_ms).min() {
-            let owner = Owner::default();
-            let ticket = owner.queue(serial_clock(budget, Duration::ZERO)?)?;
-            let control = ticket.control();
-            let reader = local.insert(ticket.acquire()?);
-            let refused = reader.step(&serial_read_step(ms), end, end)?;
-            detached = Some((owner, control, refused));
-        }
-        // Establish the first cutoff before the durable claim. Expiry or
-        // cancellation during the claim is then a journalled no-send.
-        let mut window = writer.step(&plan.steps[0], end, end)?;
-        let mut executor = console.executor(self.scope(), ledger, body, &serial_run_policy())?;
-        *published = None;
-        for (index, step) in plan.steps.iter().enumerate() {
-            let receipt = executor
-                .execute(index as u8, step, &mut window)
-                .map_err(run_uncertain)?;
-            *epoch = receipt.epoch[1];
-            if receipt.status != run::StepStatus::Settled {
-                break;
-            }
-            let Some(next) = plan.steps.get(index + 1) else {
-                break;
-            };
-            // Hold the handoff guard only through check and selection of the
-            // next window, never during journal or guest I/O.
-            let handoff = call.pending.lock().map_err(Fault::runtime)?;
-            // A stopped window can only record the next ordinal's refusal.
-            // A prior step's local timeout must not stop a live successor.
-            if window
-                .check()
-                .is_err_and(|e| e.code != "deadline" || Instant::now() >= end)
-            {
-                drop(handoff);
-                executor
-                    .execute((index + 1) as u8, next, &mut window)
-                    .map_err(run_uncertain)?;
-                break;
-            }
-            // The run cut or a close can land between that check and the
-            // selection. An unrecorded successor leaves the run pending, so
-            // a refused selection commits its own fault at the next ordinal.
-            let selected = writer.step(next, end, end);
-            drop(handoff);
-            window = match selected {
-                Ok(selected) => selected,
-                Err(fault) => {
-                    let Some(detached) = detached.take() else {
-                        return Err(Fault::refuse("input_uncertain"));
-                    };
-                    commit_serial_refusal(
-                        detached,
-                        &fault.code,
-                        &mut executor,
-                        (index + 1) as u8,
-                        next,
-                    )
-                    .map_err(run_uncertain)?;
-                    break;
-                }
-            };
-        }
-        drop(executor);
-        let mut reply = self.lookup(ledger, body).map_err(run_uncertain)?;
-        reply.timing = writer.timing();
-        Ok(reply)
-    }
-}
-
 // Handlers that release the service mutex retain a ticket until they can no longer
 // change that binding's holder or epoch. Idle frame credits only release bytes.
 #[derive(Default)]
 struct Flights {
+    kept: Option<Kept>,
     runs: std::collections::HashMap<String, RunBinding>,
     enrollment: Option<PathBuf>,
     opened_before: bool,
@@ -2866,10 +2161,90 @@ struct Flights {
     measured: std::collections::HashMap<String, events::Session>,
     retired: std::collections::VecDeque<(String, events::Drain)>,
     active: Vec<std::sync::Weak<str>>,
-    endpoints: Option<EndpointOwner>,
     opening: std::collections::HashMap<String, Arc<OpenAck>>,
 }
+struct Kept {
+    controller: Option<(u32, std::os::fd::OwnedFd)>,
+    output: Option<crate::environment::ProgramOutput>,
+    screen: Option<crate::environment::KeptScreen>,
+    page_title: Option<String>,
+}
+
+impl Kept {
+    fn claim(pid: u32) -> Result<(u32, std::os::fd::OwnedFd)> {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        let process =
+            Pid::from_raw(pid as i32).ok_or_else(|| Fault::refuse("invalid_owner_pid"))?;
+        Ok((pid, pidfd_open(process, PidfdFlags::empty())?))
+    }
+
+    fn holder(&self) -> Option<u32> {
+        let (pid, fd) = self.controller.as_ref()?;
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
+        // A poll error cannot grant a second writer.
+        (!matches!(poll(&mut fds, Some(&Default::default())), Ok(1))).then_some(*pid)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptRequest {
+    host: String,
+    session: String,
+    action: String,
+}
+
 impl Flights {
+    fn kept_request(&mut self, req: KeptRequest, peer: &UnixCredentials) -> Result<Output> {
+        let active = self.active(&req.session);
+        let kept = self
+            .kept
+            .as_mut()
+            .ok_or_else(|| Fault::refuse("unknown_session"))?;
+        let binding = self
+            .runs
+            .get_mut(&req.session)
+            .ok_or_else(|| Fault::refuse("unknown_session"))?;
+        require(binding.host == req.host, "foreign_host")?;
+        let pid = peer.pid() as u32;
+        let holder = kept.holder();
+        match req.action.as_str() {
+            "inspect" => {
+                let title = kept
+                    .page_title
+                    .clone()
+                    .or_else(|| kept.screen.as_ref().and_then(|x| x.title().ok().flatten()));
+                return Ok((
+                    json!({"holder_pid":holder, "title":title.unwrap_or_default()}),
+                    vec![],
+                ));
+            }
+            "acquire" if holder.is_none() => {
+                // Neither a late capture nor a pending input can cross this boundary.
+                require(!active, "session_busy")?;
+                let principal = run_principal(peer)?;
+                kept.controller = Some(Kept::claim(pid)?);
+                binding.principal = principal;
+                binding.latest = Default::default();
+            }
+            "acquire" => return Ok((json!({"holder_pid":holder,"busy":true}), vec![])),
+            "release" if holder == Some(pid) => {
+                kept.controller = None;
+                binding.principal.clear();
+                binding.latest = Default::default();
+            }
+            "output" if holder == Some(pid) => {
+                let output = kept
+                    .output
+                    .as_ref()
+                    .ok_or_else(|| Fault::refuse("no_program_output"))?;
+                return Ok((json!({"output":output.read()}), vec![]));
+            }
+            _ => return Err(Fault::refuse("invalid_request")),
+        }
+        Ok((json!({"holder_pid":kept.holder()}), vec![]))
+    }
+
     fn retirement(&mut self, session: &str) -> Option<events::Drain> {
         self.runs.remove(session);
         self.live_measured_host.remove(session);
@@ -2901,163 +2276,7 @@ impl Flights {
             .any(|s| &*s == session)
     }
 }
-struct EndpointOwner {
-    store: Result<vm_endpoint::Store>,
-    viewer: Result<Arc<vm_endpoint::Launch>>,
-    display: Option<String>,
-    work: PathBuf,
-    opening: bool,
-    live: Option<EndpointBinding>,
-    custody: Option<EndpointCustody>,
-}
-
-struct EndpointBinding {
-    handle: String,
-    revision: u64,
-    session: String,
-    run: String,
-    viewer: vm_endpoint::ViewerChild,
-}
-
-// A viewer whose teardown is not proved. It stays held until `close` proves it.
-struct EndpointCustody {
-    viewer: vm_endpoint::ViewerChild,
-    handle: String,
-    session: Option<String>,
-}
-
-impl EndpointOwner {
-    fn store(&self) -> Result<&vm_endpoint::Store> {
-        self.store.as_ref().map_err(Clone::clone)
-    }
-
-    fn store_mut(&mut self) -> Result<&mut vm_endpoint::Store> {
-        self.store.as_mut().map_err(|e| e.clone())
-    }
-
-    fn binding(&self, selector: &vm_endpoint::Selector) -> Option<&EndpointBinding> {
-        self.live
-            .as_ref()
-            .filter(|live| live.handle == selector.handle && live.revision == selector.revision)
-    }
-
-    fn close_viewer(
-        &mut self,
-        mut viewer: vm_endpoint::ViewerChild,
-        handle: &str,
-        session: Option<&str>,
-    ) -> Result<()> {
-        match viewer.close() {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                // Launch stays refused for this resident; only `settle` clears custody.
-                self.viewer = Err(error.clone());
-                self.custody = Some(EndpointCustody {
-                    viewer,
-                    handle: handle.into(),
-                    session: session.map(str::to_owned),
-                });
-                Err(error)
-            }
-        }
-    }
-
-    fn rollback_open(
-        &mut self,
-        handle: &str,
-        staged: Option<vm_endpoint::ViewerChild>,
-        cause: Fault,
-    ) -> Fault {
-        self.opening = false;
-        match staged {
-            Some(viewer) => self
-                .close_viewer(viewer, handle, None)
-                .err()
-                .unwrap_or(cause),
-            None => {
-                if cause.rc == 3 {
-                    self.viewer = Err(cause.clone());
-                }
-                cause
-            }
-        }
-    }
-
-    /// Retries a held teardown. `None` does not restrict its selector.
-    fn settle(&mut self, handle: Option<&str>, session: Option<&str>) -> Result<()> {
-        if let Some(held) = self.custody.as_mut().filter(|held| {
-            handle.is_none_or(|handle| held.handle == handle)
-                && session.is_none_or(|session| held.session.as_deref() == Some(session))
-        }) {
-            held.viewer.close()?;
-            self.custody = None;
-        }
-        Ok(())
-    }
-}
-
 impl Flights {
-    fn endpoints(&mut self) -> Result<&mut EndpointOwner> {
-        self.endpoints
-            .as_mut()
-            .ok_or_else(|| Fault::refuse("endpoint_store_unavailable"))
-    }
-
-    fn managed(&self, session: &str) -> bool {
-        self.endpoints
-            .as_ref()
-            .and_then(|owner| owner.live.as_ref())
-            .is_some_and(|live| live.session == session)
-    }
-
-    fn pending_endpoint(&self, op: &vm_endpoint::Operation) -> Result<Option<Arc<OpenAck>>> {
-        use vm_endpoint::Operation::*;
-        let selector = match op {
-            Status { selector }
-            | Observe { selector, .. }
-            | Submit { selector, .. }
-            | Detach { selector }
-            | Retire { selector } => selector,
-            _ => return Ok(None),
-        };
-        let pending = self.opening.values().find(|open| {
-            open.selector.as_ref().is_some_and(|expected| {
-                (expected.handle.as_str(), expected.revision)
-                    == (selector.handle.as_str(), selector.revision)
-            })
-        });
-        require(
-            pending.is_none() || !matches!(op, Detach { .. } | Retire { .. }),
-            "endpoint_display_busy",
-        )?;
-        Ok(pending.cloned())
-    }
-
-    fn finish_retirement(
-        &mut self,
-        session: &str,
-        drain: &mut Option<events::Drain>,
-    ) -> Result<()> {
-        *drain = self.retirement(session);
-        if let Some(owner) = &mut self.endpoints {
-            owner.settle(None, Some(session))?;
-            if let Some(live) = owner.live.take_if(|live| live.session == session) {
-                return owner.close_viewer(live.viewer, &live.handle, Some(session));
-            }
-        }
-        Ok(())
-    }
-
-    fn close_epoch(&self, state: &mut Service, session: &str) -> Result<u64> {
-        require(!self.active(session), "session_busy")?;
-        let (status, _) = state.request(Operation::ViewStatus {
-            session: session.into(),
-        })?;
-        status["control_epoch"]
-            .as_u64()
-            .ok_or_else(|| Fault::refuse("invalid_binding"))
-    }
-
     fn close_session(
         &mut self,
         state: &mut Service,
@@ -3067,122 +2286,9 @@ impl Flights {
         drain: &mut Option<events::Drain>,
     ) -> Result<crate::authority::Output> {
         let result = state.close(session, owned, epoch)?;
-        self.finish_retirement(session, drain)?;
+        *drain = self.retirement(session);
         Ok(result)
     }
-
-    fn detach_endpoint(
-        &mut self,
-        state: &mut Service,
-        session: &str,
-        drain: &mut Option<events::Drain>,
-    ) -> Result<()> {
-        match self.close_epoch(state, session) {
-            Ok(epoch) => self
-                .close_session(state, session, false, Some(epoch), drain)
-                .map(drop),
-            Err(error) if error.code == "retired_session" => self.finish_retirement(session, drain),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-enum EndpointDispatch {
-    Reply(crate::authority::Output),
-    Route(Operation),
-}
-
-fn endpoint_dispatch(
-    state: &mut Service,
-    flights: &mut Flights,
-    op: vm_endpoint::Operation,
-    drain: &mut Option<events::Drain>,
-) -> Result<EndpointDispatch> {
-    use vm_endpoint::Operation::*;
-    let owner = flights.endpoints()?;
-    let result = match op {
-        Add { key, label, target } => {
-            json!({"record":owner.store_mut()?.add(key, label, target, None)?})
-        }
-        AddPrepared { key, guest } => {
-            let label = guest.preparation_id.clone();
-            json!({"record":owner.store_mut()?.add(key, label, String::new(), Some(guest))?})
-        }
-        List => json!({"records":owner.store()?.list()?}),
-        Status { selector } => {
-            let record = owner.store()?.select(&selector)?;
-            let live = owner
-                .binding(&selector)
-                .map(|live| {
-                    let (mut value, _) = state.request(Operation::ViewStatus {
-                        session: live.session.clone(),
-                    })?;
-                    value["run"] = json!(live.run);
-                    if let Some(guest) = &record.guest {
-                        value["registration_digest"] = json!(guest.digest);
-                        value["console_live"] = json!(live.viewer.console_live(Some(guest)));
-                    }
-                    Ok::<_, Fault>(value)
-                })
-                .transpose()?;
-            json!({"host":state.incarnation,"record":record,"live":live})
-        }
-        Detach { ref selector } | Retire { ref selector } => {
-            let record = owner.store()?.select(selector)?.clone();
-            owner.settle(Some(&selector.handle), None)?;
-            let session = owner.binding(selector).map(|live| live.session.clone());
-            if let Some(session) = session {
-                flights.detach_endpoint(state, &session, drain)?;
-            }
-            if matches!(op, Retire { .. }) {
-                json!({"record":flights.endpoints()?.store_mut()?.retire(selector)?})
-            } else {
-                json!({"record":record,"detached":true})
-            }
-        }
-        Observe { selector, session } => {
-            let record = owner.store()?.select(&selector)?;
-            require(!record.retired, "endpoint_retired")?;
-            let live = owner
-                .binding(&selector)
-                .filter(|live| live.session == session)
-                .ok_or_else(|| Fault::refuse("foreign_endpoint_binding"))?;
-            require(
-                live.viewer.console_live(record.guest.as_ref()),
-                "vm_identity_unproved",
-            )?;
-            return Ok(EndpointDispatch::Route(Operation::CaptureGuest { session }));
-        }
-        Submit {
-            selector,
-            proposal,
-            rejoin,
-        } => {
-            let record = owner.store()?.select(&selector)?;
-            require(!record.retired, "endpoint_retired")?;
-            let live = owner
-                .binding(&selector)
-                .filter(|live| {
-                    live.session == proposal.session
-                        && live.run == proposal.run
-                        && proposal.host == state.incarnation
-                })
-                .ok_or_else(|| Fault::refuse("foreign_endpoint_binding"))?;
-            if !rejoin {
-                require(
-                    live.viewer.console_live(record.guest.as_ref()),
-                    "vm_identity_unproved",
-                )?;
-            }
-            return Ok(EndpointDispatch::Route(if rejoin {
-                Operation::Rejoin { proposal }
-            } else {
-                Operation::Propose { proposal }
-            }));
-        }
-        Open { .. } => return Err(Fault::refuse("invalid_endpoint_operation")),
-    };
-    Ok(EndpointDispatch::Reply((result, vec![])))
 }
 
 type State = Arc<StateCell>;
@@ -3306,7 +2412,6 @@ fn resume_open(shared: &State) -> (StateGuard<'_>, Result<()>) {
 
 struct OpenAck {
     display: String,
-    selector: Option<vm_endpoint::Selector>,
     resolved: Mutex<bool>,
     changed: Condvar,
 }
@@ -3337,7 +2442,6 @@ struct Opened {
     session: String,
     display: String,
     owned: bool,
-    endpoint: Option<EndpointBinding>,
 }
 
 fn open_reply(
@@ -3352,14 +2456,9 @@ fn open_reply(
         session,
         display,
         owned,
-        endpoint,
     } = opened;
     let pending = Arc::new(OpenAck {
         display,
-        selector: endpoint.as_ref().map(|binding| vm_endpoint::Selector {
-            handle: binding.handle.clone(),
-            revision: binding.revision,
-        }),
         resolved: Mutex::new(false),
         changed: Condvar::new(),
     });
@@ -3368,40 +2467,17 @@ fn open_reply(
     let sent = send();
     let (mut guard, usable) = resume_open(shared);
     let (state, flights) = &mut *guard;
-    let sent = sent.and(usable).and_then(|()| {
-        require(!stop.load(Ordering::Acquire), "host_stopping")?;
-        if let Some(selector) = &pending.selector {
-            let owner = flights.endpoints()?;
-            require(
-                owner.live.is_none() && !owner.store()?.select(selector)?.retired,
-                "stale_endpoint_revision",
-            )?;
-        }
-        Ok(())
-    });
+    let sent = sent
+        .and(usable)
+        .and_then(|()| require(!stop.load(Ordering::Acquire), "host_stopping"));
     let mut drain = None;
-    let settled = (|| {
-        if let Some(binding) = endpoint {
-            let owner = flights.endpoints()?;
-            owner.opening = false;
-            if sent.is_ok() {
-                owner.live = Some(binding);
-            } else {
-                let retired = flights.detach_endpoint(state, &session, &mut drain);
-                let closed = flights.endpoints()?.close_viewer(
-                    binding.viewer,
-                    &binding.handle,
-                    Some(&session),
-                );
-                return closed.and(retired);
-            }
-        } else if sent.is_err() {
-            return flights
-                .close_session(state, &session, owned, None, &mut drain)
-                .map(drop);
-        }
+    let settled = if sent.is_err() {
+        flights
+            .close_session(state, &session, owned, None, &mut drain)
+            .map(drop)
+    } else {
         Ok(())
-    })();
+    };
     flights.opening.remove(&session);
     *pending.resolved.lock().map_err(Fault::runtime)? = true;
     pending.changed.notify_all();
@@ -3426,23 +2502,15 @@ fn handle_at(
     let _timing = matches!(
         req.op.as_str(),
         "capture"
+            | "capture_picture"
             | "open_owned_browser"
             | "open_program"
             | "browser_input"
             | "propose"
             | "run"
-            | "endpoint"
     )
     .then(crate::authority::TimingRequest::start);
-    let kind = if req.op == "endpoint"
-        && let Ok(payload) = serde_json::from_str::<Value>(req.args.get())
-        && matches!(payload["command"]["op"].as_str(), Some("detach" | "retire"))
-    {
-        Kind::Teardown
-    } else {
-        request_kind(Some(&req.op))
-    };
-    let mut budget = RequestBudget::at(began, began_ns, calibration, kind);
+    let mut budget = RequestBudget::at(began, began_ns, calibration, request_kind(Some(&req.op)));
     if let Some(wire) = req.budget.as_ref() {
         budget = wire.admit(began, began_ns, budget);
     }
@@ -3543,6 +2611,14 @@ fn handle_queued<'a>(
         return respond(&mut s, Err(error));
     }
     crate::x11::deadline(operation_end);
+    if req.op == "kept" {
+        req.validate()?;
+        let result = guard
+            .1
+            .kept_request(serde_json::from_str(req.args.get())?, &p);
+        drop(guard);
+        return respond(&mut s, result);
+    }
     if req.op == "run_capabilities" {
         let result = (|| {
             req.validate()?;
@@ -3559,116 +2635,7 @@ fn handle_queued<'a>(
         drop(guard);
         return respond(&mut s, result);
     }
-    let mut opening = None;
-    let scoped = req.op == "endpoint";
-    let op = if scoped {
-        let request = (|| {
-            req.validate()?;
-            require(p.pid() > 0, "peer_pid_unavailable")?;
-            let request: vm_endpoint::Request = serde_json::from_str(req.args.get())
-                .map_err(|_| Fault::refuse("invalid_endpoint_request"))?;
-            require(request.host == guard.0.incarnation, "foreign_host")?;
-            Ok(request)
-        })();
-        let request = match request {
-            Ok(request) => request,
-            Err(e) => {
-                drop(guard);
-                return send_reply(&mut s, Err(e));
-            }
-        };
-        match guard.1.pending_endpoint(&request.command) {
-            Ok(Some(pending)) => match await_open(shared, guard, &pending, stop, operation_end) {
-                Ok(ready) => guard = ready,
-                Err(error) => return send_reply(&mut s, queue_refusal(error)),
-            },
-            Ok(None) => {}
-            Err(e) => {
-                drop(guard);
-                return send_reply(&mut s, Err(e));
-            }
-        }
-        if let vm_endpoint::Operation::Open { selector } = request.command {
-            let reserved = (|| {
-                let owner = guard.1.endpoints()?;
-                let record = owner.store()?.select(&selector)?.clone();
-                require(!record.retired, "endpoint_retired")?;
-                require(
-                    !owner.opening && owner.live.is_none(),
-                    "endpoint_display_busy",
-                )?;
-                let viewer = owner.viewer.as_ref().map_err(Clone::clone)?.clone();
-                owner.opening = true;
-                Ok((record, viewer, owner.work.clone()))
-            })();
-            let (record, viewer, work) = match reserved {
-                Ok(reservation) => reservation,
-                Err(e) => {
-                    drop(guard);
-                    return send_reply(&mut s, Err(e));
-                }
-            };
-            drop(guard);
-            let mut staged = None;
-            let prepared = remaining(operation_end)
-                .and_then(|_| viewer.prepare(&work, &record, operation_end, stop, &mut staged));
-            let (resumed, usable) = resume_open(shared);
-            guard = resumed;
-            let owner = guard.1.endpoints()?;
-            let still_current = usable.and_then(|()| {
-                require(!stop.load(Ordering::Acquire), "host_stopping")?;
-                remaining(operation_end)?;
-                require(
-                    owner.store()?.select(&selector)? == &record,
-                    "stale_endpoint_revision",
-                )
-            });
-            let prepared = match prepared {
-                Ok((child, registration)) => match still_current {
-                    Ok(()) => Ok((child, registration)),
-                    Err(error) => Err((Some(child), error)),
-                },
-                Err(error) => {
-                    // A cleanup fault before staging has no viewer to retry and takes precedence.
-                    let reason = if staged.is_none() && error.rc == 3 {
-                        error
-                    } else {
-                        still_current.err().unwrap_or(error)
-                    };
-                    Err((staged, reason))
-                }
-            };
-            match prepared {
-                Ok((child, registration)) => {
-                    opening = Some((record, registration.run().to_owned(), child));
-                    Operation::ProviderAttach(Box::new(registration))
-                }
-                Err((child, reason)) => {
-                    let fault = owner.rollback_open(&record.handle, child, reason);
-                    drop(guard);
-                    return respond(&mut s, Err(fault));
-                }
-            }
-        } else {
-            let (state, flights) = &mut *guard;
-            let mut drain = None;
-            match endpoint_dispatch(state, flights, request.command, &mut drain) {
-                Ok(EndpointDispatch::Route(op)) => op,
-                result => {
-                    drop(guard);
-                    let mut result = match result {
-                        Ok(EndpointDispatch::Reply(result)) => Ok(result),
-                        Err(e) => Err(e),
-                        Ok(EndpointDispatch::Route(_)) => unreachable!(),
-                    };
-                    events::attach_completion(&mut result, drain, end);
-                    return respond(&mut s, result);
-                }
-            }
-        }
-    } else {
-        req.operation()?
-    };
+    let op = req.operation()?;
     require(
         !matches!(op, Operation::Release { .. }),
         "invalid_credit_channel",
@@ -3688,12 +2655,7 @@ fn handle_queued<'a>(
         Operation::ProfileOpen(q) => Some(q.display.as_str()),
         Operation::OpenProgram(q) => Some(q.display()),
         Operation::OpenOwnedBrowser(q) => Some(q.display()),
-        Operation::ProviderAttach(r) => match r.as_ref() {
-            crate::provider::Registration::RemoteViewer { surface, .. }
-            | crate::provider::Registration::X11Atspi { surface, .. } => {
-                Some(surface.display.as_str())
-            }
-        },
+        Operation::ProviderAttach(r) => Some(r.surface().display.as_str()),
         _ => None,
     }
     .map(str::to_owned);
@@ -3719,54 +2681,30 @@ fn handle_queued<'a>(
         _ => observation.as_ref().map(|(session, _)| session),
     };
     if let Some(pending) = session.and_then(|id| guard.1.opening.get(id)).cloned() {
-        if !scoped && pending.selector.is_some() && !matches!(op, Operation::ViewStatus { .. }) {
-            drop(guard);
-            return send_reply(&mut s, Err(Fault::refuse("endpoint_scope_required")));
-        }
         guard = match await_open(shared, guard, &pending, stop, operation_end) {
             Ok(ready) => ready,
             Err(error) => return send_reply(&mut s, queue_refusal(error)),
         };
     }
     let (state, flights) = &mut *guard;
-    if !scoped {
-        let scope = (|| {
-            if let Some(display) = display.as_deref()
-                && let Some(reserved) = flights
-                    .endpoints
-                    .as_ref()
-                    .and_then(|owner| owner.display.as_deref())
-            {
-                crate::x11::local_display(display)?;
-                require(display != reserved, "endpoint_scope_required")?;
-            }
-            require(
-                matches!(
-                    op,
-                    Operation::ViewStatus { .. }
-                        | Operation::Close { .. }
-                        | Operation::Detach { .. }
-                ) || !session.is_some_and(|id| flights.managed(id)),
-                "endpoint_scope_required",
-            )
-        })();
-        if let Err(error) = scope {
-            drop(guard);
-            return send_reply(&mut s, Err(error));
-        }
+    if let Some(kept) = &flights.kept
+        && !matches!(
+            op,
+            Operation::ViewStatus { .. }
+                | Operation::ViewCapture { .. }
+                | Operation::HumanControl { .. }
+                | Operation::HumanInput { .. }
+        )
+        && (kept.holder() != Some(p.pid() as u32) || (creates && !flights.runs.is_empty()))
+    {
+        return send_reply(&mut s, Err(Fault::refuse("wrong_binding")));
     }
     if display
         .as_ref()
         .is_some_and(|d| flights.opening.values().any(|open| &open.display == d))
     {
-        let mut fault = Fault::refuse("session_busy");
-        if let Some((record, _, viewer)) = opening.take() {
-            fault = flights
-                .endpoints()?
-                .rollback_open(&record.handle, Some(viewer), fault);
-        }
         drop(guard);
-        return send_reply(&mut s, Err(fault));
+        return send_reply(&mut s, Err(Fault::refuse("session_busy")));
     }
     if let Some(expected) = &req.custody {
         let mut drain = None;
@@ -3783,9 +2721,7 @@ fn handle_queued<'a>(
         events::attach_completion(&mut checked, drain, end);
         return respond(&mut s, checked);
     }
-    if opening.is_none()
-        && let Err(error) = remaining(operation_end)
-    {
+    if let Err(error) = remaining(operation_end) {
         drop(guard);
         return respond(&mut s, Err(error));
     }
@@ -3948,17 +2884,24 @@ fn handle_queued<'a>(
         return respond(&mut s, view.and_then(|view| view(operation_end)));
     }
     if let Some((session, kind)) = observation {
+        use crate::authority::Observation;
+        // A witness names the frame that it describes. It takes no credit of its own.
+        let captured = !matches!(kind, Observation::ProgramEditable(_));
         let flight = flights.enter(&session);
+        let remember_page = flights.kept.is_some()
+            && matches!(kind, crate::authority::Observation::OwnedBrowser(_));
         let publication = flights
             .runs
             .get(&session)
-            .filter(|binding| kind == crate::authority::Observation::Frame && binding.matches(&p))
+            .filter(|binding| {
+                matches!(kind, Observation::Frame | Observation::Picture) && binding.matches(&p)
+            })
             .cloned();
         let started = flights
             .measured
             .get_mut(&session)
             .and_then(|m| m.sink.begin());
-        let capture_view = kind == crate::authority::Observation::View;
+        let capture_view = kind == Observation::View;
         let observe = (!capture_view).then(|| state.observation(session.clone(), kind.clone()));
         let view = capture_view.then(|| state.view(session.clone(), true));
         let view_credit = capture_view.then(|| state.credit_releaser(&session));
@@ -3967,6 +2910,20 @@ fn handle_queued<'a>(
             Some(observe) => observe.and_then(|observe| observe(Some(operation_end))),
             None => view.unwrap().and_then(|view| view(operation_end)),
         };
+        // Chrome's X title is a custody token. Keep the last observed tab title
+        // in memory alongside the session, even after its controller exits.
+        if remember_page
+            && let Ok((value, _)) = &result
+            && let Some(tabs) = value.get("tabs").and_then(Value::as_array)
+            && let Ok(mut guard) = shared.lock()
+            && let Some(kept) = &mut guard.1.kept
+        {
+            kept.page_title = tabs
+                .iter()
+                .find(|tab| tab["active"] == true)
+                .and_then(|tab| tab["title"].as_str())
+                .map(|title| title.chars().take(200).collect());
+        }
         // Only a live ordinary capture can back a new run. Keep its descriptor
         // (never the raster) until the same credit channel is released.
         let published = publication
@@ -3983,7 +2940,7 @@ fn handle_queued<'a>(
                     .as_ref()
                     .ok()
                     .map(|(v, _)| v)
-                    .filter(|v| v["frame_id"].is_string()),
+                    .filter(|v| captured && v["frame_id"].is_string()),
             );
             measured.sink.end(start);
         }
@@ -3991,14 +2948,9 @@ fn handle_queued<'a>(
         let frame = result
             .as_ref()
             .ok()
+            .filter(|_| captured)
             .and_then(|(v, _)| v["frame_id"].as_str())
             .map(str::to_owned);
-        if kind == crate::authority::Observation::View
-            && let Some(id) = &frame
-            && std::env::var_os("STANDPOINT_VIEWER_TRACE").is_some()
-        {
-            eprintln!("view_offer frame={id} ns={}", crate::action::mono_ns());
-        }
         let sent = respond(&mut s, result);
         if let Some(frame) = frame {
             return settle_lease(
@@ -4067,14 +3019,10 @@ fn handle_queued<'a>(
     };
     let mut drain = None;
     let mut result = match &op {
-        Operation::Close { session } | Operation::Detach { session } => (|| {
+        Operation::Close { session } | Operation::Detach { session } => {
             let owned = matches!(op, Operation::Close { .. });
-            let epoch = flights
-                .managed(session)
-                .then(|| flights.close_epoch(state, session))
-                .transpose()?;
-            flights.close_session(state, session, owned, epoch, &mut drain)
-        })(),
+            flights.close_session(state, session, owned, None, &mut drain)
+        }
         Operation::OpenProgram(_) | Operation::OpenOwnedBrowser(_) => {
             let kind = request_kind(Some(req.op.as_str()));
             crate::authority::with_open_budget(budget, kind, || state.request(op))
@@ -4099,7 +3047,7 @@ fn handle_queued<'a>(
         } else {
             "overlap"
         };
-        match events::Sink::enroll(grant, &run, "standpoint.surface", session, Some(reset)) {
+        match events::Sink::enroll(grant, &run, reset) {
             Ok(sink) => {
                 flights
                     .measured
@@ -4109,6 +3057,10 @@ fn handle_queued<'a>(
         }
     }
     if creates && let Ok((info, _)) = &mut result {
+        if let Some(kept) = &mut flights.kept {
+            kept.output = crate::environment::PROGRAM_OUTPUT.take();
+            kept.screen = crate::environment::KeptScreen::new(info).ok();
+        }
         if flights.enrollment.is_some()
             && let Some(id) = info["session"].as_str()
         {
@@ -4137,22 +3089,10 @@ fn handle_queued<'a>(
                 },
             );
         }
-        let endpoint = opening.take().map(|(record, run, viewer)| {
-            info["record"] = json!(record);
-            info["run"] = json!(run);
-            EndpointBinding {
-                handle: record.handle,
-                revision: record.revision,
-                session: session.clone(),
-                run,
-                viewer,
-            }
-        });
         let opened = Opened {
             session,
             display,
             owned: info["mode"] == "owned",
-            endpoint,
         };
         attach_native_timing(info);
         let mut expired = false;
@@ -4167,14 +3107,6 @@ fn handle_queued<'a>(
             Err(error) if expired => respond(&mut s, Err(error)),
             result => result,
         };
-    }
-    if let Some((record, _, viewer)) = opening {
-        let fault = result
-            .err()
-            .unwrap_or_else(|| Fault::runtime("endpoint attach response missing session"));
-        result = Err(flights
-            .endpoints()?
-            .rollback_open(&record.handle, Some(viewer), fault));
     }
     drop(guard);
     events::attach_completion(&mut result, drain, end);
@@ -4274,14 +3206,14 @@ impl Endpoint {
     }
 }
 pub fn serve(path: &Path, work: &Path, stop: Arc<AtomicBool>) -> Result<()> {
-    serve_with_viewer(path, work, stop, Err(Fault::refuse("viewer_missing")))
+    serve_with_owner(path, work, stop, None)
 }
 
-pub fn serve_with_viewer(
+pub fn serve_with_owner(
     path: &Path,
     work: &Path,
     stop: Arc<AtomicBool>,
-    viewer: Result<vm_endpoint::Launch>,
+    owner: Option<u32>,
 ) -> Result<()> {
     if endpoint(path)? != work {
         private_endpoint_directory(work).map_err(|_| Fault::refuse("invalid_work_directory"))?;
@@ -4297,16 +3229,13 @@ pub fn serve_with_viewer(
     let state = Arc::new(StateCell::new(
         service,
         Flights {
-            enrollment,
-            endpoints: Some(EndpointOwner {
-                store: vm_endpoint::Store::new(work),
-                display: viewer.as_ref().ok().map(|viewer| viewer.display.clone()),
-                viewer: viewer.map(Arc::new),
-                work: work.into(),
-                opening: false,
-                live: None,
-                custody: None,
+            kept: owner.map(Kept::claim).transpose()?.map(|controller| Kept {
+                controller: Some(controller),
+                output: None,
+                screen: None,
+                page_title: None,
             }),
+            enrollment,
             ..Default::default()
         },
     ));
@@ -4329,10 +3258,33 @@ pub fn serve_with_viewer(
             "{}",
             json!({"ready":true,"socket":path,"host":incarnation,"pid":std::process::id(),"start_time":crate::x11::start(std::process::id())?,"uid":getuid().as_raw()})
         );
-        accept_connections(&mut workers, &state, &stop, &listener)
+        accept_connections(&mut workers, &state, &stop, &listener, owner.map(|_| work))
     })();
     drop(listener);
-    finish_connections(result, workers, &state, &stop, &guard)
+    let automatic = owner.is_some() && !stop.load(Ordering::Acquire) && result.is_ok();
+    finish_connections(result, workers, &state, &stop, &guard)?;
+    if owner.is_some() {
+        fs::File::create_new(work.join("closed"))?.write_all(incarnation.as_bytes())?;
+        if automatic {
+            let run = work
+                .parent()
+                .ok_or_else(|| Fault::refuse("invalid_work_directory"))?;
+            if let Ok(bytes) = fs::read(run.join("allocation.json")) {
+                let mut receipt: Value = serde_json::from_slice(&bytes)?;
+                require(receipt["session"]["host"] == incarnation, "foreign_host")?;
+                receipt["status"] = json!("closed");
+                receipt["owned_objects_absent"] = json!(true);
+                let mut file = fs::File::create_new(run.join("control-receipt.json"))?;
+                file.write_all(&serde_json::to_vec(&receipt)?)?;
+                file.sync_all()?;
+                fs::remove_file(run.join("custody.json"))?;
+            }
+            if let Some(parent) = path.parent().filter(|parent| *parent != work) {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+    Ok(())
 }
 
 type Worker = (UnixStream, thread::JoinHandle<()>);
@@ -4342,12 +3294,35 @@ fn accept_connections(
     state: &State,
     stop: &Arc<AtomicBool>,
     listener: &UnixListener,
+    kept_work: Option<&Path>,
 ) -> Result<()> {
+    let mut check = Instant::now();
     let mut readiness = [PollFd::new(listener, PollFlags::IN)];
     let stop_check = Duration::from_millis(2)
         .try_into()
         .map_err(Fault::runtime)?;
     while !stop.load(Ordering::Acquire) {
+        if let Some(work) = kept_work
+            && Instant::now() >= check
+        {
+            check = Instant::now() + Duration::from_millis(500);
+            let Ok(data) = state.data.try_lock() else {
+                continue;
+            };
+            let guard = state.guard(data);
+            let flights = &guard.1;
+            if flights.runs.is_empty() || !work.join("../allocation.json").is_file() {
+                if flights.kept.as_ref().and_then(Kept::holder).is_none() {
+                    break;
+                }
+            } else if let Some(id) = flights.runs.keys().next()
+                && !flights.active(id)
+                && let Some(kept) = &flights.kept
+                && kept.screen.as_ref().is_some_and(|screen| screen.over())
+            {
+                break;
+            }
+        }
         for i in (0..workers.len()).rev() {
             if workers[i].1.is_finished() {
                 workers
@@ -4412,18 +3387,12 @@ fn finish_connections(
             poison.into_inner()
         }
     };
+    if service.1.kept.is_some() {
+        crate::x11::deadline(request_budget(Kind::Teardown).operation_deadline());
+    }
     let cleanup = service.0.shutdown();
-    let viewer = (|| {
-        if let Some(owner) = &mut service.1.endpoints {
-            if let Some(live) = owner.live.take() {
-                owner.close_viewer(live.viewer, &live.handle, Some(&live.session))?;
-            }
-            owner.settle(None, None)?;
-        }
-        Ok(())
-    })();
     let removed = guard.remove().map_err(Fault::cleanup);
-    cleanup.and(viewer).and(removed).and(joined).and(result)
+    cleanup.and(removed).and(joined).and(result)
 }
 pub fn identify(path: &Path, pin: Option<PeerPin>) -> Result<String> {
     identity(path, pin)?["host"]
@@ -4446,6 +3415,7 @@ pub fn identity(path: &Path, pin: Option<PeerPin>) -> Result<Value> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)] // Used by the Lab overlays.
 fn authenticated(path: &Path, pin: Option<PeerPin>) -> Result<UnixStream> {
     authenticate_budgeted(path, pin, &request_budget(Kind::Ordinary))
 }
@@ -4503,550 +3473,21 @@ macro_rules! ipc_budget_tests {
 
 #[cfg(test)]
 mod budget_tests {
-    use super::*;
-    use std::{
-        os::{
-            linux::net::SocketAddrExt,
-            unix::{fs::DirBuilderExt, net::SocketAddr},
-        },
-        sync::mpsc,
-    };
+    use std::sync::mpsc;
 
     thread_local! {
         pub(super) static QUEUE_WAITING: std::cell::Cell<Option<mpsc::Sender<()>>> =
             const { std::cell::Cell::new(None) };
     }
 
-    #[test]
-    fn perf3_optional_timing_respects_final_header_limit() {
-        for body in [vec![], vec![0; 8]] {
-            let id = "0".repeat(48);
-            let mut final_result = json!({
-                "record": {"revision": "test"},
-                "run": "test",
-                "measurement_close": "closed",
-                "padding": ""
-            });
-            let padding = result_room()
-                - serde_json::to_vec(&final_result).unwrap().len()
-                - (body.len().to_string().len() - 1);
-            for (size, fits, keeps_timing) in [
-                (0, true, true),
-                (padding, true, false),
-                (padding + 1, false, false),
-            ] {
-                let (mut client, mut server) = UnixStream::pair().unwrap();
-                let end = Instant::now() + Duration::from_secs(2);
-                let _timing = crate::authority::TimingRequest::start();
-                crate::authority::timed("launch", || std::thread::sleep(Duration::from_millis(1)));
-                let mut value = final_result.clone();
-                value["padding"] = json!("x".repeat(size));
-                if body.is_empty() {
-                    // This is the final result after the queued route adds its record and completion.
-                    attach_native_timing(&mut final_result);
-                    value["_native_timing"] = final_result
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("_native_timing")
-                        .unwrap();
-                }
-                let output = Ok((value.clone(), body.clone()));
-                if !fits {
-                    assert_eq!(
-                        reply(&mut server, &id, output, end).unwrap_err().code,
-                        "invalid_length"
-                    );
-                    continue;
-                }
-                let response: Reply<Value> = thread::scope(|scope| {
-                    let receiver = scope.spawn(|| header(&mut client, end));
-                    reply(&mut server, &id, output, end).unwrap();
-                    receiver.join().unwrap().unwrap()
-                });
-                let mut delivered = response.result.unwrap();
-                let transient = delivered.as_object_mut().unwrap().remove("_native_timing");
-                assert_eq!(response.native_timing.or(transient).is_some(), keeps_timing);
-                value.as_object_mut().unwrap().remove("_native_timing");
-                assert_eq!(delivered, value);
-                assert_eq!(response.body_len, body.len());
-            }
-        }
-    }
-
-    fn calibrated_budget() -> Calibration {
-        use crate::budget::{CpuCapacity, PROBE_VERSION, ProbeRound, SAMPLE_COUNT};
-        let probe = ProbeRound {
-            version: PROBE_VERSION,
-            sample_count: SAMPLE_COUNT,
-            raster_hash_p50_ns: Some(100.0),
-            wakeup_p50_ns: Some(100.0),
-            wakeup_p90_ns: Some(100.0),
-            rtt_p50_ns: Some(100.0),
-        };
-        let cpu = CpuCapacity {
-            affinity_cpus: Some(4),
-            quota_cpus: Some(2.0),
-            effective_cpus: Some(2.0),
-        };
-        Calibration::from_load(Some(probe), Some(probe), cpu)
-    }
-
-    #[test]
-    #[ignore = "requires installed Xvfb, xmessage and Chrome on private displays"]
-    fn resident_startup_inherits_wire_deadline_and_closes() {
-        resident_startup(StartupCase::Ready);
-    }
-
-    #[test]
-    #[ignore = "requires installed Xvfb, xmessage, gedit and Chrome on private displays"]
-    fn resident_startup_cutoff_before_spawn_proves_rollback() {
-        resident_startup(StartupCase::BeforeClone);
-        resident_startup(StartupCase::DuringClone);
-        resident_startup(StartupCase::BeforeDisplay);
-    }
-
-    #[test]
-    #[ignore = "requires installed Xvfb and xmessage on a private display"]
-    fn resident_startup_cutoff_after_spawn_proves_rollback() {
-        resident_startup(StartupCase::AfterProgramSpawn);
-    }
-
-    #[test]
-    #[ignore = "requires installed Xvfb and Chrome on a private display"]
-    fn resident_startup_cutoff_after_browser_ready_proves_rollback() {
-        resident_startup(StartupCase::AfterBrowserReady);
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum StartupCase {
-        Ready,
-        BeforeClone,
-        DuringClone,
-        BeforeDisplay,
-        AfterProgramSpawn,
-        AfterBrowserReady,
-    }
-
-    fn expire_startup(cutoff: Instant) {
-        thread::sleep(cutoff.saturating_duration_since(Instant::now()) + Duration::from_millis(10));
-    }
-
-    fn resident_startup(case: StartupCase) {
-        let expire = case != StartupCase::Ready;
-        rustix::process::set_child_subreaper(Some(rustix::process::Pid::INIT)).unwrap();
-        let root = std::env::temp_dir().join(&token().unwrap()[..16]);
-        let work = root.join("work");
-        let source = root.join("source");
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(source.join("Default"))
-            .unwrap();
-        fs::write(source.join("Default/Preferences"), b"{}").unwrap();
-        fs::write(source.join("Local State"), b"{}").unwrap();
-        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
-        let displays = if expire { 148..156 } else { 156..160 };
-        let (display, socket, lock, _reservation) = displays
-            .rev()
-            .map(|n| {
-                (
-                    n,
-                    crate::x11::xsocket(n),
-                    PathBuf::from(format!("/tmp/.X{n}-lock")),
-                )
-            })
-            .find_map(|(n, socket, lock)| {
-                let address =
-                    SocketAddr::from_abstract_name(format!("standpoint-display-{n}")).unwrap();
-                let reservation = match UnixListener::bind_addr(&address) {
-                    Ok(reservation) => reservation,
-                    Err(error) if error.kind() == ErrorKind::AddrInUse => return None,
-                    Err(error) => panic!("display reservation on :{n}: {error}"),
-                };
-                (!socket.exists() && !lock.exists()).then_some((n, socket, lock, reservation))
-            })
-            .expect("free private display");
-        let placement = || crate::authority::Placement::New {
-            display: format!(":{display}"),
-            screen: "640x480x24".into(),
-        };
-        let legacy = case == StartupCase::BeforeDisplay;
-        let operations = [
-            (!matches!(
-                case,
-                StartupCase::AfterBrowserReady
-                    | StartupCase::BeforeClone
-                    | StartupCase::DuringClone
-            ))
-            .then(|| {
-                Operation::OpenProgram(Box::new(crate::authority::ProgramOpen {
-                    run: token().unwrap(),
-                    placement: placement(),
-                    launch: crate::environment::Launch::Argv {
-                        argv: vec![crate::x11::tests::XMESSAGE.into(), "ISS39".into()],
-                    },
-                    seeds: None,
-                    executable_identity: None,
-                }))
-            }),
-            (case != StartupCase::AfterProgramSpawn).then(|| {
-                Operation::OpenOwnedBrowser(Box::new(crate::authority::OwnedBrowserOpen {
-                    run: token().unwrap(),
-                    placement: placement(),
-                    executable_identity: crate::profile::browser_identity("google-chrome").unwrap(),
-                    browser_family: "chrome".into(),
-                    profile_mode: "private_clone".into(),
-                    source_profile_identity: None,
-                    secrets_bus: None,
-                    secrets_access: Some(false),
-                    user_data_dir: Some(source.clone()),
-                    profile_label: Some("Default".into()),
-                    initial_url: "about:blank".into(),
-                    requested_capabilities: vec!["observe".into()],
-                }))
-            }),
-            legacy.then(|| {
-                Operation::ProfileOpen(Box::new(
-                    serde_json::from_value(json!({
-                        "app": "chrome",
-                        "mode": "launch",
-                        "viewer": "none",
-                        "route": "observe",
-                        "display": format!(":{display}"),
-                        "user_data_dir": source,
-                    }))
-                    .unwrap(),
-                ))
-            }),
-            legacy.then(|| Operation::Open {
-                display: format!(":{display}"),
-                seed: "HV012".into(),
-            }),
-            legacy.then(|| Operation::OpenAct {
-                run: token().unwrap(),
-                display: format!(":{display}"),
-                seed: "HV012".into(),
-                visual: true,
-            }),
-            legacy.then(|| Operation::OpenFixture {
-                run: token().unwrap(),
-                display: format!(":{display}"),
-                url: "http://127.0.0.1:1/".into(),
-                title: "HV012".into(),
-            }),
-        ];
-        let state = Arc::new(StateCell::new(
-            Service::new(&work).unwrap(),
-            Flights::default(),
-        ));
-        // The resident pins its work directory. Include display nodes, Unix
-        // sockets (including abstract and unnamed endpoints), and child pipes.
-        let descriptors = || {
-            let mut paths = Vec::new();
-            for entry in fs::read_dir("/proc/self/fd").unwrap() {
-                match fs::read_link(entry.unwrap().path()) {
-                    Ok(path) => {
-                        let target = path.as_os_str().as_encoded_bytes();
-                        let name = target.strip_suffix(b" (deleted)").unwrap_or(target);
-                        if path.starts_with(&root)
-                            || name == socket.as_os_str().as_encoded_bytes()
-                            || name == lock.as_os_str().as_encoded_bytes()
-                            || target.starts_with(b"socket:[")
-                            || target.starts_with(b"pipe:[")
-                        {
-                            paths.push(path);
-                        }
-                    }
-                    Err(error) if error.kind() == ErrorKind::NotFound => (),
-                    Err(error) => panic!("descriptor census: {error}"),
-                }
-            }
-            paths.sort();
-            paths
-        };
-        let baseline = descriptors();
-        for (index, op) in operations.into_iter().enumerate() {
-            let Some(op) = op else { continue };
-            assert!(!socket.exists() && !lock.exists());
-            let opening = state.lock().unwrap();
-            let (mut client, server) = UnixStream::pair().unwrap();
-            let id = token().unwrap();
-            let mut request = envelope(&op, &id).unwrap();
-            let operation = request["op"].as_str().unwrap().to_owned();
-            let kind = request_kind(Some(&operation));
-            let (cap, age, rollback_seconds) = match case {
-                StartupCase::AfterProgramSpawn => (16, 7, 5),
-                StartupCase::AfterBrowserReady => (18, 6, 5),
-                StartupCase::BeforeClone => (18, 11, 5),
-                _ if kind == Kind::Ordinary => (13, 8, 2),
-                // Leave room to reach the copy or display barrier before CDP.
-                _ => (18, 8, 5),
-            };
-            let calibration = calibrated_budget();
-            let began = Instant::now();
-            let began_ns = crate::action::mono_ns();
-            let age = if expire {
-                Duration::from_secs(age)
-            } else {
-                Duration::from_millis(200)
-            };
-            let origin = began_ns - age.as_nanos() as u64;
-            let sent = RequestBudget::at(began - age, origin, calibration, kind)
-                .limit(Duration::from_secs(cap));
-            put_budget(&mut request, &sent).unwrap();
-            let admitted = sent.wire().unwrap().admit(
-                began,
-                began_ns,
-                RequestBudget::at(began, began_ns, calibration, kind),
-            );
-            let operation_end = admitted.operation_deadline();
-            let end = admitted.ipc_deadline();
-            let expected_cutoff =
-                operation_end - Duration::from_secs(rollback_seconds) - Duration::from_millis(250);
-            let (waiting, queued) = mpsc::channel();
-            let (record, reached) = mpsc::channel();
-            let worker = {
-                let state = state.clone();
-                let work = work.clone();
-                thread::spawn(move || {
-                    QUEUE_WAITING.set(Some(waiting));
-                    if case == StartupCase::DuringClone {
-                        crate::profile::AFTER_OWNED_CHUNK.set(Some(Box::new(move || {
-                            let path = fs::read_dir(work)
-                                .unwrap()
-                                .map(|e| e.unwrap().path())
-                                .find(|p| p.join("Local State").is_file())
-                                .unwrap();
-                            assert_eq!(fs::read(path.join("Local State")).unwrap(), b"{}");
-                            let deadline = crate::authority::open_deadline().unwrap();
-                            record.send((deadline, path, true)).unwrap();
-                            // The transfer has started. Its next check must leave the
-                            // full readiness interval on the original wire clock.
-                            expire_startup(expected_cutoff - Duration::from_secs(3));
-                        })));
-                    } else {
-                        crate::environment::BEFORE_STARTUP_DISPLAY_SPAWN.with(|hook| {
-                            hook.replace(Some(Box::new(move |deadline, path| {
-                                let cloned = path.join("Default/Preferences").is_file();
-                                record.send((deadline, path.to_owned(), cloned)).unwrap();
-                                if case == StartupCase::BeforeDisplay {
-                                    expire_startup(expected_cutoff);
-                                }
-                            })));
-                        });
-                    }
-                    if case == StartupCase::AfterProgramSpawn {
-                        crate::environment::AUDISS39_PROGRAM_SPAWNED.replace(Some(Box::new(
-                            move |app, display| {
-                                use rustix::process::{Pid, Signal, kill_process};
-                                // Stopped processes cannot handle TERM. Rollback must still reap both groups.
-                                for pid in [app, display] {
-                                    kill_process(Pid::from_raw(pid as i32).unwrap(), Signal::STOP)
-                                        .unwrap();
-                                }
-                                expire_startup(expected_cutoff);
-                            },
-                        )));
-                    }
-                    if case == StartupCase::AfterBrowserReady {
-                        crate::authority::AUDISS39_BROWSER_READY.replace(Some(Box::new(
-                            move || {
-                                expire_startup(expected_cutoff);
-                            },
-                        )));
-                    }
-                    let result =
-                        handle_at(server, state, Arc::default(), began, began_ns, calibration);
-                    let completed_barriers = crate::environment::AUDISS39_PROGRAM_SPAWNED
-                        .take()
-                        .is_none()
-                        && crate::authority::AUDISS39_BROWSER_READY.take().is_none();
-                    (
-                        result,
-                        crate::environment::AUDISS39_STARTUP_SPAWNS.get(),
-                        crate::environment::AUDISS39_ROLLBACK_CUTOFF.get(),
-                        crate::authority::AUDISS39_OPEN_CUTOFF.get(),
-                        completed_barriers,
-                    )
-                })
-            };
-            send(&mut client, &request, &[], end).unwrap();
-            queued.recv_timeout(Duration::from_secs(2)).unwrap();
-            thread::sleep(Duration::from_millis(40));
-            let released = Instant::now();
-            drop(opening);
-            let reply = receive(&mut client, &id, end, None);
-            let received_at = Instant::now();
-            drop(client);
-            let (sent, spawns, rollback_cutoff, admitted_cutoff, completed_barriers) =
-                worker.join().unwrap();
-            // Once the worker exits, its remaining children and subreaper adoptees
-            // belong to the process leader. Include sibling threads in the census.
-            let mut children = Vec::new();
-            for task in fs::read_dir("/proc/self/task").unwrap() {
-                match fs::read_to_string(task.unwrap().path().join("children")) {
-                    Ok(list) => children.extend(list.split_whitespace().map(str::to_owned)),
-                    Err(error) if error.kind() == ErrorKind::NotFound => (),
-                    Err(error) => panic!("child census: {error}"),
-                }
-            }
-            assert!(
-                completed_barriers,
-                "post-spawn barrier was missed; receive fault: {:?}",
-                reply.as_ref().err()
-            );
-            let barrier = reached.try_recv().ok();
-            let cloned = matches!(
-                op,
-                Operation::OpenOwnedBrowser(_) | Operation::ProfileOpen(_)
-            );
-            if case == StartupCase::BeforeClone {
-                assert!(released < expected_cutoff);
-                assert!(expected_cutoff - released < Duration::from_secs(3));
-            }
-            if expire {
-                if reply.is_ok() || !children.is_empty() {
-                    // Recover the fixture even when the negative control wrongly publishes or retains custody.
-                    crate::x11::deadline(Instant::now() + Duration::from_secs(12));
-                    state.lock().unwrap().0.shutdown().unwrap();
-                }
-                let fault = reply.err().expect("expired open allocated a session");
-                assert!(sent.is_ok(), "wire receive: {fault:?}, send: {sent:?}");
-                assert_eq!(
-                    rollback_cutoff,
-                    Some(operation_end - Duration::from_millis(250)),
-                    "rollback must inherit the cleanup scope"
-                );
-                if matches!(
-                    case,
-                    StartupCase::BeforeDisplay
-                        | StartupCase::BeforeClone
-                        | StartupCase::DuringClone
-                ) {
-                    assert_eq!(spawns, 0, "expired startup spawned a process");
-                } else {
-                    assert!(
-                        spawns >= 2,
-                        "the rollback did not exercise live child groups"
-                    );
-                }
-                assert!(children.is_empty(), "{children:?}");
-                assert!(!socket.exists() && !lock.exists());
-                assert_eq!(
-                    (fault.rc, fault.code.as_str()),
-                    (2, "deadline"),
-                    "{fault:?}"
-                );
-                let report: Value = serde_json::from_str(&fault.detail).unwrap();
-                let stamp =
-                    |cutoff: Instant| origin + cutoff.duration_since(began - age).as_nanos() as u64;
-                assert_eq!(report["exhausted_phase"], "operation");
-                assert_eq!(report["started_ns"], origin);
-                assert_eq!(report["operation_deadline_ns"], stamp(operation_end));
-                assert_eq!(report["ipc_deadline_ns"], stamp(end));
-                if cloned {
-                    let stage = match case {
-                        StartupCase::AfterBrowserReady => "cdp_attach",
-                        StartupCase::BeforeClone | StartupCase::DuringClone => {
-                            assert!(
-                                received_at < expected_cutoff,
-                                "copy exhausted readiness room"
-                            );
-                            "profile_clone"
-                        }
-                        _ => "browser_launch",
-                    };
-                    assert_eq!(report["stage"], stage);
-                    assert_eq!(report["rollback_proved"], true);
-                }
-                assert!(
-                    received_at < operation_end,
-                    "rollback used the reply reserve"
-                );
-                assert!(received_at < end);
-            } else {
-                sent.unwrap();
-                let opened = reply.unwrap().result;
-                assert_eq!(opened["mode"], "owned");
-                assert!(socket.exists());
-                if cloned {
-                    assert_eq!(opened["clone"]["source_label"], "Default");
-                }
-                let session = opened["session"].as_str().unwrap().into();
-                let (mut client, server) = UnixStream::pair().unwrap();
-                let id = token().unwrap();
-                let now = Instant::now();
-                let end = now + Duration::from_secs(12);
-                send(
-                    &mut client,
-                    &envelope(&Operation::Close { session }, &id).unwrap(),
-                    &[],
-                    end,
-                )
-                .unwrap();
-                handle_at(
-                    server,
-                    state.clone(),
-                    Arc::default(),
-                    now,
-                    crate::action::mono_ns(),
-                    calibration,
-                )
-                .unwrap();
-                let receipt = receive(&mut client, &id, end, None).unwrap().result;
-                assert_eq!(receipt["display_clean"], true);
-                let reaped = receipt["reaped"].as_array().unwrap();
-                assert!(!reaped.is_empty());
-                let server = receipt["server"]["reaped"].as_array();
-                if index == 0 {
-                    assert!(server.is_some_and(|groups| !groups.is_empty()));
-                }
-                for group in reaped.iter().chain(server.into_iter().flatten()) {
-                    let pid = group["pid"].as_u64().unwrap() as u32;
-                    assert_ne!(crate::x11::start(pid).ok(), group["start_time"].as_u64());
-                }
-            }
-            if case == StartupCase::BeforeClone {
-                assert!(
-                    barrier.is_none(),
-                    "insufficient room reached display startup"
-                );
-            } else {
-                let (startup_end, staging, copied) = barrier.expect("startup barrier was missed");
-                assert_eq!(copied, cloned);
-                assert_eq!(startup_end, expected_cutoff);
-                assert!(!staging.exists());
-            }
-            assert!(!socket.exists() && !lock.exists());
-            assert!(!fs::read_dir(&work).unwrap().any(|entry| {
-                entry
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("e-")
-            }));
-            assert_eq!(descriptors(), baseline);
-            assert_eq!(admitted_cutoff, Some(expected_cutoff));
-            eprintln!(
-                "{operation} {case:?} release={:?} cutoff={:?} reply={:?} spawns={spawns}",
-                released - began,
-                expected_cutoff - began,
-                received_at - began
-            );
-        }
-        assert_eq!(fs::read(source.join("Default/Preferences")).unwrap(), b"{}");
-        assert_eq!(fs::read(source.join("Local State")).unwrap(), b"{}");
-        fs::remove_dir_all(root).unwrap();
-    }
-
     ipc_budget_tests!();
 }
 
-pub mod events {
+mod events {
     //! Medición measurement rows (`vp.meas.row.v0`): enrolment against a private
     //! hook-assignment grant, one writer thread per run, and the sealed clock proof.
     use crate::action::{mono_ns, valid_id};
-    use crate::frame::{Frame, digest};
+    use crate::frame::digest;
     use rustix::fs::{CWD, Mode, OFlags, RenameFlags, renameat_with};
     use serde_json::{Map, Value, json};
     use std::collections::HashSet;
@@ -5066,7 +3507,7 @@ pub mod events {
     const OWN: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC);
     const OFFER_LOG: &str = "surface-offers.jsonl";
     const RELEASE_LOG: &str = "surface-releases.jsonl";
-    const VIEW_LOG: &str = "viewer-frames.jsonl";
+    const SURFACE: &str = "standpoint.surface";
     /// Terminal stages: row name, end stamp, then the stage's own duration (`*_ns`)
     /// or its start stamp (`*_mono_ns`).
     #[rustfmt::skip]
@@ -5152,24 +3593,16 @@ pub mod events {
         readers: bool,
     }
     impl Sink {
-        pub fn enroll(
-            grant: &Path,
-            run: &str,
-            component: &'static str,
-            session: &str,
-            reset: Option<&str>,
-        ) -> io::Result<Self> {
-            let surface = component == "standpoint.surface";
+        pub fn enroll(grant: &Path, run: &str, reset: &str) -> io::Result<Self> {
             check(
-                (surface || component == "standpoint.viewer")
-                    && valid_id(run)
+                valid_id(run)
                     && run.starts_with(|c: char| c.is_ascii_alphanumeric())
                     && grant.is_absolute()
                     && fs::canonicalize(grant)? == grant,
                 "invalid_enrollment",
             )?;
             let root = grant.join(run);
-            for dir in [grant.to_path_buf(), root.clone(), root.join(component)] {
+            for dir in [grant.to_path_buf(), root.clone(), root.join(SURFACE)] {
                 let meta = fs::symlink_metadata(dir)?;
                 check(meta.is_dir() && owned(&meta), "unsafe_measurement_dir")?;
             }
@@ -5205,7 +3638,7 @@ pub mod events {
                     && a["run_id"] == run
                     && a["planned_run_id"] == run
                     && a["registry_sha256"] == registry
-                    && a["writers"][component] == build
+                    && a["writers"][SURFACE] == build
                     && a["clock_basis"] == basis
                     && labeled,
                 "foreign_assignment",
@@ -5218,49 +3651,36 @@ pub mod events {
             };
             let pid = std::process::id();
             let birth = crate::x11::start(pid).map_err(|f| io::Error::other(f.code))?;
-            if surface {
-                let process = json!([pid, birth]);
-                let same = a["surface_process"] == process && a["surface_argv_sha256"] == argv;
-                check(same && reset == Some(assigned), "surface_process")?;
-            } else {
-                let bound: Value =
-                    serde_json::from_slice(&read_owned(&grant.join(format!("{run}.viewer")))?)?;
-                let session = digest(session.as_bytes());
-                check(
-                    bound["assignment_sha256"] == pin
-                        && bound["argv_sha256"] == argv
-                        && bound["session_sha256"] == session,
-                    "viewer_binding",
-                )?;
-            }
+            let process = json!([pid, birth]);
+            let same = a["surface_process"] == process && a["surface_argv_sha256"] == argv;
+            check(same && reset == assigned, "surface_process")?;
             let readers = a["readers"].as_array().is_some_and(|r| !r.is_empty());
-            let logs: &[&'static str] = match (surface, readers) {
-                (false, _) => &[VIEW_LOG],
-                (true, true) => &[OFFER_LOG, RELEASE_LOG],
-                (true, false) => &[],
+            let logs: &[&'static str] = if readers {
+                &[OFFER_LOG, RELEASE_LOG]
+            } else {
+                &[]
             };
             let mut envelope = fields(labels);
             envelope.extend(fields(
-                json!({"schema":"vp.meas.row.v0","component":component,
+                json!({"schema":"vp.meas.row.v0","component":SURFACE,
                 "run_id":run,"pid":pid,"clock":"monotonic","build":build}),
             ));
             let res = rustix::time::clock_getres(rustix::time::ClockId::Monotonic);
             let clock = fields(
-                json!({"component":component,"clock_id":"CLOCK_MONOTONIC","pid":pid,
+                json!({"component":SURFACE,"clock_id":"CLOCK_MONOTONIC","pid":pid,
                 "birth":birth,"boot":boot.trim(),"time_namespace":namespace,"reset":assigned,
                 "resolution_ns":res.tv_sec as u64 * 1_000_000_000 + res.tv_nsec as u64}),
             );
             let opened = mono_ns();
             let mut writer = Writer {
                 shared: Arc::default(),
-                rows: create(&root.join(component).join(format!("{run}.jsonl")))?,
+                rows: create(&root.join(SURFACE).join(format!("{run}.jsonl")))?,
                 logs: (logs.iter())
                     .map(|&log| Ok((log, create(&root.join(log))?)))
                     .collect::<io::Result<_>>()?,
                 envelope,
                 clock,
                 root,
-                component,
                 opened,
                 seq: 0,
                 last: 0,
@@ -5279,15 +3699,6 @@ pub mod events {
                 ids,
                 readers,
             })
-        }
-        pub fn view(&mut self, name: &'static str, count: u64, f: &Frame) {
-            let at = mono_ns();
-            let frame = serde_json::to_value(f).unwrap_or_default();
-            let line = frame_line(&frame, json!({"event":"viewer","observed_ns":at}));
-            self.push(at, gauge(name, "frames", count), Some((VIEW_LOG, line)));
-        }
-        pub fn finish(self, ok: bool) -> &'static str {
-            self.request_close(ok).wait(Instant::now() + DRAIN)
         }
         pub(super) fn begin(&mut self) -> Option<u64> {
             let mut s = lock(&self.shared);
@@ -5360,7 +3771,6 @@ pub mod events {
         envelope: Map<String, Value>,
         clock: Map<String, Value>,
         root: PathBuf,
-        component: &'static str,
         opened: u64,
         seq: u64,
         last: u64,
@@ -5422,7 +3832,7 @@ pub mod events {
                     .iter_mut()
                     .find(|(log, _)| *log == name)
                     .ok_or_else(|| io::Error::other("missing_measurement_companion"))?;
-                line["row_ref"] = json!([self.component, self.seq]);
+                line["row_ref"] = json!([SURFACE, self.seq]);
                 let line = format!("{line}\n");
                 check(
                     line.len() <= LINE_MAX,
@@ -5467,8 +3877,8 @@ pub mod events {
             if lost > 0 {
                 return ("metadata_loss", None);
             }
-            let pending = self.root.join(format!(".clock-{}.pending", self.component));
-            let proof = self.root.join(format!("clock-{}.json", self.component));
+            let pending = self.root.join(format!(".clock-{SURFACE}.pending"));
+            let proof = self.root.join(format!("clock-{SURFACE}.json"));
             let mut clock = Value::Object(self.clock.clone());
             clock["valid_ns"] = json!([self.opened, at]);
             let Ok(mut file) = create(&pending) else {

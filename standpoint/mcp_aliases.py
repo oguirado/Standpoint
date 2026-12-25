@@ -26,7 +26,7 @@ _VIEW = _BINDING | dict(context="c", frame={"id": "f"}, targets=[{"id": "t"}],
 _OFFER = dict(context="c", next_cursor="p", observation=_VIEW)
 _COVERING = {"covering": {"targets": ["t"]}}
 _RESULT = _VIEW | _OFFER | _COVERING | dict(next_context="c", run_id="r", sessions=[_BINDING | {"context": "c"}],
-                                           run={"serial_sessions": ["s"]}, step_correction={"step": _STEP})
+                                           step_correction={"step": _STEP})
 _CORRECTION = {"send_instead": {"arguments": _ARGS}}
 _REPLY = _OFFER | _CORRECTION | dict(result=_RESULT, successor=_OFFER, error_detail=_COVERING)
 SLIM_TOOLS = {"standpoint_session_open", "standpoint_observe", "standpoint_propose",

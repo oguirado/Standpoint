@@ -12,6 +12,7 @@ use crate::{
     require, token,
     x11::{self, Witness, X},
 };
+use nix::libc;
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{
@@ -44,7 +45,7 @@ use x11rb::{
 
 const SYSTEM_BIN: &str = "/usr/bin";
 const DEPENDENCY_SCHEMA: &str = "standpoint.effective-dependencies/v1";
-/// How long a program or a browser may take to show its window.
+/// How long a browser may take to show its window. A program has the whole time of its opening.
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(25);
 
 struct BrowserWindowEvents {
@@ -534,10 +535,18 @@ impl ProgramExecutable {
         command
     }
 
-    /// Where the program finds others by name: as at a login, and beside its own file.
-    fn search_path(&self) -> Result<OsString> {
-        let mut folders: Vec<_> = std::env::split_paths(LOGIN_PATH).collect();
+    /// Where the program finds others by name: where the person does, as at a login, and beside
+    /// its own file.
+    fn search_path(&self, person: Option<&String>) -> Result<OsString> {
+        let mut folders: Vec<_> = person
+            .map(std::env::split_paths)
+            .into_iter()
+            .flatten()
+            .collect();
+        folders.extend(std::env::split_paths(LOGIN_PATH));
         folders.extend(self.entry().parent().map(Path::to_owned));
+        let mut seen = BTreeSet::new();
+        folders.retain(|folder| seen.insert(folder.clone()));
         std::env::join_paths(folders).map_err(|_| Fault::refuse("invalid_arguments"))
     }
 
@@ -733,460 +742,6 @@ fn wait_for_exit_wake(handles: &[OwnedFd], until: Instant, fallback: Duration) {
 fn recorded_pidfd(pid: Pid, birth: u64) -> Option<OwnedFd> {
     let handle = pidfd_open(pid, PidfdFlags::empty()).ok()?;
     (x11::start(pid.as_raw_pid() as u32).ok() == Some(birth)).then_some(handle)
-}
-
-/// A Linux PTY with no reopen-by-name step. The locked nix/rustix features lack
-/// termios/pty wrappers: keep the ioctl ABI here and never pass an unowned fd.
-pub(crate) struct SerialPty {
-    master: Option<OwnedFd>,
-    slave: Option<OwnedFd>,
-    pub(crate) path: PathBuf,
-    identity: (u64, u64),
-    removed: bool,
-}
-
-impl SerialPty {
-    pub(crate) fn open() -> Result<Self> {
-        use nix::libc;
-        use std::os::fd::FromRawFd;
-
-        let master = fd::open(
-            "/dev/ptmx",
-            fd::OFlags::RDWR | fd::OFlags::NOCTTY | fd::OFlags::NONBLOCK | fd::OFlags::CLOEXEC,
-            fd::Mode::empty(),
-        )?;
-        let raw = master.as_raw_fd();
-        let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
-        // SAFETY: master stays open; TIOCGPTPEER's fresh fd is owned by slave at once.
-        let slave = unsafe {
-            if libc::grantpt(raw) < 0 || libc::unlockpt(raw) < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            let peer = libc::ioctl(raw, libc::TIOCGPTPEER, flags);
-            if peer < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            OwnedFd::from_raw_fd(peer)
-        };
-        // SAFETY: TIOCSPTLCK reads an int; tcgetattr fills the local termios; neither
-        // keeps a pointer. Relocking blocks another open of the guest's slave.
-        unsafe {
-            let mut attrs = std::mem::zeroed::<libc::termios>();
-            if libc::ioctl(raw, libc::TIOCSPTLCK, &1_i32) < 0
-                || libc::tcgetattr(slave.as_raw_fd(), &mut attrs) < 0
-            {
-                return Err(io::Error::last_os_error().into());
-            }
-            libc::cfmakeraw(&mut attrs);
-            if libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &attrs) < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-        }
-        let path = Self::name(&master)?;
-        let stat = fd::fstat(&slave)?;
-        let tty = Self {
-            master: Some(master),
-            slave: Some(slave),
-            path,
-            identity: (stat.st_dev, stat.st_ino),
-            removed: false,
-        };
-        tty.verify_master()?;
-        Ok(tty)
-    }
-
-    fn name(master: &OwnedFd) -> Result<PathBuf> {
-        use nix::libc;
-        let mut index = 0_u32;
-        let mut locked = 0_i32;
-        // SAFETY: the getters write one u32 and one i32.
-        unsafe {
-            if libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &mut index) < 0
-                || libc::ioctl(master.as_raw_fd(), libc::TIOCGPTLCK, &mut locked) < 0
-            {
-                return Err(io::Error::last_os_error().into());
-            }
-        }
-        require(locked == 1, "VM_IDENTITY_UNPROVED")?;
-        Ok(PathBuf::from(format!("/dev/pts/{index}")))
-    }
-
-    pub(crate) fn master(&self) -> Result<&OwnedFd> {
-        self.master.as_ref().ok_or_else(|| Fault::refuse("closed"))
-    }
-
-    fn matches(&self, meta: &fs::Metadata) -> bool {
-        meta.file_type().is_char_device() && (meta.dev(), meta.ino()) == self.identity
-    }
-
-    fn verify_master(&self) -> Result<()> {
-        let master = self.master()?;
-        require(
-            Self::name(master)? == self.path
-                && self.matches(&fs::symlink_metadata(&self.path)?)
-                && fd::fcntl_getfl(master)?.contains(fd::OFlags::NONBLOCK),
-            "VM_IDENTITY_UNPROVED",
-        )
-    }
-
-    pub(crate) fn attach(&mut self, command: &mut Command) -> Result<()> {
-        let slave = self.slave.take().ok_or_else(|| Fault::refuse("closed"))?;
-        command
-            .stdin(slave.try_clone()?)
-            .stdout(slave)
-            .stderr(Stdio::null());
-        Ok(())
-    }
-
-    pub(crate) fn verify_guest(&self, pid: u32) -> Result<()> {
-        self.verify_master()?;
-        for n in [0, 1] {
-            let file = fs::metadata(format!("/proc/{pid}/fd/{n}"))?;
-            require(self.matches(&file), "VM_IDENTITY_UNPROVED")?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_supervisor(&self) -> Result<()> {
-        for entry in fs::read_dir("/proc/self/fd")? {
-            if let Some(m) = existing(fs::metadata(entry?.path()))? {
-                require(!self.matches(&m), "VM_IDENTITY_UNPROVED")?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn close(&mut self) -> Result<()> {
-        if self.removed {
-            return Ok(()); // A later guest may already own this devpts index.
-        }
-        self.slave.take();
-        if self.master.is_some() {
-            self.check_supervisor()?;
-            self.verify_master()?;
-            self.master.take();
-        }
-        match fs::symlink_metadata(&self.path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.removed = true;
-                Ok(())
-            }
-            _ => Err(Fault::cleanup("serial PTY disappearance unproved")),
-        }
-    }
-}
-
-/// The leader stays waitable through the last group signal. A reaped leader never
-/// authorizes another signal, even if its PGID still exists.
-pub(crate) struct SerialChild {
-    child: Child,
-    birth: Option<u64>,
-    pidfd: Option<OwnedFd>,
-    exit: Option<SerialExit>,
-    method: &'static str,
-    grace: Duration,
-    released: bool,
-}
-
-#[derive(Clone, Copy, Serialize)]
-pub(crate) struct SerialExit {
-    pub(crate) exit_code: i32,
-    pub(crate) close_method: &'static str,
-    pub(crate) exit_to_reap_ns: u128,
-    pub(crate) grace_ns: u128,
-}
-
-impl SerialChild {
-    /// A KVM registration must never silently launch an emulated or fake guest.
-    pub(crate) fn require_kvm() -> Result<()> {
-        use nix::libc;
-        const KVM_GET_API_VERSION: libc::Ioctl = libc::_IO(0xae, 0);
-        const KVM_API_VERSION: i32 = 12;
-        let device = fd::open(
-            "/dev/kvm",
-            fd::OFlags::RDWR | fd::OFlags::CLOEXEC | fd::OFlags::NOFOLLOW,
-            fd::Mode::empty(),
-        )
-        .map(fs::File::from)
-        .map_err(|_| Fault::refuse("kvm_unavailable"))?;
-        // SAFETY: KVM_GET_API_VERSION takes no pointer; the fd outlives the ioctl.
-        require(
-            device.metadata()?.file_type().is_char_device()
-                && unsafe { libc::ioctl(device.as_raw_fd(), KVM_GET_API_VERSION, 0) }
-                    == KVM_API_VERSION,
-            "kvm_unavailable",
-        )
-    }
-
-    pub(crate) fn launcher(path: &Path, file: fs::File) -> Result<Executable> {
-        let image = FileIdentity::new(path.to_owned(), &file.metadata()?);
-        Executable::from_file(image, file, "VM_PIN_MISMATCH")
-    }
-
-    pub(crate) fn spawn(mut command: Command, images: [fs::File; 2], end: Instant) -> Result<Self> {
-        use nix::libc;
-        // SAFETY: only async-signal-safe fd operations and setsid run between fork and
-        // exec. CLOEXEC is never cleared in the supervisor; the closure owns both sealed fds.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::setsid() < 0
-                    || libc::syscall(
-                        libc::SYS_close_range,
-                        3_u32,
-                        u32::MAX,
-                        libc::CLOSE_RANGE_CLOEXEC,
-                    ) < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                for file in &images {
-                    if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        // Other session censuses must not claim this group as an escapee.
-        let mut launched = LAUNCHED.lock().map_err(Fault::cleanup)?;
-        in_time(end, "deadline")?;
-        let child = command.spawn().map_err(startup_io)?;
-        launched.insert(Pid::from_child(&child).as_raw_pid());
-        // No fallible work until the caller has retained the child.
-        Ok(Self {
-            child,
-            birth: None,
-            pidfd: None,
-            exit: None,
-            method: "natural",
-            grace: Duration::ZERO,
-            released: false,
-        })
-    }
-
-    pub(crate) fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
-    // setsid made this waitable child both the session and group leader.
-    fn pgid(&self) -> Pid {
-        Pid::from_child(&self.child)
-    }
-
-    pub(crate) fn bind(&mut self) -> Result<u64> {
-        let birth = x11::start(self.pid())?;
-        self.birth = Some(birth);
-        self.pidfd = recorded_pidfd(self.pgid(), birth);
-        self.pidfd()?;
-        self.check_leader()?;
-        Ok(birth)
-    }
-
-    pub(crate) fn pidfd(&self) -> Result<&OwnedFd> {
-        self.pidfd
-            .as_ref()
-            .ok_or_else(|| Fault::refuse("VM_IDENTITY_UNPROVED"))
-    }
-
-    fn check_leader(&self) -> Result<()> {
-        let pgid = self.pgid();
-        require(
-            self.exit.is_none()
-                && pgid.as_raw_pid() > 1
-                && getpgid(Some(pgid))? == pgid
-                && self
-                    .birth
-                    .is_some_and(|birth| x11::start(self.pid()).ok() == Some(birth)),
-            "VM_IDENTITY_UNPROVED",
-        )
-    }
-
-    fn status(&self) -> Result<Option<WaitIdStatus>> {
-        peek_exit(self.pgid())
-    }
-
-    fn wait_exit(&self, end: Instant) -> Result<bool> {
-        while self.status()?.is_none() {
-            if Instant::now() >= end {
-                return Ok(false);
-            }
-            wait_for_exit_wake(self.pidfd.as_slice(), end, Duration::from_millis(5));
-        }
-        Ok(true)
-    }
-
-    pub(crate) fn verify_live(&self, image: &FileIdentity) -> Result<()> {
-        self.check_leader()?;
-        let since = self
-            .birth
-            .ok_or_else(|| Fault::refuse("VM_IDENTITY_UNPROVED"))?;
-        image.witness(self.pid(), since, "VM_IDENTITY_UNPROVED")?;
-        require(self.status()?.is_none(), "VM_LAUNCH_EXITED")
-    }
-
-    fn group_member(&self, pid: Pid) -> Result<bool> {
-        // A group outside this namespace reads as PGID zero: compare the raw value.
-        // SAFETY: getpgid takes a process ID and no pointers.
-        let group = unsafe { nix::libc::getpgid(pid.as_raw_pid()) };
-        if group >= 0 {
-            return Ok(group == self.pgid().as_raw_pid());
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) {
-            return Ok(false);
-        }
-        Err(Fault::cleanup(error))
-    }
-
-    fn group_members(&self) -> Result<Vec<Pid>> {
-        let leader = self.pgid();
-        let mut members = Vec::new();
-        // setsid isolates the guest's group, reparented members included.
-        // The waitable leader pins the PGID during the scan.
-        for entry in fs::read_dir("/proc").map_err(Fault::cleanup)? {
-            let entry = entry.map_err(Fault::cleanup)?;
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse().ok())
-                .and_then(Pid::from_raw)
-                .filter(|&pid| pid != leader)
-            else {
-                continue;
-            };
-            if self.group_member(pid)? {
-                members.push(pid);
-            }
-        }
-        Ok(members)
-    }
-
-    fn collect(&mut self, observed: WaitIdStatus) -> Result<SerialExit> {
-        use std::os::unix::process::ExitStatusExt;
-        let code =
-            wait_exit_code(observed).ok_or_else(|| Fault::cleanup("missing serial exit status"))?;
-        let seen = Instant::now();
-        let status = self
-            .child
-            .try_wait()?
-            .ok_or_else(|| Fault::cleanup("lost serial exit"))?;
-        let exit = SerialExit {
-            exit_code: code,
-            close_method: self.method,
-            exit_to_reap_ns: seen.elapsed().as_nanos(),
-            grace_ns: self.grace.as_nanos(),
-        };
-        // Record the reap before any fallible check.
-        self.exit = Some(exit);
-        self.pidfd.take();
-        require(
-            status.code().or_else(|| status.signal().map(|n| -n)) == Some(code),
-            "VM_IDENTITY_UNPROVED",
-        )?;
-        Ok(exit)
-    }
-
-    fn release_group(&mut self) -> Result<()> {
-        if !self.released {
-            let mut launched = LAUNCHED.lock().map_err(Fault::cleanup)?;
-            require(
-                test_kill_process_group(self.pgid()) == Err(Errno::SRCH),
-                "serial_group_live",
-            )?;
-            launched.remove(&self.pgid().as_raw_pid());
-            self.released = true;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn collect_poweroff(&mut self) -> Result<bool> {
-        self.check_leader()?;
-        let Some(status) = self.status()? else {
-            return Ok(false);
-        };
-        require(
-            self.method == "natural" && status.exit_status() == Some(0),
-            "serial_exit",
-        )?;
-        require(self.group_members()?.is_empty(), "serial_group_live")?;
-        self.collect(status)?;
-        self.release_group()?;
-        Ok(true)
-    }
-
-    fn signal(&mut self, signal: Signal, method: &'static str) -> Result<()> {
-        self.check_leader()?;
-        self.status()?; // WNOWAIT also proves the leader is our child.
-        match kill_process_group(self.pgid(), signal) {
-            Ok(()) => self.method = method,
-            Err(Errno::SRCH) => (),
-            Err(e) => return Err(Fault::cleanup(e)),
-        }
-        Ok(())
-    }
-
-    pub(crate) fn close(&mut self, end: Instant) -> Result<SerialExit> {
-        if let Some(exit) = self.exit {
-            self.release_group()?;
-            return Ok(exit);
-        }
-        if self.birth.is_none() {
-            self.birth = Some(x11::start(self.pid())?);
-        }
-        self.check_leader()?;
-        let mut gone = self.status()?.is_some();
-        if !gone && self.method == "natural" {
-            in_time(end, "deadline")?;
-            self.signal(Signal::TERM, "term")?;
-            let start = Instant::now();
-            let grace = Duration::from_secs(2).min(end.saturating_duration_since(start) / 2);
-            gone = self.wait_exit(start + grace)?;
-            self.grace = start.elapsed();
-        }
-        if !gone {
-            in_time(end, "deadline")?;
-            self.signal(Signal::KILL, "kill")?;
-            require(self.wait_exit(end)?, "deadline")?;
-        }
-        let status = self
-            .status()?
-            .ok_or_else(|| Fault::cleanup("serial child still live"))?;
-        let mut members = self.group_members()?;
-        if !members.is_empty() {
-            in_time(end, "deadline")?;
-            // Sweep survivors while the exited leader pins the group, then reap
-            // adopted descendants by their own pidfds.
-            self.signal(Signal::KILL, self.method)?;
-            loop {
-                in_time(end, "deadline")?;
-                for pid in members {
-                    let handle = match pidfd_open(pid, PidfdFlags::empty()) {
-                        Ok(handle) => handle,
-                        Err(Errno::SRCH) => continue,
-                        Err(error) => return Err(Fault::cleanup(error)),
-                    };
-                    if !self.group_member(pid)? {
-                        continue;
-                    }
-                    match waitid(
-                        WaitId::PidFd(handle.as_fd()),
-                        WaitIdOptions::EXITED | WaitIdOptions::NOHANG,
-                    ) {
-                        Ok(_) | Err(Errno::INTR | Errno::CHILD) => (),
-                        Err(error) => return Err(Fault::cleanup(error)),
-                    }
-                }
-                members = self.group_members()?;
-                if members.is_empty() {
-                    break;
-                }
-                wait_for_exit_wake(&[], end, Duration::from_millis(5));
-            }
-        }
-        let exit = self.collect(status)?;
-        self.release_group()?;
-        Ok(exit)
-    }
 }
 
 fn open_cleanup_deadline(until: Instant) -> Instant {
@@ -1471,6 +1026,51 @@ fn clients(x: &X, program: bool, mut claim: impl FnMut(u32, bool) -> Result<bool
     Ok(())
 }
 
+/// A separate reader of the private root, and the process that ends last in its session. Looking
+/// there must never refresh an input grant or consume events on the agent's connection.
+pub(crate) struct KeptScreen(X, (u32, u64));
+
+impl KeptScreen {
+    pub(crate) fn new(opened: &Value) -> Result<Self> {
+        let display = x11::display_number(opened["display"].as_str().unwrap_or_default())?;
+        let auth = Path::new(opened["xauthority"].as_str().unwrap_or_default());
+        let server = opened["xvfb_pid"].as_u64().map(|pid| pid as u32);
+        let last = opened.get("app").unwrap_or(&opened["binding"]);
+        let last = last["pid"].as_u64().zip(last["start_time"].as_u64());
+        let (pid, birth) = last.ok_or_else(|| Fault::refuse("stale_process"))?;
+        let x = x11::connect(display, &x11::cookie(auth, display)?, server)?;
+        Ok(Self(x, (pid as u32, birth)))
+    }
+
+    /// Whether the program has ended. One without a window for a while can still open the next.
+    pub(crate) fn over(&self) -> bool {
+        let (pid, birth) = self.1;
+        !x11::process_identity(pid).is_ok_and(|(since, _)| since == birth)
+    }
+
+    pub(crate) fn title(&self) -> Result<Option<String>> {
+        let x = &self.0;
+        for id in x
+            .query_tree(x11::root(x))?
+            .reply()?
+            .children
+            .into_iter()
+            .rev()
+        {
+            let Some(a) = x11::sibling_reply(id, x.get_window_attributes(id)?.reply())? else {
+                continue;
+            };
+            if a.class == WindowClass::INPUT_OUTPUT
+                && a.map_state == MapState::VIEWABLE
+                && !a.override_redirect
+            {
+                return Ok(Some(x11::title(x, id)?.chars().take(200).collect()));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Standalone gedit: private keyfile settings, no session or system bus.
 fn gedit(
     binary: &Executable,
@@ -1562,13 +1162,14 @@ fn process_name(pid: impl std::fmt::Display) -> Option<String> {
     simple_name(comm.trim_end_matches('\n'))
 }
 
-/// Whether a host adoptee names this instance's private HOME. Only a process the
-/// instance started inherits it; an unreadable environment proves nothing.
-fn instance_escapee(pid: i32, home: &Path) -> bool {
-    let mut entry = b"HOME=".to_vec();
-    entry.extend_from_slice(home.as_os_str().as_bytes());
+/// The variable that names the instance of a program. A home and a display can have several.
+const SESSION_MARK: &str = "STANDPOINT_SESSION";
+
+/// Whether a host adoptee has this instance's own `mark` in its environment. Only a process
+/// the instance started inherits it; an unreadable environment proves nothing.
+fn instance_escapee(pid: i32, mark: &std::ffi::OsStr) -> bool {
     fs::read(format!("/proc/{pid}/environ"))
-        .is_ok_and(|environ| environ.split(|&b| b == 0).any(|e| e == entry))
+        .is_ok_and(|environ| environ.split(|&b| b == 0).any(|e| e == mark.as_bytes()))
 }
 
 #[derive(Serialize)]
@@ -1717,7 +1318,8 @@ struct Group {
 
 const STDERR_TAIL_BYTES: usize = 512;
 const STDERR_TAIL_LINES: usize = 3;
-const STDERR_CAPTURE_BYTES: usize = 8192;
+const STDERR_CAPTURE_BYTES: usize = 64 * 1024;
+const START_BYTES: usize = 4096;
 
 #[derive(Default)]
 enum StderrEscape {
@@ -1756,21 +1358,47 @@ impl StderrEscape {
 struct StderrBuffer {
     bytes: Vec<u8>,
     partial_start: bool,
+    first: Vec<u8>,
+    eof: bool,
+}
+
+// Hand the reader of this launch to the opening IPC worker. Only the kept
+// resident retains a copy, and only for the lifetime of this program.
+thread_local! {
+    pub(crate) static PROGRAM_OUTPUT: std::cell::Cell<Option<ProgramOutput>> = const { std::cell::Cell::new(None) };
+}
+pub(crate) struct ProgramOutput(Arc<Mutex<StderrBuffer>>, Vec<String>);
+impl ProgramOutput {
+    pub(crate) fn read(&self) -> String {
+        let tail = self.0.lock().unwrap();
+        let mut lines = tail.bytes.split(|&byte| byte == b'\n');
+        if tail.partial_start {
+            lines.next();
+        }
+        if !tail.eof {
+            lines.next_back();
+        }
+        redact_lines(lines, &self.1, STDERR_CAPTURE_BYTES, usize::MAX)
+    }
 }
 
 struct LaunchStderr {
     reader: Arc<UnixStream>,
     buffer: Arc<Mutex<StderrBuffer>>,
     done: mpsc::Receiver<bool>,
+    /// What the program was given and a receipt must not repeat.
+    secrets: Vec<String>,
 }
 
 impl LaunchStderr {
-    fn start() -> io::Result<(Self, OwnedFd)> {
+    fn start(secrets: Vec<String>) -> io::Result<(Self, OwnedFd)> {
         let (reader, writer) = UnixStream::pair()?;
         let reader = Arc::new(reader);
         let buffer = Arc::new(Mutex::new(StderrBuffer {
             bytes: Vec::with_capacity(STDERR_CAPTURE_BYTES),
             partial_start: false,
+            first: Vec::new(),
+            eof: false,
         }));
         let (finished, done) = mpsc::channel();
         let source = Arc::clone(&reader);
@@ -1794,6 +1422,8 @@ impl LaunchStderr {
                     }
                 }
                 let mut tail = output.lock().unwrap();
+                let count = retained.min(START_BYTES - tail.first.len());
+                tail.first.extend_from_slice(&chunk[..count]);
                 let overflow = (tail.bytes.len() + retained).saturating_sub(STDERR_CAPTURE_BYTES);
                 if overflow > 0 {
                     tail.partial_start = tail.bytes[overflow - 1] != b'\n';
@@ -1801,14 +1431,29 @@ impl LaunchStderr {
                 }
                 tail.bytes.extend_from_slice(&chunk[..retained]);
             };
+            output.lock().unwrap().eof = eof;
             let _ = finished.send(eof);
         })?;
         let capture = Self {
             reader,
             buffer,
             done,
+            secrets,
         };
         Ok((capture, writer.into()))
+    }
+
+    fn first(&self) -> String {
+        let buffer = self.buffer.lock().unwrap();
+        let mut lines = buffer.first.split(|&byte| byte == b'\n');
+        if !buffer.eof || buffer.first.len() == START_BYTES {
+            lines.next_back();
+        }
+        // Redaction can expand a short path. Keep the beginning of the
+        // diagnostics even when their redacted form exceeds the byte limit.
+        let mut first = redact_lines(lines, &self.secrets, usize::MAX, usize::MAX);
+        first.truncate(first.floor_char_boundary(START_BYTES));
+        first
     }
 
     fn tail(&self, exited: bool) -> String {
@@ -1830,7 +1475,7 @@ impl LaunchStderr {
         }
         // A clipped prefix may hold part of a path or secret: never publish it.
         let clipped = tail.partial_start.then_some(b"[truncated]".as_slice());
-        redact_stderr_tail(clipped.into_iter().chain(lines))
+        redact_stderr_tail(clipped.into_iter().chain(lines), &self.secrets)
     }
 }
 
@@ -1840,12 +1485,25 @@ impl Drop for LaunchStderr {
     }
 }
 
-fn redact_stderr_tail<'a>(lines: impl DoubleEndedIterator<Item = &'a [u8]>) -> String {
+fn redact_stderr_tail<'a>(
+    lines: impl DoubleEndedIterator<Item = &'a [u8]>,
+    given: &[String],
+) -> String {
+    redact_lines(lines, given, STDERR_TAIL_BYTES, STDERR_TAIL_LINES)
+}
+
+fn redact_lines<'a>(
+    lines: impl DoubleEndedIterator<Item = &'a [u8]>,
+    given: &[String],
+    limit: usize,
+    line_limit: usize,
+) -> String {
     let paths = ["HOME", "TMPDIR", "XDG_RUNTIME_DIR"]
         .map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()));
-    let secrets = stderr_secret_values(std::env::vars_os());
+    let mut secrets = stderr_secret_values(std::env::vars_os());
+    secrets.extend_from_slice(given);
     let mut tail = Vec::new();
-    let mut remaining = STDERR_TAIL_BYTES;
+    let mut remaining = limit;
     for line in lines.rev() {
         let line: String = String::from_utf8_lossy(line)
             .chars()
@@ -1866,7 +1524,7 @@ fn redact_stderr_tail<'a>(lines: impl DoubleEndedIterator<Item = &'a [u8]>) -> S
         }
         remaining -= line.len();
         tail.push(line);
-        if remaining <= 1 || tail.len() == STDERR_TAIL_LINES {
+        if remaining <= 1 || tail.len() == line_limit {
             break;
         }
         remaining -= 1;
@@ -1876,7 +1534,15 @@ fn redact_stderr_tail<'a>(lines: impl DoubleEndedIterator<Item = &'a [u8]>) -> S
 }
 
 fn secret_name(name: &str) -> bool {
-    name.to_ascii_uppercase().split(['_', '-']).any(|part| {
+    let name = name.to_ascii_uppercase();
+    // PGPASSWORD, MYSQL_PWD and GH_PAT, but not the current folder.
+    if ["PASSWORD", "PWD", "PAT"]
+        .iter()
+        .any(|end| name.ends_with(end))
+    {
+        return !matches!(name.as_str(), "PWD" | "OLDPWD") && !name.ends_with("COMPAT");
+    }
+    name.split(['_', '-']).any(|part| {
         [
             "TOKEN",
             "TOKENS",
@@ -2560,6 +2226,9 @@ fn with_launch_stderr(mut error: Fault, stage: &str, group: Option<&Group>) -> F
     }
     let mut detail = launch_stage_detail(&mut error, stage, exit_status);
     detail["child_stderr_tail"] = json!(tail);
+    if let Some(capture) = group.and_then(|group| group.launch_stderr.as_ref()) {
+        detail["child_output"] = json!(capture.first());
+    }
     if tail.is_none() {
         detail["launch_reason"] = detail["reason"].clone();
     }
@@ -3121,6 +2790,133 @@ impl Launch {
     }
 }
 
+/// Where the home of a program is.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Home {
+    /// A folder of the session, which goes with it.
+    #[default]
+    New,
+    /// A folder that Standpoint keeps under a name.
+    Named(PathBuf),
+    /// The home of the person who runs the server.
+    Mine(PathBuf),
+}
+
+/// What an operator decides about the surroundings of a program or a browser. A value of `env` or
+/// of the person has no printed form here, so that no receipt and no log can repeat it.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Surroundings {
+    cwd: Option<PathBuf>,
+    home: Home,
+    /// What passes on from the person: language, time zone and proxy, or with their home everything.
+    person: BTreeMap<String, String>,
+    /// What the operator adds. A name without a value is taken away.
+    env: BTreeMap<String, Option<String>>,
+    /// Whether a file may run with the rights of its owner, as `sudo` does.
+    privileges: bool,
+}
+
+/// What leads to the windows of the session and to their names. Nobody else gives it.
+const OURS: [&str; 3] = ["DISPLAY", "XAUTHORITY", "AT_SPI_BUS_ADDRESS"];
+/// What would lead a program from there to the desktop of the person, or names a place that is
+/// only the server's. `PATH` is joined with the folders of a login.
+const NOT_PASSED: [&str; 17] = [
+    "CLUTTER_BACKEND",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DESKTOP_STARTUP_ID",
+    "ELECTRON_OZONE_PLATFORM_HINT",
+    "GDK_BACKEND",
+    "MOZ_ENABLE_WAYLAND",
+    "NO_AT_BRIDGE",
+    "OLDPWD",
+    "PATH",
+    "PWD",
+    "QT_QPA_PLATFORM",
+    "SDL_VIDEODRIVER",
+    "SESSION_MANAGER",
+    "WAYLAND_DISPLAY",
+    "WAYLAND_SOCKET",
+    "XDG_ACTIVATION_TOKEN",
+    "XDG_SESSION_TYPE",
+];
+
+impl Surroundings {
+    /// Lay what passes on from the person, and then what the operator names, over what the
+    /// session gives.
+    fn lay_over(&self, cmd: &mut Command) -> Result<()> {
+        require(
+            self.env.iter().all(|(name, value)| {
+                !name.is_empty()
+                    && !name.contains(['=', '\0'])
+                    && !OURS.contains(&name.as_str())
+                    && value.as_ref().is_none_or(|value| !value.contains('\0'))
+            }),
+            "invalid_arguments",
+        )?;
+        cmd.envs(self.person.iter().filter(|(name, value)| {
+            let name = name.as_str();
+            let language = name == "LANG" || name.starts_with("LC_");
+            !OURS.contains(&name) && !NOT_PASSED.contains(&name) && (!language || spoken(value))
+        }));
+        for (name, value) in &self.env {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+        }
+        if let Some(cwd) = &self.cwd {
+            require(
+                cwd.is_absolute() && cwd.is_dir() && access(cwd, fd::Access::EXEC_OK).is_ok(),
+                "cwd_unavailable",
+            )?;
+            cmd.current_dir(cwd);
+        }
+        Ok(())
+    }
+
+    /// What the last lines of a program must not repeat: each value that the operator gave, and
+    /// each credential in the environment that it started with, also in the address of a proxy.
+    fn secrets(&self, cmd: &Command) -> Vec<String> {
+        let credentials = cmd
+            .get_envs()
+            .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())));
+        let signed = self.person.values().filter(|value| value.contains('@'));
+        let given = self.env.values().flatten().chain(signed);
+        stderr_secret_values(credentials.chain(given.map(|value| ("SECRET".into(), value.into()))))
+    }
+
+    /// What a receipt says of it: names, never a value.
+    fn receipt(&self) -> Value {
+        let home = match self.home {
+            Home::New => "new",
+            Home::Named(_) => "named",
+            Home::Mine(_) => "mine",
+        };
+        json!({"cwd":self.cwd,"home":home,"env":self.env.keys().collect::<Vec<_>>(),
+            "privileges":self.privileges})
+    }
+}
+
+/// Whether this system has a language. A program that is told another one falls back to ASCII.
+fn spoken(language: &str) -> bool {
+    use nix::libc;
+
+    let Ok(name) = std::ffi::CString::new(language) else {
+        return false;
+    };
+    // SAFETY: the name outlives both calls, and a found locale is freed once.
+    let found = unsafe {
+        let locale = libc::newlocale(libc::LC_ALL_MASK, name.as_ptr(), std::ptr::null_mut());
+        if !locale.is_null() {
+            libc::freelocale(locale);
+        }
+        !locale.is_null()
+    };
+    found && !matches!(language, "" | "C" | "POSIX")
+}
+
 /// A run-owned seed directory pinned by identity and its `manifest.json` digest.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3425,6 +3221,90 @@ fn signal_tree(root: Pid, signal: Signal) -> bool {
     sent
 }
 
+/// The guard of this resident, and where a process of the session tells it its number.
+static GUARD: std::sync::OnceLock<(Pid, UnixStream)> = std::sync::OnceLock::new();
+
+/// Leave a guard beside this process, before its first thread. Their line closes when this
+/// process ends, in whatever way. Then the guard ends what the session still has. Until then it
+/// waits in one read.
+pub fn leave_guard(socket: &Path, work: &Path) -> Result<()> {
+    let (mut line, report) = UnixStream::pair()?;
+    // The pipes of Chrome take 3 and 4 in a child, so this end moves out of their way.
+    let report = UnixStream::from(rustix::io::fcntl_dupfd_cloexec(report, 5)?);
+    // SAFETY: this process has one thread, so the child can go on like any other process. The
+    // reservation of the display at 0 stays with the resident alone.
+    unsafe {
+        match libc::fork() {
+            0 => drop(report),
+            pid => {
+                let guard = Pid::from_raw(pid.max(0)).ok_or_else(io::Error::last_os_error)?;
+                let _ = GUARD.set((guard, report));
+                return Ok(());
+            }
+        }
+        libc::setsid();
+        libc::prctl(libc::PR_SET_NAME, c"standpoint-end".as_ptr());
+        libc::dup2(line.as_raw_fd(), 0);
+    }
+    let (mut started, mut pid) = (vec![], [0; 4]);
+    while line.read_exact(&mut pid).is_ok() {
+        let pid = Pid::from_raw(i32::from_ne_bytes(pid));
+        started.extend(pid.and_then(|p| Some((p, pidfd_open(p, PidfdFlags::empty()).ok()?))));
+    }
+    let (began, now, mut asked) = (Instant::now(), Default::default(), false);
+    while began.elapsed() < Duration::from_secs(4) {
+        started.retain(|(_, h)| poll(&mut [PollFd::new(h, PollFlags::IN)], Some(&now)) != Ok(1));
+        if started.is_empty() {
+            break;
+        }
+        let late = began.elapsed() > Duration::from_millis(1500);
+        let signal = if late { Signal::KILL } else { Signal::TERM };
+        for &(root, _) in started.iter().filter(|_| late || !asked) {
+            // The first process of a program adopts what its children leave, so it goes last.
+            if !signal_tree(root, signal) || !late {
+                let _ = kill_process_group(root, signal);
+            }
+        }
+        asked = true;
+        thread::sleep(Duration::from_millis(20));
+    }
+    // The journal of the actions has the texts that were typed.
+    for entry in fs::read_dir(work).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if name.as_bytes().starts_with(b"act-") || name.as_bytes().starts_with(b".stage-") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    // A resident that ends by itself has removed its socket.
+    if fs::remove_file(socket).is_ok() {
+        let _ = socket.parent().map(fs::remove_dir);
+    }
+    std::process::exit(0)
+}
+
+/// The session is over. The guard ends what is still there and goes before this process does.
+pub fn dismiss_guard() {
+    if let Some((guard, line)) = GUARD.get() {
+        let _ = line.shutdown(std::net::Shutdown::Both);
+        let _ = waitid(WaitId::Pid(*guard), WaitIdOptions::EXITED);
+    }
+}
+
+/// Have the child tell the guard its number before it becomes another program.
+fn guarded(cmd: &mut Command) {
+    let Some(line) = GUARD.get().map(|(_, line)| line.as_raw_fd()) else {
+        return;
+    };
+    // SAFETY: both calls are safe between fork and exec, and the line stays open.
+    unsafe {
+        cmd.pre_exec(move || {
+            let pid = libc::getpid();
+            libc::send(line, (&raw const pid).cast(), 4, libc::MSG_NOSIGNAL);
+            Ok(())
+        });
+    }
+}
+
 /// Start a program below a first process of its own. That process adopts what a launcher
 /// detaches or forgets, starts the services that the private bus asks for, and ends when nothing
 /// is left, with the exit of the program. So the tree below it is the session.
@@ -3433,6 +3313,7 @@ fn below_first_process(
     entry: &Path,
     text: bool,
     services: Option<(Vec<String>, fs::File)>,
+    privileges: bool,
 ) -> Result<()> {
     use nix::libc;
 
@@ -3488,8 +3369,8 @@ fn below_first_process(
     // before the fork and that this closure owns.
     unsafe {
         let run = move |program: &Words, argv: &Words, signals: &libc::sigset_t| {
-            // Nothing outlives the first process, and nothing gains rights that this account
-            // lacks: a set-user-ID file runs without them.
+            // Nothing outlives the first process. Unless the operator asked for it, nothing gains
+            // rights that this account lacks: a set-user-ID file runs without them.
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             libc::sigprocmask(libc::SIG_SETMASK, signals, std::ptr::null_mut());
             libc::execve(program.first(), argv.all(), environment.all());
@@ -3499,7 +3380,7 @@ fn below_first_process(
             let mut signals = std::mem::zeroed::<libc::sigset_t>();
             libc::sigfillset(&mut all);
             if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) < 0
-                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+                || !privileges && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
                 || libc::sigprocmask(libc::SIG_BLOCK, &all, &mut signals) < 0
             {
                 return Err(last());
@@ -4478,6 +4359,8 @@ pub struct Owned {
     program: Option<Program>,
     program_access: Option<ProgramAccess>,
     program_bus_service: Option<(zbus::Connection, tokio::runtime::Runtime)>,
+    pub(crate) surroundings: Surroundings,
+    home_lease: Option<fs::File>,
 }
 impl Owned {
     pub fn new(work: &Path, display: u16) -> Result<Self> {
@@ -4506,6 +4389,8 @@ impl Owned {
             close_phases: BrowserClosePhases::default(),
             owner: None,
             directory,
+            surroundings: Surroundings::default(),
+            home_lease: None,
             dir,
             display,
             children: vec![],
@@ -4565,10 +4450,78 @@ impl Owned {
         Ok(socket)
     }
 
+    /// A program makes sockets in both folders, and the names have to fit.
     fn program_runtime_env(&self, cmd: &mut Command) {
         if let Some((path, _)) = &self.socket_dir {
-            cmd.env("XDG_RUNTIME_DIR", path);
+            cmd.env("XDG_RUNTIME_DIR", path).env("TMPDIR", path);
         }
+    }
+
+    /// The one place where the environment of a program is put together: what the session gives,
+    /// then what passes on from the person, and last what the operator names.
+    fn surround(
+        &self,
+        cmd: &mut Command,
+        binary: &ProgramExecutable,
+        (display, auth, bus): (&str, &Path, &str),
+    ) -> Result<()> {
+        let given = &self.surroundings;
+        let home = match &given.home {
+            Home::New => &self.dir,
+            Home::Named(home) | Home::Mine(home) => home,
+        };
+        private_env(cmd, home, display, auth)
+            .current_dir(&self.dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", bus)
+            .env_remove("DBUS_SYSTEM_BUS_ADDRESS");
+        program_env(cmd, bus, self.program_access.is_some());
+        self.program_runtime_env(cmd);
+        if matches!(given.home, Home::Mine(_)) {
+            // Its own folders and settings are where the person's programs look for them.
+            for name in [
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_STATE_HOME",
+                "TMPDIR",
+                "GIO_USE_VFS",
+                "GTK_USE_PORTAL",
+                "GSETTINGS_BACKEND",
+            ] {
+                cmd.env_remove(name);
+            }
+        } else {
+            // A silent output that keeps time, for programs that do not start without one.
+            cmd.env("SDL_AUDIODRIVER", "dummy")
+                .env("ALSOFT_DRIVERS", "null");
+        }
+        cmd.env("PATH", binary.search_path(given.person.get("PATH"))?);
+        given.lay_over(cmd)
+    }
+
+    /// Keep a named home from its deletion while a session uses it. Several can use it at once.
+    fn hold_home(&mut self) -> Result<()> {
+        let Home::Named(path) = &self.surroundings.home else {
+            return Ok(());
+        };
+        let home = profile::read_directory(path)
+            .map_err(on_refusal(|| Fault::refuse("persistent_home_unsafe")))?;
+        let m = home.metadata()?;
+        require(m.uid() == getuid().as_raw(), "persistent_home_unsafe")?;
+        let until = Instant::now() + Duration::from_secs(1);
+        while fd::flock(&home, fd::FlockOperation::NonBlockingLockShared).is_err() {
+            // A list of the homes holds each one for a moment.
+            in_time(until, "persistent_home_in_use")?;
+            thread::sleep(Duration::from_millis(10));
+        }
+        // A deletion can have come first and left this handle on a removed folder.
+        require(
+            fs::symlink_metadata(path)
+                .is_ok_and(|now| (now.dev(), now.ino()) == (m.dev(), m.ino())),
+            "persistent_home_in_use",
+        )?;
+        self.home_lease = Some(home);
+        Ok(())
     }
 
     // Chrome's singleton markers live in the user-data root: the fixture root, else the clone.
@@ -4605,7 +4558,7 @@ impl Owned {
     }
 
     fn launch_application(&mut self, cmd: &mut Command) -> Result<(u32, u64)> {
-        let (capture, errors) = LaunchStderr::start()
+        let (capture, errors) = LaunchStderr::start(self.surroundings.secrets(cmd))
             .map(|(capture, errors)| (Some(capture), errors.into()))
             .unwrap_or_else(|_| (None, Stdio::null()));
         let launched = self.spawn(cmd, errors, capture);
@@ -4625,8 +4578,15 @@ impl Owned {
         let (entry, text) = binary.map_or((program.as_path(), false), |binary| {
             (binary.entry(), binary.text)
         });
-        below_first_process(cmd, entry, text, services)?;
-        let (capture, output) = LaunchStderr::start().map_err(startup_io)?;
+        cmd.env(SESSION_MARK, &self.dir);
+        guarded(cmd); // The first process never comes to what is added after it.
+        below_first_process(cmd, entry, text, services, self.surroundings.privileges)?;
+        let (capture, output) =
+            LaunchStderr::start(self.surroundings.secrets(cmd)).map_err(startup_io)?;
+        PROGRAM_OUTPUT.set(Some(ProgramOutput(
+            capture.buffer.clone(),
+            capture.secrets.clone(),
+        )));
         cmd.stdout(output.try_clone().map_err(startup_io)?);
         let launched = self.spawn(cmd, output.into(), Some(capture));
         // Drop the command's writers so an exited child yields EOF.
@@ -4648,6 +4608,7 @@ impl Owned {
         if let Some(end) = open_deadline() {
             in_time(end, "deadline")?;
         }
+        guarded(cmd);
         let child = cmd
             .stderr(errors)
             .process_group(0)
@@ -5108,6 +5069,7 @@ impl Owned {
                         .write_all(settings.as_bytes())?;
                 }
                 cmd.args(open.iter().map(|o| exchange.join(o)));
+                self.program_runtime_env(&mut cmd);
                 (cmd, Some(binary), None)
             }
             Launch::Argv { argv } => {
@@ -5125,10 +5087,7 @@ impl Owned {
                     Some(binary) => binary.command(),
                     None => Command::new(&argv[0]),
                 };
-                private_env(&mut cmd, &self.dir, &display, &auth)
-                    .current_dir(seeded_cwd.unwrap_or(&self.dir))
-                    .env("DBUS_SESSION_BUS_ADDRESS", &bus)
-                    .args(&argv[1..]);
+                cmd.args(&argv[1..]);
                 if let Some(binary) = &binary {
                     match self.program_registry(&display, &auth, &bus, identity, deadline) {
                         Ok((access, dependency)) => {
@@ -5141,13 +5100,19 @@ impl Owned {
                                 json!({"status":"unavailable","reason":error.code});
                         }
                     }
-                    program_env(&mut cmd, &bus, self.program_access.is_some());
-                    cmd.env("PATH", binary.search_path()?);
+                    self.hold_home()?;
+                    self.surround(&mut cmd, binary, (&display, &auth, &bus))?;
+                    info["environment"] = self.surroundings.receipt();
+                } else {
+                    private_env(&mut cmd, &self.dir, &display, &auth)
+                        .current_dir(seeded_cwd.unwrap_or(&self.dir))
+                        .env("DBUS_SESSION_BUS_ADDRESS", &bus);
+                    self.program_runtime_env(&mut cmd);
+                    self.surroundings.lay_over(&mut cmd)?;
                 }
                 (cmd, None, services)
             }
         };
-        self.program_runtime_env(&mut cmd);
         in_time(deadline, "deadline")?;
         trace.application = Some(self.children.len());
         let (pid, start) = self
@@ -5168,7 +5133,15 @@ impl Owned {
         if let Some(started) = AUDISS39_PROGRAM_SPAWNED.take() {
             started(pid, server.0);
         }
-        let until = deadline.min(Instant::now() + WINDOW_TIMEOUT);
+        // A large program can take long for its first window, and has the whole opening for it. The
+        // last second goes to the reason if none comes.
+        let until = if binary.is_some() {
+            deadline
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or(deadline)
+        } else {
+            deadline.min(Instant::now() + WINDOW_TIMEOUT)
+        };
         #[cfg(test)]
         let until = GTE_PROGRAM_WINDOW
             .take()
@@ -5546,7 +5519,9 @@ impl Owned {
     /// Census host adoptees. TERM, then KILL after a grace, each escapee proved to be
     /// this instance's; an unproved one is only named.
     fn census_escapes(&mut self) -> Result<()> {
-        let home = self.dir.clone();
+        let mut mark = OsString::from(SESSION_MARK);
+        mark.push("=");
+        mark.push(&self.dir);
         let p = self.program.as_mut().unwrap();
         let started = Instant::now();
         let deadline = open_cleanup_deadline(started + Duration::from_secs(2));
@@ -5567,7 +5542,7 @@ impl Owned {
                     continue;
                 };
                 // Ownership, once proved, survives an exit or a rewritten environment.
-                if termed.contains_key(&(pid, birth)) || instance_escapee(pid, &home) {
+                if termed.contains_key(&(pid, birth)) || instance_escapee(pid, &mark) {
                     if let std::collections::btree_map::Entry::Vacant(entry) =
                         termed.entry((pid, birth))
                     {
@@ -5820,6 +5795,7 @@ impl Owned {
             // Otherwise Chrome's crash service uses the default data directory.
             cmd.env("BREAKPAD_DUMP_LOCATION", self.dir.join("Crash Reports"))
                 .arg("--disable-breakpad");
+            self.surroundings.lay_over(&mut cmd)?;
         } else {
             cmd.env("DISPLAY", &display)
                 .env("XAUTHORITY", &auth)
@@ -6823,609 +6799,7 @@ pub fn attach(display: u16, auth: &Path, xid: u32, pid: u32, since: u64) -> Resu
 pub(crate) mod tests {
     use super::*;
     use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::{
-        fs::{DirBuilderExt, PermissionsExt},
-        net::{SocketAddr, UnixListener},
-    };
-
-    // Tests that census or spawn share the host's child table.
-    static SERIAL: Mutex<()> = Mutex::new(());
-    pub(super) const FIXTURE_READY: Duration =
-        Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 3 });
-    pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(super) fn work() -> PathBuf {
-        work_at(&std::env::temp_dir().canonicalize().unwrap())
-    }
-
-    pub(super) fn work_at(root: &Path) -> PathBuf {
-        let dir = root.join(format!("sp-program-{}", &token().unwrap()[..16]));
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn expired_startup_spawn_guard_refuses_without_a_child() {
-        let _serial = serial();
-        let work = work();
-        let mut owned = Owned::new(&work, 159).unwrap();
-        let budget = RequestBudget::current(Kind::Ordinary).limit(Duration::from_millis(500));
-        let before = AUDISS39_STARTUP_SPAWNS.get();
-        let result = crate::authority::with_open_budget(budget, Kind::Ordinary, || {
-            owned.spawn(&mut Command::new("/usr/bin/true"), Stdio::null(), None)
-        });
-        owned.rollback().unwrap();
-        fs::remove_dir(&work).unwrap();
-        assert_eq!(AUDISS39_STARTUP_SPAWNS.get(), before);
-        assert_eq!(result.unwrap_err().code, "deadline");
-    }
-
-    #[test]
-    fn expired_startup_secrets_probe_never_connects() {
-        let work = work();
-        let mut owned = Owned::new(&work, 159).unwrap();
-        let socket = owned.bus_socket();
-        let bus = UnixListener::bind(&socket).unwrap();
-        bus.set_nonblocking(true).unwrap();
-        owned.secrets.granted = true;
-        let budget = RequestBudget::current(Kind::OwnedOpen).limit(Duration::from_millis(500));
-        let receipt =
-            crate::authority::with_open_budget(budget, Kind::OwnedOpen, || owned.secrets_receipt());
-        let connection = bus.accept();
-        drop(bus);
-        fs::remove_file(socket).unwrap();
-        owned.rollback().unwrap();
-        fs::remove_dir(&work).unwrap();
-        assert_eq!(receipt["secrets_grant"], "scoped_proxy");
-        assert_eq!(connection.unwrap_err().kind(), io::ErrorKind::WouldBlock);
-    }
-
-    #[test]
-    fn gtcx_uncaptured_stderr_keeps_native_launch_reason() {
-        for stage in ["browser_launch", "program_open"] {
-            let error = with_launch_stderr(Fault::refuse("launcher_exited"), stage, None);
-            let detail: Value = serde_json::from_str(&error.detail).unwrap();
-            assert_eq!(detail["reason"], "launcher_exited");
-            assert_eq!(detail["child_stderr_tail"], Value::Null);
-        }
-        let parse = serde_json::from_str::<Value>("!").unwrap_err();
-        let error = browser_open_stage(parse.into(), "cdp_attach", None);
-        let detail: Value = serde_json::from_str(&error.detail).unwrap();
-        assert_eq!(error.code, "invalid_message");
-        assert_eq!(detail["reason"], error.code);
-        assert!(
-            detail["detail"]
-                .as_str()
-                .unwrap()
-                .contains("expected value")
-        );
-    }
-
-    #[test]
-    fn stay9_local_nss_sources_require_both_account_databases() {
-        let local = "passwd: files systemd # local accounts\ngroup: compat\nhosts: dns\n";
-        assert!(local_account_sources(local, |_| Some(false)).is_some());
-        assert!(local_account_sources(local, |db| Some(db == "group")).is_none());
-        for policy in [
-            local.replace("systemd", "sss"),
-            local.replace("compat", "files ldap"),
-            format!("{local}group_compat: nis\n"),
-            format!("{local}initgroups: sss\n"),
-            format!("{local}passwd: winbind\n"),
-            local.replace("group: compat\n", ""),
-        ] {
-            assert!(local_account_sources(&policy, |_| Some(false)).is_none());
-        }
-    }
-
-    #[test]
-    fn temporary_root_refuses_unusable_paths() {
-        let work = work();
-        let file = work.join("file");
-        fs::File::create(&file).unwrap();
-        let mut refused = vec![work.join("missing"), file];
-        for (name, mode) in [
-            ("group-writable", 0o770),
-            ("setgid", 0o2700),
-            ("read-only", 0o500),
-            ("sticky", 0o1777),
-        ] {
-            if getuid().as_raw() == 0 && matches!(name, "read-only" | "sticky") {
-                continue;
-            }
-            let path = work.join(name);
-            fs::create_dir(&path).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            if name == "sticky" {
-                let child = path.join("private");
-                fs::DirBuilder::new().mode(0o700).create(&child).unwrap();
-                refused.push(child);
-            }
-            refused.push(path);
-        }
-        let admitted = validate_temporary_root(&work);
-        let results: Vec<_> = refused
-            .iter()
-            .map(|path| validate_temporary_root(path))
-            .collect();
-        fs::remove_dir_all(&work).unwrap();
-
-        assert_eq!(admitted.unwrap(), work);
-        for (path, result) in refused.iter().zip(results) {
-            let fault = result.expect_err("an unusable temporary directory was admitted");
-            assert_eq!(fault.code, "tmpdir_unusable");
-            assert_eq!(fault.detail, format!("unusable TMPDIR: {}", path.display()));
-        }
-    }
-
-    #[test]
-    fn chrome_temporary_directory_selects_short_trusted_root() {
-        let work = work_at(Path::new("/tmp"));
-        let configured = work.join("configured");
-        let long_configured = work.join("t".repeat(90));
-        let runtime = work.join("runtime");
-        let public_runtime = work.join("public");
-        let long_runtime = work.join("x".repeat(90));
-        let fallback = work.join("fallback");
-        for path in [
-            &configured,
-            &long_configured,
-            &runtime,
-            &public_runtime,
-            &long_runtime,
-            &fallback,
-        ] {
-            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
-        }
-        fs::set_permissions(&public_runtime, fs::Permissions::from_mode(0o755)).unwrap();
-
-        for (root, xdg, expected, prefix) in [
-            (&work, Some(&runtime), &work, "standpoint-chrome-"),
-            (&configured, Some(&runtime), &configured, "c-"),
-            (&long_configured, Some(&runtime), &runtime, "sp-"),
-            (&long_configured, None, &fallback, "sp-"),
-            (&long_configured, Some(&public_runtime), &fallback, "sp-"),
-            (&long_configured, Some(&long_runtime), &fallback, "sp-"),
-        ] {
-            let (path, directory) =
-                chrome_temporary_directory(root, xdg.map(PathBuf::as_path), &fallback).unwrap();
-            assert_eq!(path.parent(), Some(expected.as_path()));
-            let name = path.file_name().unwrap().to_str().unwrap();
-            let token = name.strip_prefix(prefix).unwrap();
-            assert_eq!(token.len(), 8);
-            assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
-            let metadata = directory.metadata().unwrap();
-            assert_eq!(metadata.uid(), getuid().as_raw());
-            assert_eq!(metadata.mode() & 0o7777, 0o700);
-            remove_private_directory(&path, &directory).unwrap();
-            assert!(!path.exists());
-        }
-        for path in [
-            configured,
-            long_configured,
-            runtime,
-            public_runtime,
-            long_runtime,
-            fallback,
-            work,
-        ] {
-            fs::remove_dir(path).unwrap();
-        }
-    }
-
-    #[test]
-    fn chrome_temporary_directory_refuses_untrusted_short_roots() {
-        let work = work_at(Path::new("/tmp"));
-        let configured = work.join("t".repeat(90));
-        let runtime = work.join("runtime");
-        let fallback = work.join("fallback");
-        for path in [&configured, &runtime, &fallback] {
-            fs::create_dir(path).unwrap();
-        }
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&fallback, fs::Permissions::from_mode(0o777)).unwrap();
-
-        let fault = chrome_temporary_directory(&configured, Some(&runtime), &fallback).unwrap_err();
-        let fault = browser_open_stage(fault, "browser_launch", None);
-        assert_eq!(fault.code, "socket_path_too_long");
-        let attempt: Value = serde_json::from_str(&fault.detail).unwrap();
-        let detail = attempt["detail"].as_str().unwrap();
-        for path in [&configured, &runtime, &fallback] {
-            assert!(detail.contains(path.to_str().unwrap()), "{detail}");
-            assert_eq!(fs::read_dir(path).unwrap().count(), 0);
-        }
-        assert!(detail.contains("limit 107 bytes"), "{detail}");
-        let [unset, empty] = [None, Some(Path::new(""))].map(|runtime| {
-            chrome_temporary_directory(&configured, runtime, &fallback).unwrap_err()
-        });
-        for path in [&configured, &runtime, &fallback] {
-            assert_eq!(fs::read_dir(path).unwrap().count(), 0);
-        }
-        fs::remove_dir_all(&work).unwrap();
-        assert_eq!(unset.code, "socket_path_too_long");
-        assert!(unset.detail.contains("XDG_RUNTIME_DIR <unset> or"));
-        assert_eq!(empty.code, unset.code);
-        assert_eq!(empty.detail, unset.detail);
-    }
-
-    #[test]
-    fn audtmp2_unproved_external_cleanup_retains_custody() {
-        let work = work_at(Path::new("/tmp"));
-        let [clean, unproved] = [false, true].map(|unproved| {
-            let mut owned = Owned::new(&work, 145).unwrap();
-            owned.profile_cloned = true;
-            if unproved {
-                owned.external_tmp_cleanup_error = Some(Fault {
-                    code: STAGING_CLEANUP_UNPROVED.into(),
-                    ..Fault::cleanup("injected external directory rollback failure")
-                });
-            }
-            let result = owned.rollback();
-            assert!(owned.staging_removed);
-            assert!(!owned.dir.exists());
-            (result, owned.has_custody(true), owned.has_custody(false))
-        });
-        fs::remove_dir(&work).unwrap();
-
-        assert!(clean.0.is_ok());
-        assert!(!clean.1 && !clean.2);
-        assert_eq!(unproved.0.unwrap_err().code, "cleanup_unproved");
-        assert!(unproved.1 && unproved.2);
-    }
-
-    #[test]
-    fn audtmp2_short_bus_socket_rechecks_temporary_parent() {
-        let work = work_at(Path::new("/tmp"));
-        let staging = work.join("s".repeat(90));
-        fs::DirBuilder::new().mode(0o700).create(&staging).unwrap();
-        let temporary = work.join("temporary");
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&temporary)
-            .unwrap();
-        let mut owned = Owned::new(&staging, 145).unwrap();
-        owned.temp_root = validate_temporary_root(&temporary).unwrap();
-        let socket = owned.allocate_bus_socket().unwrap();
-        let short_directory = socket.parent().unwrap();
-        assert_eq!(short_directory.parent(), Some(temporary.as_path()));
-        assert_eq!(socket.file_name().unwrap(), SECRETS_SOCKET);
-        assert_eq!(
-            fs::metadata(short_directory).unwrap().mode() & 0o7777,
-            0o700
-        );
-        owned.rollback().unwrap();
-        assert!(!short_directory.exists());
-        assert!(!owned.has_custody(true));
-
-        let mut owned = Owned::new(&staging, 145).unwrap();
-        owned.temp_root = validate_temporary_root(&temporary).unwrap();
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o777)).unwrap();
-        let result = owned.allocate_bus_socket();
-        let created = fs::read_dir(&temporary).unwrap().next().is_some();
-        owned.rollback().unwrap();
-        assert!(!owned.has_custody(true));
-        fs::remove_dir_all(&work).unwrap();
-
-        assert!(!created);
-        assert_eq!(result.unwrap_err().code, "staging_parent_unproved");
-    }
-
-    struct ShortBusFixture {
-        work: PathBuf,
-        staging: PathBuf,
-        temporary: PathBuf,
-    }
-
-    impl ShortBusFixture {
-        fn new() -> Self {
-            let work = work_at(Path::new("/tmp"));
-            let fixture = Self {
-                staging: work.join("s".repeat(90)),
-                temporary: work.join("temporary"),
-                work,
-            };
-            for path in [&fixture.staging, &fixture.temporary] {
-                fs::DirBuilder::new().mode(0o700).create(path).unwrap();
-            }
-            fixture
-        }
-
-        fn owned(&self, display: u16) -> Owned {
-            let mut owned = Owned::new(&self.staging, display).unwrap();
-            owned.temp_root = validate_temporary_root(&self.temporary).unwrap();
-            assert!(crate::ipc::check_socket_length(&owned.bus_socket()).is_err());
-            crate::ipc::check_socket_length(
-                &self.temporary.join("sp-00000000").join(SECRETS_SOCKET),
-            )
-            .unwrap();
-            owned
-        }
-
-        fn fail_open(&self, action: impl FnOnce() -> Fault) -> Fault {
-            struct Reset;
-            impl Drop for Reset {
-                fn drop(&mut self) {
-                    FAIL_SHORT_DIRECTORY_OPEN.set(false);
-                }
-            }
-            let _reset = Reset;
-            assert!(!FAIL_SHORT_DIRECTORY_OPEN.replace(true));
-            let fault = action();
-            assert!(
-                !FAIL_SHORT_DIRECTORY_OPEN.get(),
-                "short-directory hook did not fire: {fault}"
-            );
-            assert_eq!(fault.code, STAGING_CLEANUP_UNPROVED);
-            assert!(fault.detail.contains("injected post-create failure"));
-            assert!(fault.detail.contains("rollback failed"));
-            let mut entries = self.temporary.read_dir().unwrap();
-            let short = entries.next().unwrap().unwrap().path();
-            assert!(short.file_name().unwrap().as_bytes().starts_with(b"sp-"));
-            assert!(short.join("residual").is_dir());
-            assert!(fault.detail.contains(short.to_str().unwrap()));
-            assert!(entries.next().is_none());
-            fault
-        }
-    }
-
-    impl Drop for ShortBusFixture {
-        fn drop(&mut self) {
-            if let Err(error) = fs::remove_dir_all(&self.work) {
-                assert!(thread::panicking(), "fixture cleanup failed: {error}");
-            }
-        }
-    }
-
-    fn assert_saved_bus_failure(owned: &Owned, expected: &Fault) {
-        let saved = owned
-            .external_tmp_cleanup_error
-            .as_ref()
-            .expect("external fault was lost");
-        assert_eq!(
-            (&saved.code, &saved.detail, saved.rc),
-            (&expected.code, &expected.detail, expected.rc)
-        );
-        assert!(owned.socket_dir.is_none());
-        assert!(owned.has_custody(true) && owned.has_custody(false));
-    }
-
-    fn assert_sticky_bus_rollback(owned: &mut Owned, expected: &Fault) {
-        let error = owned.rollback().unwrap_err();
-        assert_eq!((error.code.as_str(), error.rc), ("cleanup_unproved", 3));
-        assert_eq!(error.detail, expected.to_string());
-        assert_saved_bus_failure(owned, expected);
-    }
-
-    #[test]
-    fn audtmp2_plain_teardown_retry() {
-        let fixture = ShortBusFixture::new();
-        let mut owned = fixture.owned(145);
-        let error = fixture.fail_open(|| owned.allocate_bus_socket().unwrap_err());
-        assert_saved_bus_failure(&owned, &error);
-        assert_eq!(owned.close().unwrap_err().detail, error.to_string());
-        assert!(!owned.staging_removed && owned.dir.is_dir());
-        assert_sticky_bus_rollback(&mut owned, &error);
-        assert!(
-            owned.staging_removed && !owned.dir.exists(),
-            "plain staging survived rollback"
-        );
-        assert_sticky_bus_rollback(&mut owned, &error);
-        assert!(owned.staging_removed && !owned.dir.exists());
-
-        let mut clean = fixture.owned(145);
-        clean.rollback().unwrap();
-        assert!(clean.staging_removed && !clean.dir.exists() && !clean.has_custody(true));
-    }
-
-    #[test]
-    fn audtmp2_secrets_route_cleanup() {
-        let fixture = ShortBusFixture::new();
-        let proxy = fixture.work.join("inert-proxy");
-        fs::write(&proxy, b"inert fixture").unwrap();
-        let upstream = bus_address(&fixture.work.join("upstream"));
-        let auth = fixture.work.join("auth");
-        let mut owned = fixture.owned(145);
-        owned.profile_cloned = true;
-        let route = |owned: &mut Owned| {
-            struct Reset;
-            impl Drop for Reset {
-                fn drop(&mut self) {
-                    SECRETS_PROXY_FIXTURE.take();
-                }
-            }
-            let _reset = Reset;
-            let file = fs::File::open(&proxy).unwrap();
-            let image = FileIdentity::new(proxy.clone(), &file.metadata().unwrap());
-            SECRETS_PROXY_FIXTURE.set(Some(Executable { image, file }));
-            owned.secrets_route(&upstream, ":145", &auth, Instant::now() + FIXTURE_READY)
-        };
-        let error = fixture.fail_open(|| route(&mut owned).unwrap_err());
-        assert!(owned.children.is_empty());
-        assert_saved_bus_failure(&owned, &error);
-        assert_sticky_bus_rollback(&mut owned, &error);
-        assert!(owned.staging_removed && !owned.dir.exists());
-        assert_sticky_bus_rollback(&mut owned, &error);
-
-        let fixture = ShortBusFixture::new();
-        let mut refused = fixture.owned(145);
-        refused.profile_cloned = true;
-        fs::set_permissions(&fixture.temporary, fs::Permissions::from_mode(0o777)).unwrap();
-        assert_eq!(
-            refused.allocate_bus_socket().unwrap_err().code,
-            "staging_parent_unproved"
-        );
-        assert_eq!(
-            route(&mut refused).unwrap(),
-            Route::Failed("socket_path_unavailable")
-        );
-        assert!(refused.children.is_empty() && refused.external_tmp_cleanup_error.is_none());
-        assert!(fixture.temporary.read_dir().unwrap().next().is_none());
-        refused.rollback().unwrap();
-        assert!(refused.staging_removed && !refused.dir.exists() && !refused.has_custody(true));
-    }
-
-    #[test]
-    fn chrome_temporary_directory_rolls_back_after_open_error() {
-        const WORK: &str = "STANDPOINT_TEST_CHROME_TMP_WORK";
-        if let Some(work) = std::env::var_os(WORK).map(PathBuf::from) {
-            use rustix::process::{Resource, getrlimit, setrlimit};
-
-            let mut limit = getrlimit(Resource::Nofile);
-            limit.current = Some(32);
-            setrlimit(Resource::Nofile, limit).unwrap();
-            let mut files = Vec::new();
-            loop {
-                match fs::File::open("/dev/null") {
-                    Ok(file) => files.push(file),
-                    Err(error) => {
-                        assert_eq!(error.raw_os_error(), Some(Errno::MFILE.raw_os_error()));
-                        break;
-                    }
-                }
-            }
-            // Leave room for token generation and opening the parent, but not the new directory.
-            drop(files.pop().unwrap());
-            let fault = chrome_temporary_directory(
-                &work.join("t".repeat(90)),
-                Some(&work.join("runtime")),
-                &work.join("fallback"),
-            )
-            .unwrap_err();
-            drop(files);
-            let fault = browser_open_stage(fault, "browser_launch", None);
-            println!("{}", fault.detail);
-            return;
-        }
-
-        let work = work_at(Path::new("/tmp"));
-        let runtime = work.join("runtime");
-        let fallback = work.join("fallback");
-        let configured = work.join("t".repeat(90));
-        for path in [&runtime, &fallback, &configured] {
-            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
-        }
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "environment::tests::chrome_temporary_directory_rolls_back_after_open_error",
-                "--nocapture",
-            ])
-            .env(WORK, &work)
-            .output()
-            .unwrap();
-        let candidates = [&runtime, &fallback].map(|root| fs::read_dir(root).unwrap().count());
-        fs::remove_dir_all(&work).unwrap();
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(output.status.success(), "{stdout}\n{:?}", output.stderr);
-        assert_eq!(candidates, [0, 0], "{stdout}");
-        let attempt: Value =
-            serde_json::from_str(stdout.lines().find(|line| line.starts_with('{')).unwrap())
-                .unwrap();
-        assert_eq!(attempt["reason"], "runtime");
-        assert_eq!(attempt["cause"]["errno"], Errno::MFILE.raw_os_error());
-        let detail = attempt["detail"].as_str().unwrap();
-        assert!(detail.contains(runtime.to_str().unwrap()), "{detail}");
-        assert!(detail.contains(fallback.to_str().unwrap()), "{detail}");
-        assert!(detail.contains("Too many open files"), "{detail}");
-    }
-
-    #[test]
-    fn chrome_temporary_directory_rechecks_parent_at_creation() {
-        let work = work_at(Path::new("/tmp"));
-        let runtime = work.join("runtime");
-        fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
-        assert_eq!(validate_temporary_root(&runtime).unwrap(), runtime);
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o777)).unwrap();
-
-        let results = [PrivateParent::Runtime, PrivateParent::Temporary].map(|policy| {
-            create_private_socket_directory(
-                &runtime,
-                "sp-",
-                Path::new(".org.chromium.Chromium.XXXXXX/SingletonSocket"),
-                policy,
-            )
-        });
-        let empty = fs::read_dir(&runtime).unwrap().next().is_none();
-        fs::remove_dir_all(&work).unwrap();
-        for result in results {
-            assert_eq!(result.unwrap_err().code, "staging_parent_unproved");
-        }
-        assert!(empty);
-    }
-
-    #[test]
-    fn chrome_temporary_directory_rollback_leaves_replaced_name_alone() {
-        let work = work_at(Path::new("/tmp"));
-        let parent = fd::open(
-            &work,
-            fd::OFlags::PATH | fd::OFlags::DIRECTORY | fd::OFlags::CLOEXEC,
-            fd::Mode::empty(),
-        )
-        .unwrap();
-        let path = work.join("sp-test");
-        let directory = create_private_directory(&path).unwrap();
-        let created = fd::fstat(&directory).unwrap();
-        let moved = work.join("moved");
-        fs::rename(&path, &moved).unwrap();
-        fs::create_dir(&path).unwrap();
-        let result = rollback_private_directory(&parent, path.file_name().unwrap(), &created);
-        let intact = path.is_dir() && moved.is_dir();
-        fs::remove_dir_all(&work).unwrap();
-        assert_eq!(result.unwrap_err().code, "staging_replaced");
-        assert!(intact);
-    }
-
-    #[test]
-    fn chrome_temporary_directory_never_reuses_existing_candidate() {
-        let path = Path::new("/tmp").join(format!("sp-{}", &token().unwrap()[..8]));
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(path.join("marker"), b"existing").unwrap();
-
-        let fault = create_private_directory(&path).unwrap_err();
-        assert_eq!(fault.code, "staging_exists");
-        assert_eq!(fs::read(path.join("marker")).unwrap(), b"existing");
-        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o755);
-        fs::remove_dir_all(&path).unwrap();
-    }
-
-    pub(crate) fn hold_cdp_until_eof(owned: &mut Owned) -> (crate::cdp::ProfilePort, u32) {
-        let mut command = Command::new("/bin/sh");
-        command
-            .args([
-                "-c",
-                "trap '' TERM; printf 'ready\\n'; read -r line <&3; exit 0",
-            ])
-            .stdout(Stdio::piped());
-        let port = crate::cdp::ProfilePort::pipe(&mut command).unwrap();
-        let (pid, _) = owned.launch(&mut command).unwrap();
-        drop(command);
-        let child = &mut owned.children.last_mut().unwrap().child;
-        let ready = child_first_line(child, 16).unwrap();
-        assert_eq!(
-            ready.recv_timeout(Duration::from_secs(2)).unwrap(),
-            "ready\n"
-        );
-        (port, pid)
-    }
-
-    #[test]
-    fn natp_setgid_parent_is_refused_without_leaving_staging() {
-        let work = work();
-        fs::set_permissions(&work, fs::Permissions::from_mode(0o2770)).unwrap();
-        let result = Owned::new(&work, 145);
-        let empty = fs::read_dir(&work).unwrap().next().is_none();
-        fs::remove_dir_all(&work).unwrap();
-        let Err(fault) = result else {
-            panic!("a setgid work directory admitted new staging");
-        };
-        assert_eq!(fault.code, "staging_parent_unproved");
-        assert!(fault.detail.contains("2770"));
-        assert!(!fault.detail.contains(work.to_str().unwrap()));
-        assert!(empty);
-    }
+    use std::os::unix::net::{SocketAddr, UnixListener};
 
     /// A display is unused only when neither its files nor its abstract X socket exist:
     /// a server whose files were removed, or that lives in another mount namespace,
@@ -7435,782 +6809,6 @@ pub(crate) mod tests {
         !x11::xsocket(n).exists()
             && !display_lock_path(n).exists()
             && UnixListener::bind_addr(&address).is_ok()
-    }
-
-    pub(super) fn natp_display() -> (u16, UnixListener) {
-        let until = Instant::now() + FIXTURE_READY;
-        loop {
-            for n in 140..160 {
-                let address =
-                    SocketAddr::from_abstract_name(format!("standpoint-display-{n}")).unwrap();
-                let reservation = match UnixListener::bind_addr(&address) {
-                    Ok(reservation) => reservation,
-                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
-                    Err(error) => panic!("display reservation on :{n}: {error}"),
-                };
-                if display_unused(n) {
-                    return (n, reservation);
-                }
-            }
-            assert!(
-                crate::authority::retry_poll(until),
-                "no free private display"
-            );
-        }
-    }
-
-    fn mu18_service(test: impl FnOnce(u16, &mut crate::authority::Service)) {
-        let _serial = serial();
-        let (display, _reservation) = natp_display();
-        let work = work();
-        let mut service = crate::authority::Service::new(&work).unwrap();
-        x11::deadline(Instant::now() + FIXTURE_READY);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            test(display, &mut service);
-        }));
-        x11::deadline(Instant::now() + FIXTURE_READY);
-        service.shutdown().unwrap();
-        fs::remove_dir_all(work).unwrap();
-        if let Err(panic) = result {
-            std::panic::resume_unwind(panic);
-        }
-    }
-
-    fn mu18_open(display: u16, argv: &[&str]) -> crate::authority::Operation {
-        use crate::authority::{Operation, Placement, ProgramOpen};
-
-        let argv = argv.iter().map(|arg| (*arg).into()).collect::<Vec<_>>();
-        Operation::OpenProgram(Box::new(ProgramOpen {
-            run: format!("mu18-{}", &token().unwrap()[..8]),
-            placement: Placement::New {
-                display: format!(":{display}"),
-                screen: "640x480x24".into(),
-            },
-            executable_identity: Some(resolve_program(&argv).unwrap()),
-            launch: Launch::Argv { argv },
-            seeds: None,
-        }))
-    }
-
-    #[test]
-    fn mu18_pinned_open_excludes_foreign_primaries() {
-        use std::{cell::OnceCell, rc::Rc};
-
-        mu18_service(|display, service| {
-            let foreign = Rc::new(OnceCell::new());
-            let keep_alive = foreign.clone();
-            AUDISS39_PROGRAM_SPAWNED.set(Some(Box::new(move |app, server| {
-                assert_ne!(app, std::process::id());
-                let staging = fs::read_link(format!("/proc/{server}/cwd")).unwrap();
-                let auth = x11::cookie(&staging.join("Xauthority"), display).unwrap();
-                let actor = x11::connect(display, &auth, Some(server)).unwrap();
-                let root = x11::root(&actor);
-                for at in [10, 160] {
-                    let id = x11::tests::window(&actor, root, at, WindowClass::INPUT_OUTPUT);
-                    assert_eq!(
-                        x11::client_pid(&actor, id).unwrap(),
-                        Some(std::process::id())
-                    );
-                }
-                assert!(keep_alive.set(actor).is_ok());
-            })));
-            GTE_PROGRAM_WINDOW.set(Some(Duration::from_millis(900)));
-            let result = service.request(mu18_open(display, &["/bin/sleep", "30"]));
-            assert!(foreign.get().is_some());
-            let refused = result.err().expect("foreign windows bound");
-            assert_eq!(refused.code, "window_unproved");
-            assert_eq!(
-                mu18_candidate(&refused),
-                ("discovery".into(), "outside_group_or_no_owner".into())
-            );
-        });
-
-        // The hard cutoff keeps the last rule. A launcher or cleanup fault never carries one.
-        let trace = OpenTrace {
-            application: None,
-            candidate: Some(CANDIDATE_LOST),
-        };
-        let stage = |error| trace.attach(with_launch_stderr(error, "program_open", None));
-        let rule = |error: &Fault| {
-            let detail: Value = serde_json::from_str(&error.detail).unwrap();
-            detail.get("candidate_reason").cloned()
-        };
-        let cutoff = stage(Fault::refuse("deadline"));
-        assert_eq!(cutoff.code, "deadline");
-        assert_eq!(rule(&cutoff), Some(json!("candidate_lost")));
-        assert_eq!(rule(&stage(Fault::refuse("launcher_exited"))), None);
-        assert_eq!(rule(&stage(Fault::cleanup("held"))), None);
-    }
-
-    fn mu18_candidate(refused: &Fault) -> (String, String) {
-        let detail: Value = serde_json::from_str(&refused.detail).unwrap();
-        assert_eq!(detail["stage"], "program_open", "{detail}");
-        assert_eq!(detail["reason"], json!(refused.code), "{detail}");
-        let text = |key: &str| detail[key].as_str().unwrap_or_default().to_owned();
-        (text("candidate_stage"), text("candidate_reason"))
-    }
-
-    const MU18_WINDOWS: &str = r#"
-from ctypes import CDLL, c_ulong, c_void_p
-import sys
-from time import sleep
-
-x = CDLL('libX11.so.6')
-x.XOpenDisplay.restype = c_void_p
-x.XDefaultRootWindow.restype = c_ulong
-x.XCreateSimpleWindow.restype = c_ulong
-display = c_void_p(x.XOpenDisplay(None))
-assert display.value
-root = c_ulong(x.XDefaultRootWindow(display))
-x.XGrabServer(display)
-windows = {}
-for at, name in [(45, 'sibling'), (10, 'primary')]:
-    win = c_ulong(x.XCreateSimpleWindow(display, root, at, at, 120, 120, 0, 0, 0x224466))
-    x.XStoreName(display, win, name.encode())
-    windows[name] = win
-if sys.argv[1].startswith('dialog'):
-    x.XInternAtom.restype = c_ulong
-    kind, dialog = [x.XInternAtom(display, b'_NET_WM_WINDOW_TYPE' + name, 0) for name in (b'', b'_DIALOG')]
-    for name in ['primary', 'sibling'][:1 + sys.argv[1].endswith('s')]:
-        x.XChangeProperty(display, windows[name], c_ulong(kind), c_ulong(4), 32, 0, (c_ulong * 1)(dialog), 1)
-for name in sys.argv[2].split(','):
-    x.XMapWindow(display, windows[name])
-if sys.argv[1] == 'focused':
-    x.XSetInputFocus(display, windows['primary'], 2, c_ulong(0))
-x.XUngrabServer(display)
-x.XSync(display, 0)
-sleep(30)
-"#;
-
-    fn mu18_windows(display: u16, focus: &str, mapped: &str) -> crate::authority::Operation {
-        mu18_open(
-            display,
-            &["/usr/bin/python3", "-IBc", MU18_WINDOWS, focus, mapped],
-        )
-    }
-
-    /// Open one owned window while `act` interferes after each selection.
-    fn mu18_interrupted(
-        display: u16,
-        service: &mut crate::authority::Service,
-        (focus, window): (&str, Duration),
-        act: impl Fn(&X, u32, u32) + 'static,
-    ) -> (Result<Value>, Vec<u32>) {
-        use std::{cell::RefCell, rc::Rc};
-
-        x11::deadline(Instant::now() + FIXTURE_READY);
-        let selected = Rc::new(RefCell::new(Vec::new()));
-        let seen = selected.clone();
-        PROGRAM_SELECTED.set(Some(Box::new(move |x, id| {
-            let owner = x11::client_pid(x, id).unwrap();
-            let other = x
-                .query_tree(x11::root(x))
-                .unwrap()
-                .reply()
-                .unwrap()
-                .children
-                .into_iter()
-                .find(|&other| other != id && x11::client_pid(x, other).unwrap() == owner)
-                .unwrap();
-            seen.borrow_mut().push(id);
-            act(x, id, other);
-        })));
-        GTE_PROGRAM_WINDOW.set(Some(window));
-        let opened = service.request(mu18_windows(display, focus, "primary"));
-        PROGRAM_SELECTED.set(None);
-        let selected = selected.borrow().clone();
-        (opened.map(|(opened, _)| opened), selected)
-    }
-
-    fn mu18_lost_candidates(display: u16, service: &mut crate::authority::Service) {
-        use crate::authority::Operation;
-
-        let ample = ("neutral", Duration::from_secs(4));
-        // The replacement binds in a later scan of the same poll.
-        let (opened, selected) = mu18_interrupted(display, service, ample, |x, id, other| {
-            let title = x11::title(x, id).unwrap();
-            if title == "primary" {
-                x.unmap_window(id).unwrap().check().unwrap();
-                x.map_window(other).unwrap().check().unwrap();
-            }
-        });
-        let opened = opened.unwrap();
-        assert_eq!(selected.len(), 2, "{opened}");
-        assert_ne!(selected[0], selected[1]);
-        assert_eq!(opened["binding"]["xid"], selected[1]);
-        assert_eq!(opened["title"], "sibling");
-        let session = opened["session"].as_str().unwrap().to_owned();
-        x11::deadline(Instant::now() + FIXTURE_READY);
-        service.request(Operation::Close { session }).unwrap();
-
-        // Loss without a replacement keeps its rule through the empty scans that follow.
-        let brief = ("neutral", Duration::from_millis(900));
-        let (refused, selected) = mu18_interrupted(display, service, brief, |x, id, _| {
-            x.destroy_window(id).unwrap().check().unwrap();
-        });
-        let refused = refused.expect_err("a lost candidate bound");
-        assert_eq!(refused.code, "window_unproved");
-        assert_eq!(
-            mu18_candidate(&refused),
-            ("readiness".into(), "candidate_lost".into())
-        );
-        assert_eq!(selected.len(), 1);
-
-        // A dead launcher ends the open at the first attempt.
-        let (refused, selected) = mu18_interrupted(display, service, ample, |x, id, _| {
-            let owner = x11::client_pid(x, id).unwrap().unwrap();
-            let owner = Pid::from_raw(owner as i32).unwrap();
-            rustix::process::kill_process(owner, rustix::process::Signal::KILL).unwrap();
-            thread::sleep(Duration::from_millis(200));
-        });
-        let refused = refused.expect_err("a dead launcher bound");
-        assert_eq!(refused.code, "launcher_exited");
-        assert_eq!(mu18_candidate(&refused), (String::new(), String::new()));
-        assert_eq!(selected.len(), 1);
-    }
-
-    #[test]
-    fn mu18_pinned_open_selects_overlapping_owned_windows() {
-        use crate::authority::{Operation, Service};
-
-        // Both windows map atomically, so the first open scan sees the overlap.
-        mu18_service(|display, service| {
-            GTE_PROGRAM_WINDOW.set(Some(Duration::from_millis(900)));
-            mu18_lost_candidates(display, service);
-
-            // The sibling has the lower XID. It wins on a neutral display and stays first of two.
-            x11::deadline(Instant::now() + FIXTURE_READY);
-            GTE_PROGRAM_WINDOW.set(Some(Duration::from_secs(2)));
-            let (opened, _) = service
-                .request(mu18_windows(display, "neutral", "primary,sibling"))
-                .unwrap();
-            assert_eq!(opened["title"], "sibling");
-            let session = opened["session"].as_str().unwrap().to_owned();
-            let status = Operation::ViewStatus {
-                session: session.clone(),
-            };
-            assert_eq!(
-                service.request(status).unwrap().0["program_windows"]["windows"],
-                json!([
-                    {"index":0,"title":"sibling","focused":true},
-                    {"index":1,"title":"primary","focused":false}
-                ])
-            );
-            service.request(Operation::Close { session }).unwrap();
-
-            // It also covers the focused winner.
-            x11::deadline(Instant::now() + FIXTURE_READY);
-            GTE_PROGRAM_WINDOW.set(Some(Duration::from_secs(2)));
-            let (opened, _) = service
-                .request(mu18_windows(display, "focused", "primary,sibling"))
-                .unwrap();
-            let session = opened["session"].as_str().unwrap().to_owned();
-            let primary = opened["binding"]["xid"].as_u64().unwrap() as u32;
-            let pid = opened["binding"]["pid"].as_u64().unwrap() as u32;
-            let server = opened["xvfb_pid"].as_u64().unwrap() as u32;
-            let auth =
-                x11::cookie(Path::new(opened["xauthority"].as_str().unwrap()), display).unwrap();
-            let actor = x11::connect(display, &auth, Some(server)).unwrap();
-            let root = x11::root(&actor);
-            let sibling = actor
-                .query_tree(root)
-                .unwrap()
-                .reply()
-                .unwrap()
-                .children
-                .into_iter()
-                .find(|&id| id != primary && x11::client_pid(&actor, id).unwrap() == Some(pid))
-                .unwrap();
-            let status = || Operation::ViewStatus {
-                session: session.clone(),
-            };
-            let capture = |service: &mut Service| {
-                x11::deadline(Instant::now() + FIXTURE_READY);
-                service.request(Operation::Capture {
-                    session: session.clone(),
-                })
-            };
-            let key = |frame: &str, chord: &str| Operation::Key {
-                session: session.clone(),
-                frame: frame.into(),
-                chord: chord.into(),
-            };
-            let key_receivers = || {
-                actor.get_input_focus().unwrap().reply().unwrap();
-                let mut receivers = Vec::new();
-                while let Some(event) = actor.poll_for_event().unwrap() {
-                    if let Event::KeyPress(event) = event {
-                        receivers.push(event.event);
-                    }
-                }
-                receivers
-            };
-            let first = json!({"index":0,"title":"primary","focused":true});
-            let second = json!({"index":1,"title":"sibling","focused":false});
-            assert_eq!(
-                service.request(status()).unwrap().0["program_windows"]["windows"],
-                json!([first, second])
-            );
-
-            let (frame, _) = capture(service).unwrap();
-            assert_eq!(frame["xid"], primary);
-            let frame = frame["frame_id"].as_str().unwrap();
-            let cover = x11::tests::window(&actor, root, 70, WindowClass::INPUT_OUTPUT);
-            assert_eq!(
-                x11::client_pid(&actor, cover).unwrap(),
-                Some(std::process::id())
-            );
-            for id in [primary, sibling, cover] {
-                actor
-                    .change_window_attributes(
-                        id,
-                        &ChangeWindowAttributesAux::new()
-                            .event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
-                    )
-                    .unwrap()
-                    .check()
-                    .unwrap();
-            }
-            // LAW2: a window over the program is part of the picture, and the keyboard is where it was.
-            service.request(key(frame, "ctrl+n")).unwrap();
-            assert_eq!(key_receivers(), [primary, primary]);
-            service.release_credit(&session, frame.into()).unwrap()().unwrap();
-            let (covered, _) = capture(service).unwrap();
-            assert_eq!(covered["xid"], primary);
-            let id = covered["frame_id"].as_str().unwrap();
-            service.release_credit(&session, id.into()).unwrap()().unwrap();
-            actor.destroy_window(cover).unwrap().check().unwrap();
-
-            let (frame, _) = capture(service).unwrap();
-            let id = frame["frame_id"].as_str().unwrap();
-            service.release_credit(&session, id.into()).unwrap()().unwrap();
-            actor
-                .set_input_focus(InputFocus::PARENT, sibling, 0u32)
-                .unwrap()
-                .check()
-                .unwrap();
-            // A key aimed at one window is not sent while another one has the keyboard.
-            assert_eq!(
-                service
-                    .request(key(id, "ctrl+n"))
-                    .err()
-                    .expect("sibling input sent")
-                    .code,
-                "stale_focus"
-            );
-            assert_eq!(
-                actor.get_input_focus().unwrap().reply().unwrap().focus,
-                sibling
-            );
-            assert!(key_receivers().is_empty(), "refused key was delivered");
-
-            let (frame, _) = capture(service).unwrap();
-            let id = frame["frame_id"].as_str().unwrap();
-            let (selected, _) = service.request(key(id, "select_window:1")).unwrap();
-            assert_eq!(selected["focus"], sibling);
-            assert_eq!(
-                actor.get_input_focus().unwrap().reply().unwrap().focus,
-                sibling
-            );
-            service.release_credit(&session, id.into()).unwrap()().unwrap();
-            let (frame, _) = capture(service).unwrap();
-            assert_eq!(frame["xid"], sibling);
-            let id = frame["frame_id"].as_str().unwrap();
-            service.request(key(id, "ctrl+n")).unwrap();
-            assert_eq!(key_receivers(), [sibling, sibling]);
-        });
-    }
-
-    #[test]
-    fn cl1_abstract_only_x_server_keeps_its_display_occupied() {
-        let (display, _reservation) = natp_display();
-        let address = SocketAddr::from_abstract_name(format!("/tmp/.X11-unix/X{display}")).unwrap();
-        let foreign = UnixListener::bind_addr(&address).unwrap();
-        assert!(!x11::xsocket(display).exists() && !display_lock_path(display).exists());
-        assert!(
-            !display_unused(display),
-            ":{display} offered over a live abstract X socket"
-        );
-        drop(foreign);
-        assert!(display_unused(display));
-    }
-
-    #[test]
-    fn natp_foreign_display_lock_and_socket_survive_refusal() {
-        let _serial = serial();
-        let (display, _reservation) = natp_display();
-        let work = work();
-        let lock = PathBuf::from(format!("/tmp/.X{display}-lock"));
-        fs::File::create_new(&lock)
-            .unwrap()
-            .write_all(b"foreign lock")
-            .unwrap();
-        let mut owned = Owned::new(&work, display).unwrap();
-        let without_lock = owned
-            .private_display("640x480x24", Instant::now() + FIXTURE_READY)
-            .err()
-            .unwrap();
-        let contents = fs::read(&lock).unwrap();
-        fs::remove_file(&lock).unwrap();
-        let socket = x11::xsocket(display);
-        let listener = UnixListener::bind(&socket).unwrap();
-        let without_socket = owned
-            .private_display("640x480x24", Instant::now() + FIXTURE_READY)
-            .err()
-            .unwrap();
-        assert!(owned.children.is_empty());
-        owned.rollback().unwrap();
-        let socket_survived = fs::symlink_metadata(&socket)
-            .unwrap()
-            .file_type()
-            .is_socket();
-        drop(listener);
-        fs::remove_file(&socket).unwrap();
-        fs::remove_dir_all(work).unwrap();
-        assert_eq!(without_lock.code, "display_occupied");
-        assert_eq!(without_socket.code, "display_occupied");
-        assert_eq!(contents, b"foreign lock");
-        assert!(socket_survived);
-    }
-
-    #[test]
-    fn natp_expired_parent_prevents_display_bus_and_proxy_spawns() {
-        let _serial = serial();
-        let (display, _reservation) = natp_display();
-        let work = work_at(Path::new("/tmp"));
-        let mut owned = Owned::new(&work, display).unwrap();
-        let deadline = RequestBudget::current(Kind::OwnedOpen)
-            .limit(Duration::ZERO)
-            .operation_deadline();
-        let auth = owned.dir.join("Xauthority");
-        let display_name = format!(":{display}");
-        let bus = owned.dir.join("bus");
-        let upstream = format!("unix:path={}", bus.display());
-
-        let server = owned.private_display("640x480x24", deadline);
-        let address = owned.bus(&display_name, &auth, true, deadline);
-        let route = owned.secrets_route(&upstream, &display_name, &auth, deadline);
-        let spawned = !owned.children.is_empty();
-        let staged = auth.exists() || bus.exists();
-        let removed = owned.rollback();
-        let custody = owned.has_custody(true);
-        let staging_exists = owned.dir.exists();
-        removed.unwrap();
-        fs::remove_dir(&work).unwrap();
-        assert_eq!(server.err().unwrap().code, "display_not_ready");
-        assert_eq!(address.unwrap_err().code, "bus_unproved");
-        assert!(matches!(route.unwrap(), Route::Failed("bus_unreachable")));
-        assert!(!spawned && !staged && !custody && !staging_exists);
-    }
-
-    #[test]
-    fn lerr1_stderr_redacts_spans_without_erasing_diagnostics() {
-        let paths = [Some("/srv/fixture home".into()), None, None];
-        let secrets = ["fixture value".to_owned(), "ab".to_owned()];
-        let line = "Cannot open /srv/fixture home/data=private or --profile-directory='Profile One'; \
-                    Authorization: Bearer abcdef1234\
-                    567890abcdefgh DISPLAY=:0 fixture value ab able";
-        assert_eq!(
-            redact_stderr_line(line, &paths, &secrets),
-            "Cannot open [home] or --profile-directory=[profile]; \
-             Authorization: Bearer [redacted] [redacted] [redacted] [redacted] able"
-        );
-    }
-
-    #[test]
-    fn lerr1_stderr_preserves_diagnostic_prefixes() {
-        for (line, expected) in [
-            (
-                "/usr/bin/xauth: timeout in locking authority file",
-                "[path]: timeout in locking authority file",
-            ),
-            (
-                "/usr/bin/gnome-session: cannot open display",
-                "[path]: cannot open display",
-            ),
-            (
-                "/usr/lib/chromium/chrome_password_manager: error while loading shared libraries",
-                "[path]: error while loading shared libraries",
-            ),
-            (
-                "WARNING: password_store_linux.cc(100): Failed to connect",
-                "WARNING: password_store_linux.cc(100): Failed to connect",
-            ),
-            (
-                "session: unavailable; private: enabled",
-                "session: unavailable; private: enabled",
-            ),
-            (
-                "Authorization: Bearer abc",
-                "Authorization: Bearer [redacted]",
-            ),
-            (
-                "Authorization: Basic abc",
-                "Authorization: Basic [redacted]",
-            ),
-            ("X-Api-Key: value", "X-Api-Key: [redacted]"),
-            ("X-Auth-Token: value", "X-Auth-Token: [redacted]"),
-            ("x-AuTh-ToKeN: value", "x-AuTh-ToKeN: [redacted]"),
-            ("Token: value", "Token: [redacted]"),
-            ("Password: value", "Password: [redacted]"),
-            ("Cookie: name=value", "Cookie: [redacted]"),
-        ] {
-            assert_eq!(
-                redact_stderr_line(line, &[None, None, None], &[]),
-                expected,
-                "{line}"
-            );
-        }
-        for header in ["X-Auth-Token", "x-AuTh-ToKeN"] {
-            assert!(stderr_credential_header(header), "{header}");
-        }
-    }
-
-    #[test]
-    fn lerr1_stderr_secret_names_exclude_desktop_metadata() {
-        for name in [
-            "XDG_SESSION_TYPE",
-            "XDG_SESSION_CLASS",
-            "XDG_SESSION_DESKTOP",
-            "XDG_SESSION_ID",
-            "DESKTOP_SESSION",
-            "GDMSESSION",
-            "GNOME_SHELL_SESSION_MODE",
-            "GNOME_DESKTOP_SESSION_ID",
-            "SESSION_MANAGER",
-            "SSH_ASKPASS_REQUIRE",
-            "BYPASS_ENABLED",
-        ] {
-            assert!(!secret_name(name), "{name}");
-        }
-        for name in [
-            "SESSION_TOKEN",
-            "ACCESSTOKEN",
-            "AUTHTOKEN",
-            "REFRESHTOKEN",
-            "IDTOKEN",
-            "SESSIONTOKEN",
-            "App_IdToken",
-            "App-SessionToken",
-            "APP_SECRET",
-            "API_KEY",
-            "APP_PASS",
-            "APP_PASSWD",
-            "APP_PASSWORD",
-            "APP_PASSPHRASE",
-        ] {
-            assert!(secret_name(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn lerr1_stderr_redacts_compound_token_values() {
-        let paths = [None, None, None];
-        for (name, value) in [
-            ("IDTOKEN", "ivorygem"),
-            ("SESSIONTOKEN", "opalgem"),
-            ("App_IdToken", "amberdot"),
-            ("App-SessionToken", "peachdot"),
-        ] {
-            assert_eq!(redact_stderr_line(value, &paths, &[]), value);
-            let secrets = stderr_secret_values([(name.into(), value.into())]);
-            assert_eq!(secrets, [value], "{name}");
-            assert_eq!(redact_stderr_line(value, &paths, &secrets), "[redacted]");
-        }
-    }
-
-    #[test]
-    fn lerr1_stderr_redacts_overlapping_values_and_preserves_profile_flags() {
-        let paths = [None, None, None];
-        let secrets = stderr_secret_values(
-            [
-                ("APP_SECRET", "fixture credential\nseparate credential line"),
-                ("SESSION_TOKEN", "fixture credential suffix"),
-                ("API_KEY", "data"),
-                ("APP_PASSWORD", "1\nroot\nauto\nx11"),
-                ("XDG_SESSION_CLASS", "user"),
-                ("DESKTOP_SESSION", "ubuntu"),
-            ]
-            .map(|(key, value)| (key.into(), value.into())),
-        );
-        assert_eq!(
-            secrets,
-            [
-                "fixture credential suffix",
-                "separate credential line",
-                "fixture credential",
-                "data"
-            ]
-        );
-        let line = "Details at step 1: fixture credential suffix and separate credential line; \
-                    --user-data-dir='Profile One' --profile-directory='Profile Two' \
-                    --ozone-platform=x11 Cannot run in user namespace on ubuntu as root in auto mode";
-        assert_eq!(
-            redact_stderr_line(line, &paths, &secrets),
-            "Details at step 1: [redacted] and [redacted]; --user-data-dir=[profile] --profile-directory=[profile] \
-             --ozone-platform=x11 Cannot run in user namespace on ubuntu as root in auto mode"
-        );
-    }
-
-    #[test]
-    #[ignore = "requires installed Google Chrome and Xvfb on a private display"]
-    fn lerr1_browser_prespawn_failure_preserves_reason() {
-        let _serial = serial();
-        let display = x11::tests::TestDisplay::new();
-        let work = work();
-        let chrome = crate::profile::browser_identity("google-chrome").unwrap();
-        for (deadline, reason) in [
-            (Instant::now(), "deadline"),
-            (Instant::now() + FIXTURE_READY, "display_occupied"),
-        ] {
-            let mut owned = Owned::new(&work, display.identity().0).unwrap();
-            let failure = owned.open_owned_browser_until(
-                None,
-                "about:blank",
-                "640x480x24",
-                &chrome,
-                &mut None,
-                false,
-                None,
-                false,
-                ProfileStartup {
-                    deadline,
-                    seed_home: None,
-                },
-            );
-            let fault = failure.err().expect("startup should fail before spawn");
-            assert!(owned.children.is_empty());
-            owned.rollback().unwrap();
-            assert_eq!(fault.code, reason);
-            if reason == "display_occupied" {
-                let detail: Value = serde_json::from_str(&fault.detail).unwrap();
-                assert_eq!(detail["reason"], reason);
-                assert!(detail.get("child_stderr_tail").is_none());
-            }
-        }
-        fs::remove_dir_all(work).unwrap();
-    }
-
-    #[test]
-    fn mu29_silent_browser_launcher_exit_has_diagnostic() {
-        let _serial = serial();
-        let work = work();
-        let launcher = work.join("chrome");
-        fs::write(&launcher, b"#!/bin/sh\nulimit -c 0\nkill -TRAP $$\n").unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut owned = Owned::new(&work, 159).unwrap();
-        owned
-            .launch_application(Command::new(&launcher).env_clear().current_dir(&work))
-            .unwrap();
-        let group = owned.children.last().unwrap();
-        let until = Instant::now() + FIXTURE_READY;
-        while !group.exited().unwrap() {
-            in_time(until, "fixture_launcher_alive").unwrap();
-            retry_poll(until);
-        }
-        let fault = with_launch_stderr(
-            Fault::refuse("launcher_exited"),
-            "browser_launch",
-            Some(group),
-        );
-        owned.rollback().unwrap();
-        fs::remove_dir_all(work).unwrap();
-        let detail: Value = serde_json::from_str(&fault.detail).unwrap();
-        assert_eq!(detail["reason"], "launcher_exited");
-        assert_eq!(detail["exit_status"], -Signal::TRAP.as_raw());
-        assert_eq!(
-            detail["child_stderr_tail"],
-            "[launcher exited without captured stderr]"
-        );
-    }
-
-    // The installed issue_16 guard invokes this ID on the plain Product checkout.
-    #[test]
-    #[ignore = "requires installed Google Chrome and Xvfb on a private display"]
-    fn natp_browser_exit_timeout_and_unproved_cleanup() {
-        let _serial = serial();
-        let display = x11::tests::TestDisplay::new();
-        let x = display.connect();
-        let work = work();
-        let mut expired = Owned::new(&work, display.identity().0).unwrap();
-        let mut profile = expired.fresh_browser_profile().unwrap();
-        let mut cmd = Command::new("/bin/sleep");
-        cmd.env_clear().arg("30");
-        let fault = expired
-            .launch_profile(&mut profile, &x, cmd, Instant::now(), None)
-            .unwrap_err();
-        let spawned = !expired.children.is_empty();
-        expired.rollback().unwrap();
-        assert_eq!(fault.code, "browser_window_timeout");
-        assert!(!spawned, "an expired startup spawned a child");
-
-        let root_refusal = "Running as root without --no-sandbox is not supported";
-        let timestamp = format!(
-            "{:02}{:02}/{:02}{:02}{:02}.{:06}",
-            12, 16, 2, 39, 52, 123456
-        );
-        let prefix =
-            format!("[1234:1234:{timestamp}:ERROR:zygote_host_impl_linux.cc(100)] {root_refusal}");
-        let diagnostic = format!("{prefix} See [path].");
-        let fake_browser =
-            format!("printf '%s\\n\\n\\n' '{prefix} See https://crbug.com/638180.' >&2; exit 1");
-        for (command, budget, reason, exit, stderr) in [
-            (
-                "exit 37",
-                FIXTURE_READY,
-                "launcher_exited",
-                Some(37),
-                "[launcher exited without captured stderr]",
-            ),
-            (
-                &fake_browser,
-                FIXTURE_READY,
-                "launcher_exited",
-                Some(1),
-                &diagnostic,
-            ),
-            (
-                "exec sleep 30",
-                Duration::from_millis(80),
-                "browser_window_timeout",
-                None,
-                "",
-            ),
-        ] {
-            let mut owned = Owned::new(&work, display.identity().0).unwrap();
-            let mut profile = owned.fresh_browser_profile().unwrap();
-            owned.profile = Some(profile.clone());
-            owned.profile_lease = Some(profile.lease().unwrap());
-            let mut cmd = Command::new("/bin/sh");
-            cmd.env_clear().args(["-c", command]);
-            let started = Instant::now();
-            let fault = owned
-                .launch_profile(&mut profile, &x, cmd, started + budget, None)
-                .unwrap_err();
-            assert!(started.elapsed() < FIXTURE_READY);
-            let child = owned.profile_group().unwrap();
-            let pid = child.child.id();
-            let detail = with_launch_stderr(fault, "browser_launch", Some(child));
-            let detail: Value = serde_json::from_str(&detail.detail).unwrap();
-            assert_eq!(detail["reason"], reason);
-            assert_eq!(detail["exit_status"], json!(exit));
-            assert_eq!(detail["child_stderr_tail"], stderr);
-
-            let held = work.join("held");
-            fs::rename(&owned.dir, &held).unwrap();
-            fs::create_dir(&owned.dir).unwrap();
-            fs::write(owned.dir.join("foreign"), b"untouched").unwrap();
-            assert_eq!(owned.rollback().unwrap_err().rc, 3);
-            assert!(owned.has_custody(true));
-            assert_eq!(fs::read(owned.dir.join("foreign")).unwrap(), b"untouched");
-            assert!(!Path::new(&format!("/proc/{pid}")).exists());
-            fs::remove_dir_all(&owned.dir).unwrap();
-            fs::rename(held, &owned.dir).unwrap();
-            owned.rollback().unwrap();
-            assert!(!owned.has_custody(true));
-            assert!(!owned.dir.exists());
-        }
-        fs::remove_dir_all(work).unwrap();
     }
 
     /// Put a second session on the display.
@@ -8232,468 +6830,6 @@ sleep(30)
             (d.server.display, d.cookie, d.pid) = display.identity();
         }
         custody
-    }
-
-    #[test]
-    fn any1_a_file_starts_as_it_is_and_only_its_identity_is_recorded() {
-        let dir = work();
-        let path = dir.join("mi programa");
-        let write = |bytes: &str| {
-            fs::write(&path, bytes).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
-        };
-        // Any interpreter, any folder, any owner's rights, with the name and the arguments given.
-        for (script, interpreter) in [
-            ("#!/bin/sh\nprintf '%s ' \"$0\" \"$@\"\n", "/bin/sh"),
-            (
-                "#! /usr/bin/env bash\nprintf '%s ' \"$0\" \"$@\"\n",
-                "/usr/bin/env",
-            ),
-            (
-                "#!/usr/bin/python3 -I\nimport sys\nprint(*sys.argv, end=' ')\n",
-                "/usr/bin/python3",
-            ),
-        ] {
-            write(script);
-            let binary = ProgramExecutable::open(&path).unwrap();
-            let program = binary.image.program.as_ref().unwrap();
-            assert_eq!(program.sha256, Some(digest(script.as_bytes())));
-            assert_eq!(
-                program.interpreter.as_ref().map(|file| file.path.clone()),
-                fs::canonicalize(interpreter).ok()
-            );
-            let output = binary.command().args(["one", "two"]).output().unwrap();
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout),
-                format!("{} one two ", path.display())
-            );
-        }
-        // One file can serve several names, and the kernel starts the image that was checked.
-        let alias = dir.join("alias");
-        std::os::unix::fs::symlink("/bin/bash", &alias).unwrap();
-        let binary = ProgramExecutable::open(&alias).unwrap();
-        assert_eq!(binary.image.path, fs::canonicalize("/bin/bash").unwrap());
-        fs::remove_file(&alias).unwrap();
-        std::os::unix::fs::symlink("/usr/bin/true", &alias).unwrap();
-        let output = binary.command().args(["-c", "printf %s \"$0\""]).output();
-        assert_eq!(output.unwrap().stdout, alias.as_os_str().as_bytes());
-        assert_eq!(binary.check().unwrap_err().code, REPLACED);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn program_join_geometry_and_limit() {
-        assert_eq!(screen("1280x900x24").unwrap(), "1280x900x24");
-        for bad in [
-            "1280x900",
-            "1280x900x16",
-            "0x9x24",
-            "01x9x24",
-            "32768x1x24",
-            "+1x1x24",
-        ] {
-            assert_eq!(screen(bad).unwrap_err().code, "invalid_screen", "{bad}");
-        }
-        assert_eq!(screen("32767x32767x24").unwrap_err().code, "invalid_extent");
-        let work = work();
-        let d = custody(&work);
-        let mut c = d.lock().unwrap();
-        let asked = c.admit(&work.join("a"), Some("1280x900x24"));
-        assert_eq!(asked.unwrap_err().code, "screen_mismatch");
-        c.admit(&work.join("a"), Some("1024x768x24")).unwrap();
-        c.admit(&work.join("b"), None).unwrap();
-        assert_eq!(c.members.len(), 2);
-        let argv = |argv: &[&str]| {
-            let argv = argv.iter().map(|a| a.to_string()).collect();
-            Launch::Argv { argv }.check().map_err(|e| e.code)
-        };
-        assert!(argv(&["/usr/bin/xclock", "-digital"]).is_ok());
-        let long = "a".repeat(8192);
-        for bad in [
-            &[][..],
-            &["xclock"],
-            &["/bin/x\0"],
-            &["/bin/x", &long],
-            &["/x"; 129],
-        ] {
-            assert_eq!(argv(bad).unwrap_err(), "invalid_arguments");
-        }
-        let open = Some("../note.txt".into());
-        assert_eq!(
-            Launch::Gedit { open }.check().unwrap_err().code,
-            "invalid_seed"
-        );
-        c.server.rollback().unwrap();
-        drop(c);
-        fs::remove_dir_all(&work).unwrap();
-    }
-
-    fn in_partial_close_child(case: &str) -> bool {
-        // The real census inspects the whole process. Run this case in a process
-        // without the unrelated children of the other graphical tests.
-        const ISOLATED: &str = "STANDPOINT_TEST_ISOLATED_PARTIAL_CLOSE";
-        if std::env::var_os(ISOLATED).is_none() {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &format!("environment::tests::{case}")])
-                .env(ISOLATED, "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return false;
-        }
-        true
-    }
-
-    #[test]
-    fn program_partial_close_retry() {
-        if !in_partial_close_child("program_partial_close_retry") {
-            return;
-        }
-        let _serial = serial();
-        let work = work();
-        let d = custody(&work);
-        let server = d.lock().unwrap().server.dir.clone();
-        let instance = || {
-            let mut env = Owned::new(&work, 200).unwrap();
-            d.lock().unwrap().admit(&env.dir, None).unwrap();
-            let baseline = adoptees().unwrap().into_iter().map(|(p, t, _)| (p, t));
-            env.program = Some(Program::new(Some(d.clone()), baseline.collect()));
-            env
-        };
-        let (mut a, mut b) = (instance(), instance());
-        let revision = || d.lock().unwrap().revision;
-        let joined = revision();
-        let first = a.rollback().unwrap();
-        assert!(revision() > joined);
-        assert_eq!(first["outcome"], "retained");
-        assert_eq!(first["display_clean"], false);
-        assert!(!a.has_custody(true) && !a.dir.exists() && server.exists());
-        // The last member keeps its membership while the server staging is unproved.
-        let retired = revision();
-        fs::set_permissions(&server, fs::Permissions::from_mode(0o750)).unwrap();
-        assert!(b.rollback().is_err());
-        assert!(b.has_custody(true) && b.owns_display(200));
-        assert!(revision() > retired);
-        fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
-        let last = b.rollback().unwrap();
-        assert_eq!(last["outcome"], "closed");
-        assert_eq!(last["display_clean"], true);
-        assert!(!b.has_custody(true) && !server.exists());
-        fs::remove_dir_all(&work).unwrap();
-        audtmp2_program_cleanup_retry();
-    }
-
-    fn audtmp2_program_cleanup_retry() {
-        for shared in [false, true] {
-            let fixture = ShortBusFixture::new();
-            let display = 145;
-            let d = DisplayCustody::new(
-                Owned::new(&fixture.work, display).unwrap(),
-                "640x480x24".into(),
-            );
-            let member = || {
-                let mut owned = fixture.owned(display);
-                d.lock().unwrap().admit(&owned.dir, None).unwrap();
-                let baseline = adoptees().unwrap().into_iter().map(|(p, t, _)| (p, t));
-                let mut program = Program::new(Some(d.clone()), baseline.collect());
-                program.exchange = Some(owned.directory.try_clone().unwrap());
-                owned.program = Some(program);
-                assert!(owned.owns_display(display));
-                owned
-            };
-            let mut owned = member();
-            let mut peer = shared.then(member);
-            let remaining: Vec<_> = peer.iter().map(|p| p.dir.clone()).collect();
-            let before = d.lock().unwrap().revision;
-            assert!(d.lock().unwrap().members.contains_key(&owned.dir));
-            let error = fixture.fail_open(|| owned.allocate_bus_socket().unwrap_err());
-
-            let released = || {
-                let c = d.lock().unwrap();
-                assert_eq!(
-                    c.members.keys().cloned().collect::<Vec<_>>(),
-                    remaining,
-                    "failed Program retained display membership"
-                );
-                assert_eq!(c.server.dir.exists(), shared);
-                c.revision
-            };
-            assert_sticky_bus_rollback(&mut owned, &error);
-            let after = released();
-            assert!(after > before);
-            assert!(owned.staging_removed && !owned.dir.exists());
-            assert!(!owned.owns_display(display));
-            let program = owned.program.as_ref().unwrap();
-            assert!(
-                program.display.is_none()
-                    && program.exchange.is_none()
-                    && program.escaped.is_empty()
-            );
-
-            assert_sticky_bus_rollback(&mut owned, &error);
-            assert_eq!(released(), after);
-            assert!(owned.staging_removed && !owned.dir.exists());
-            if let Some(peer) = &mut peer {
-                assert!(peer.owns_display(display) && peer.dir.is_dir());
-                let receipt = peer.rollback().unwrap();
-                assert_eq!(receipt["outcome"], "closed");
-                let c = d.lock().unwrap();
-                assert!(c.members.is_empty() && !c.server.dir.exists());
-                assert!(!peer.has_custody(true));
-            }
-        }
-    }
-
-    #[test]
-    fn audtmp2_live_bus_rollback() {
-        if !in_partial_close_child("audtmp2_live_bus_rollback") {
-            return;
-        }
-        let _serial = serial();
-        let (display, _reservation) = natp_display();
-        let fixture = ShortBusFixture::new();
-        // Even a parent-red run must reap the Xvfb started by this fixture.
-        struct LiveProgram(Owned);
-        impl Drop for LiveProgram {
-            fn drop(&mut self) {
-                self.0.external_tmp_cleanup_error.take();
-                if let Err(error) = self.0.rollback() {
-                    assert!(thread::panicking(), "live fixture cleanup failed: {error}");
-                }
-            }
-        }
-        let mut live = LiveProgram(fixture.owned(display));
-        let owned = &mut live.0;
-        let launch = Launch::Argv {
-            argv: vec!["/bin/true".into()],
-        };
-        x11::deadline(Instant::now() + FIXTURE_READY);
-        let error = fixture.fail_open(|| {
-            owned
-                .open_program(Seat::New("640x480x24".into()), &launch, None, None)
-                .err()
-                .expect("Program launch succeeded despite the injected bus fault")
-        });
-        assert!(owned.owns_display(display) && owned.children.is_empty());
-        let d = owned
-            .program
-            .as_ref()
-            .unwrap()
-            .display
-            .as_ref()
-            .unwrap()
-            .clone();
-        let (pid, birth) = d.lock().unwrap().pid;
-        assert_eq!(x11::start(pid).ok(), Some(birth));
-        let socket = x11::xsocket(display);
-        let lock = PathBuf::from(format!("/tmp/.X{display}-lock"));
-        assert!(socket.exists());
-
-        assert_sticky_bus_rollback(owned, &error);
-        assert_ne!(x11::start(pid).ok(), Some(birth), "Xvfb survived rollback");
-        assert!(owned.staging_removed && !owned.dir.exists());
-        assert!(!owned.owns_display(display) && !socket.exists() && !lock.exists());
-        let c = d.lock().unwrap();
-        assert!(c.members.is_empty() && !c.server.dir.exists());
-        assert_eq!(c.server.reaped, [json!({"pid": pid, "start_time": birth})]);
-        let revision = c.revision;
-        drop(c);
-        assert_sticky_bus_rollback(owned, &error);
-        assert_eq!(d.lock().unwrap().revision, revision);
-    }
-
-    #[test]
-    fn perf12_close_rejects_stale_child_identity_and_wrong_group() {
-        let _serial = serial();
-        let work = work();
-        let mut env = Owned::new(&work, 200).unwrap();
-        let (pid, birth) = env.launch(Command::new("/bin/sleep").arg("30")).unwrap();
-        let (sibling, sibling_birth) = env.launch(Command::new("/bin/sleep").arg("30")).unwrap();
-        let group = &mut env.children[0];
-        let pgid = group.pgid;
-        group.since = Some(birth.wrapping_add(1));
-        let stale = group.close();
-        let after_stale = x11::start(pid).ok();
-        if stale.is_err() {
-            group.since = Some(birth);
-            group.pgid = Pid::from_raw(sibling as i32).unwrap();
-            let wrong_group = group.close();
-            group.pgid = pgid;
-            assert!(wrong_group.is_err());
-            assert_eq!(x11::start(sibling).ok(), Some(sibling_birth));
-        }
-        env.rollback().unwrap();
-        fs::remove_dir_all(&work).unwrap();
-        assert!(stale.is_err());
-        assert_eq!(after_stale, Some(birth));
-    }
-
-    #[test]
-    fn perf12_close_escalates_and_reaps_the_owned_child() {
-        let _serial = serial();
-        let work = work();
-        let mut env = Owned::new(&work, 200).unwrap();
-        let (pid, birth) = env
-            .launch(
-                Command::new("/bin/sh")
-                    .args(["-c", "trap '' TERM; echo ready; exec /bin/sleep 30"])
-                    .stdout(Stdio::piped()),
-            )
-            .unwrap();
-        let group = &mut env.children[0];
-        let ready = child_first_line(&mut group.child, 16).unwrap();
-        assert_eq!(
-            ready.recv_timeout(Duration::from_secs(2)).unwrap(),
-            "ready\n"
-        );
-        let start = Instant::now();
-        let closed = env.rollback().unwrap();
-        assert!(start.elapsed() >= Duration::from_secs(2));
-        assert_eq!(closed["reaped"], json!([{"pid":pid,"start_time":birth}]));
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
-        assert!(!env.has_custody(true));
-        fs::remove_dir_all(&work).unwrap();
-    }
-
-    #[test]
-    fn perf12_close_wait_wakes_between_checks_without_reaping() {
-        let _serial = serial();
-        let work = work();
-        let mut env = Owned::new(&work, 200).unwrap();
-        let pidfds = pidfd_open(
-            Pid::from_raw(std::process::id() as i32).unwrap(),
-            PidfdFlags::empty(),
-        )
-        .is_ok();
-        let mut trials = 0;
-        for use_pidfd in [true, false] {
-            if use_pidfd && !pidfds {
-                continue;
-            }
-            let (pid, birth) = env
-                .launch(
-                    Command::new("/bin/sh")
-                        .args(["-c", "read line; exit 0"])
-                        .stdin(Stdio::piped()),
-                )
-                .unwrap();
-            let group = env.children.last_mut().unwrap();
-            let handle = use_pidfd.then(|| recorded_pidfd(group.pgid, birth).unwrap());
-            let mut input = group.child.stdin.take().unwrap();
-            let let_exit = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(15));
-                writeln!(input, "exit").unwrap();
-            });
-            let tick = Duration::from_secs(1);
-            let began = Instant::now();
-            assert!(
-                group
-                    .wait_exit(handle.as_ref(), began + tick * 2, tick)
-                    .unwrap()
-            );
-            assert_eq!(began.elapsed() < tick, use_pidfd);
-            let_exit.join().unwrap();
-            // Readiness and WNOWAIT must leave the child's identity pinned until group drain.
-            assert_eq!(x11::start(pid).unwrap(), birth);
-            assert_eq!(group.exit_code().unwrap(), Some(0));
-            trials += 1;
-        }
-        let closed = env.rollback().unwrap();
-        assert_eq!(closed["reaped"].as_array().unwrap().len(), trials);
-        fs::remove_dir_all(&work).unwrap();
-    }
-
-    #[test]
-    fn perf12_close_retains_custody_for_unreaped_group_member() {
-        let _serial = serial();
-        let work = work();
-        let mut env = Owned::new(&work, 200).unwrap();
-        let (pid, _) = env.launch(Command::new("/bin/sleep").arg("30")).unwrap();
-        // The helper remains outside the group and keeps its exited child unreaped until EOF.
-        let mut parent = Command::new("/usr/bin/python3")
-            .env_clear()
-            .args([
-                "-IBc",
-                r#"
-import os, sys
-child = os.fork()
-if child == 0:
-    os.setpgid(0, int(sys.argv[1]))
-    os._exit(0)
-os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
-print(child, flush=True)
-sys.stdin.read()
-os.waitpid(child, 0)
-"#,
-                &pid.to_string(),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let child = child_first_line(&mut parent, 32)
-            .unwrap()
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
-        let child: u32 = child.trim().parse().unwrap();
-        let birth = x11::start(child).unwrap();
-        let pending = env.rollback();
-        let still_owned = env.has_custody(true) && env.dir.exists();
-        let still_unreaped = x11::start(child).ok() == Some(birth);
-        assert!(parent.wait().unwrap().success());
-        env.rollback().unwrap();
-        assert!(!env.has_custody(true));
-        fs::remove_dir_all(&work).unwrap();
-        assert_eq!(pending.unwrap_err().code, "cleanup_unproved");
-        assert!(still_owned && still_unreaped);
-    }
-
-    #[test]
-    fn program_escape_unproved() {
-        let _serial = serial();
-        let detached = || {
-            let mut cmd = Command::new("/bin/sleep");
-            cmd.arg("30").env_clear().process_group(0).spawn().unwrap()
-        };
-        // A detached child the host had before launch is outside the instance's census.
-        let mut earlier = detached();
-        let work = work();
-        let mut env = Owned::new(&work, 200).unwrap();
-        let baseline = adoptees().unwrap().into_iter();
-        env.program = Some(Program::new(
-            None,
-            baseline.map(|(p, t, _)| (p, t)).collect(),
-        ));
-        // A later one escaped, whatever its environment names: this one has no HOME at all.
-        let mut child = detached();
-        let id = (child.id() as i32, x11::start(child.id()).unwrap());
-        let pending = env.rollback();
-        let live_after_rollback = x11::start(child.id()).ok();
-        let escaped = env.program.as_ref().unwrap().escaped.clone();
-        let retained = env.has_custody(true) && env.dir.exists();
-        child.kill().unwrap();
-        let stat = format!("/proc/{}/stat", id.0);
-        let until = Instant::now() + Duration::from_secs(5);
-        while !fs::read_to_string(&stat).unwrap().contains(") Z ") {
-            assert!(Instant::now() < until);
-            thread::sleep(Duration::from_millis(5));
-        }
-        env.rollback().unwrap();
-        // The census reaped the recorded escapee by identity, then staging went.
-        assert!(!Path::new(&stat).exists() && child.wait().is_err());
-        assert!(!env.has_custody(true) && !env.dir.exists());
-        earlier.kill().unwrap();
-        earlier.wait().unwrap();
-        fs::remove_dir_all(&work).unwrap();
-        assert_eq!(live_after_rollback, Some(id.1));
-        assert_eq!(pending.unwrap_err().code, "cleanup_unproved");
-        assert_eq!(escaped, [id]);
-        assert!(retained, "staging was released while the escapee was alive");
     }
 }
 

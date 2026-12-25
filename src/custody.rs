@@ -1082,7 +1082,6 @@ impl Binding {
             depth: target.depth,
             bpp,
             source: "x11.GetImage".into(),
-            guest: None,
             screen: ((target.width, target.height) != (width, height))
                 .then_some((target.x, target.y, width, height)),
             moving: Vec::new(),

@@ -136,7 +136,7 @@
       "additionalProperties": false,
       "required": ["kind"],
       "properties": {
-        "kind": {"enum": ["program", "browser", "vm", "adapter"]},
+        "kind": {"enum": ["program", "browser", "adapter"]},
         "query": {
           "type": "string",
           "minLength": 1,
@@ -147,12 +147,24 @@
         "limit": {"type": "integer", "minimum": 1, "maximum": 100}
       }
     },
+    "KeepName": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?![\\s\\S])",
+      "description": "A session name for this user, independent of the browser profile and the connection."
+    },
+    "NamedSession": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {"name": {"$ref": "#/$defs/KeepName"}}
+    },
     "SessionOpen": {
       "type": "object",
       "additionalProperties": false,
       "required": ["launch"],
       "properties": {
         "launch": {"$ref": "launch-v1.schema.json#/$defs/Launch"},
+        "keep": {"$ref": "#/$defs/KeepName"},
         "pace": {"$ref": "#/$defs/Pace"},
         "risk_ceiling": {"$ref": "#/$defs/Risk"}
       }
@@ -181,9 +193,9 @@
         "include": {
           "type": "array",
           "description": "Use labels for a compact observation with OCR labels on retained visual marks, as targets gives by itself when no element of the view has a name. In a compact observation, ocr also requests those labels.",
-          "items": {"enum": ["image", "ocr", "structure", "targets", "description", "labels"]},
+          "items": {"enum": ["image", "ocr", "structure", "targets", "description", "labels", "output"]},
           "minItems": 1,
-          "maxItems": 6,
+          "maxItems": 7,
           "uniqueItems": true
         }
       }
@@ -296,37 +308,6 @@
       "properties": {
         "proposal_id": {"$ref": "#/$defs/Id"},
         "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000}
-      }
-    },
-    "EndpointProposal": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["proposal"],
-      "properties": {
-        "proposal": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["run", "proposal_id", "host", "session", "frame", "target", "decision"],
-          "properties": {
-            "run": {"$ref": "#/$defs/EndpointId"},
-            "proposal_id": {"$ref": "#/$defs/EndpointId"},
-            "host": {"$ref": "#/$defs/EndpointId"},
-            "session": {"$ref": "#/$defs/EndpointId"},
-            "frame": {"$ref": "#/$defs/EndpointId"},
-            "target": {"$ref": "#/$defs/EndpointId"},
-            "decision": {"type": "object", "description": "cu.action/v1 guest_click or guest_key decision"}
-          }
-        }
-      }
-    },
-    "EndpointId": {"type": "string", "pattern": "^[a-f0-9]{48}$"},
-    "EndpointTools": {
-      "type": "object",
-      "properties": {
-        "endpoint_status": {"$ref": "#/$defs/Empty"},
-        "endpoint_observe": {"$ref": "#/$defs/Empty"},
-        "endpoint_propose": {"$ref": "#/$defs/EndpointProposal"},
-        "endpoint_rejoin": {"$ref": "#/$defs/EndpointProposal"}
       }
     },
     "LegacyUnbound": {
@@ -451,7 +432,7 @@
           }
         },
         {
-          "description": "List sessions owned by the caller.",
+          "description": "List sessions on this connection and kept sessions of this user.",
           "properties": {
             "op": {"const": "standpoint.session.list"},
             "context": {"$ref": "#/$defs/Empty"},
@@ -459,11 +440,11 @@
           }
         },
         {
-          "description": "Close the bound session.",
+          "description": "Close the bound session or a kept session by name.",
           "properties": {
             "op": {"const": "standpoint.session.close"},
             "context": {"oneOf": [{"$ref": "#/$defs/Session"}, {"$ref": "#/$defs/Empty"}]},
-            "args": {"$ref": "#/$defs/Empty"}
+            "args": {"$ref": "#/$defs/NamedSession"}
           }
         },
         {
@@ -491,11 +472,11 @@
           }
         },
         {
-          "description": "Resume after the native viewer returns control.",
+          "description": "Resume after the native viewer returns control or take up a kept session by name.",
           "properties": {
             "op": {"const": "standpoint.session.resume"},
             "context": {"oneOf": [{"$ref": "#/$defs/Session"}, {"$ref": "#/$defs/Empty"}]},
-            "args": {"$ref": "#/$defs/Empty"}
+            "args": {"$ref": "#/$defs/NamedSession"}
           }
         }
       ]
@@ -708,6 +689,7 @@
     "StderrDetail": {
       "required": ["child_stderr_tail"],
       "properties": {
+        "child_output": {"type": "string", "maxLength": 4096, "description": "Redacted start diagnostics, first line first."},
         "child_stderr_tail": {
           "description": "Redacted child stderr, or null if uncaptured. The producer also limits the UTF-8 encoding to 512 bytes.",
           "type": ["string", "null"],
@@ -762,7 +744,7 @@
         },
         {
           "properties": {"stage": {"enum": [
-            "observe", "vm_input",
+            "observe",
             "standpoint.capabilities", "standpoint.launch.list", "standpoint.observe", "standpoint.propose",
             "standpoint.session.close", "standpoint.session.list", "standpoint.session.open",
             "standpoint.session.resume", "standpoint.wait_verify", "standpoint.wait.verify",
@@ -771,13 +753,13 @@
         },
         {
           "$ref": "#/$defs/ExecutableDetail",
-          "properties": {"stage": {"enum": ["program_input", "program_effect", "vm_binding",
-                                           "vm_registration", "vm_viewer", "vm_observe"]}}
+          "properties": {"stage": {"enum": ["program_input", "program_effect"]}}
         },
         {
           "$ref": "#/$defs/ExecutableDetail",
           "properties": {
             "stage": {"const": "allocation"},
+            "holder_pid": {"type": "integer", "minimum": 1},
             "mode": {"type": "string", "pattern": "^[0-7]{4}$"},
             "length_bytes": {"type": "integer", "minimum": 1},
             "limit_bytes": {"type": "integer", "minimum": 1}
@@ -843,6 +825,17 @@
         "dispatch_count": {"enum": [null, 0, 1]},
         "native_terminal": {"enum": ["refused", "settled", "unknown", "unproved"]},
         "keys_sent": {"$ref": "decision-v1.schema.json#/$defs/KeyCount"},
+        "text": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["by"],
+          "description": "How a text went in. With keys, returns and tabs count the line breaks and tabs that went as Return and Tab.",
+          "properties": {
+            "by": {"enum": ["keys", "insertion", "clipboard"]},
+            "returns": {"type": "integer", "minimum": 0},
+            "tabs": {"type": "integer", "minimum": 0}
+          }
+        },
         "reason": {"$ref": "#/$defs/DiagnosticText"}
       },
       "allOf": [
@@ -1034,6 +1027,8 @@
         "result": {
           "type": "object",
           "properties": {"chosen": {"$ref": "#/$defs/ChosenAction"}, "human_return": {"$ref": "#/$defs/HumanReturn"},
+            "runs_notice": {"type": "string", "description": "Selected directory and reason for declining the requested runs directory."},
+            "output": {"type": "string", "maxLength": 65536},
             "popup_closed": {"enum": ["select", "suggestion"]},
             "ready_view": {"description": "Recovery when the default first view could not be captured.",
                            "const": "First view unavailable. Call standpoint_observe."},
@@ -1072,7 +1067,7 @@
           "if": {"required": ["next_cursor"]},
           "then": {"properties": {
             "ok": {"const": true},
-            "op": {"enum": ["standpoint.session.open", "standpoint.observe", "standpoint.propose"]}
+            "op": {"enum": ["standpoint.session.open", "standpoint.session.resume", "standpoint.observe", "standpoint.propose"]}
           }}
         },
         {
@@ -1129,8 +1124,8 @@
           "then": {"properties": {"result": {"$ref": "#/$defs/ReceiverObservation", "required": ["context"]}}}
         },
         {
-          "description": "A nested open view is bound by the raw session context in the same result.",
-          "if": {"properties": {"ok": {"const": true}, "op": {"const": "standpoint.session.open"}, "code": {"const": "OK"}}},
+          "description": "A nested open or resume view is bound by the raw session context in the same result.",
+          "if": {"properties": {"ok": {"const": true}, "op": {"enum": ["standpoint.session.open", "standpoint.session.resume"]}, "code": {"const": "OK"}}},
           "then": {"properties": {"result": {"properties": {"window": {"$ref": "#/$defs/ViewerNumber"}},
             "dependentSchemas": {"observation": {
             "required": ["context"], "properties": {"context": {"$ref": "#/$defs/Session"}}
@@ -1139,7 +1134,16 @@
         {
           "if": {"properties": {"ok": {"const": true}, "op": {"const": "standpoint.session.list"}, "code": {"const": "OK"}}},
           "then": {"properties": {"result": {"properties": {"sessions": {"items": {
-            "properties": {"window": {"$ref": "#/$defs/ViewerNumber"}}
+            "properties": {
+              "window": {"$ref": "#/$defs/ViewerNumber"},
+              "name": {"$ref": "#/$defs/KeepName"},
+              "kind": {"type": "string"},
+              "title": {"type": "string"},
+              "since": {"type": "string"},
+              "memory_bytes": {"type": ["integer", "null"], "minimum": 0},
+              "holder_pid": {"type": ["integer", "null"], "minimum": 1}
+            },
+            "dependentRequired": {"name": ["kind", "title", "since", "memory_bytes", "holder_pid"]}
           }}}}}}
         },
         {
@@ -1177,7 +1181,7 @@
           "if": {"properties": {"ok": {"const": true}, "code": {"not": {"const": "HOLD"}}}},
           "then": {
             "if": {"anyOf": [
-              {"properties": {"op": {"const": "standpoint.session.open"}, "code": {"const": "OK"}}},
+              {"properties": {"op": {"enum": ["standpoint.session.open", "standpoint.session.resume"]}, "code": {"const": "OK"}}},
               {"properties": {"op": {"const": "standpoint.propose"}, "code": {"enum": ["SETTLED", "REFUSED"]}}}
             ]},
             "else": {"properties": {"result": {"propertyNames": {"not": {"const": "observation"}}}}}
@@ -1231,7 +1235,7 @@
                 "op": {"enum": ["standpoint.propose", "standpoint.wait_verify", "standpoint.wait.verify"]},
                 "code": {"enum": [
                   "UNPROVED", "REFUSED", "UNSUPPORTED_CAPABILITY", "STALE_FRAME", "STALE_WINDOW",
-                  "INPUT_UNCERTAIN", "INVALID_GUEST_GESTURE", "VM_IDENTITY_UNPROVED"
+                  "INPUT_UNCERTAIN"
                 ]}
               }},
               {"properties": {
@@ -1250,8 +1254,7 @@
           {
             "if": {"properties": {
               "op": {"enum": ["standpoint.propose", "standpoint.wait_verify", "standpoint.wait.verify"]},
-              "code": {"enum": ["UNPROVED", "REFUSED", "UNSUPPORTED_CAPABILITY", "STALE_FRAME", "STALE_WINDOW",
-                                "INVALID_GUEST_GESTURE", "VM_IDENTITY_UNPROVED"]}
+              "code": {"enum": ["UNPROVED", "REFUSED", "UNSUPPORTED_CAPABILITY", "STALE_FRAME", "STALE_WINDOW"]}
             }},
             "else": {"properties": {"result": {"propertyNames": {"not": {"const": "observation"}}}}}
           },

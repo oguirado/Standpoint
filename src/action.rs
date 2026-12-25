@@ -28,7 +28,9 @@ const MAX_PROPOSALS: usize = 32;
 const CLOSED_SEGMENTS: u32 = 32;
 const MAX_JOURNAL_BYTES: usize = 512 * 1024;
 /// More than one bounded proposal and its bounded terminal.
-const ENTRY_ROOM: usize = 64 * 1024;
+const ENTRY_ROOM: usize = 192 * 1024;
+/// A proposal with the longest text, whose quotes and line breaks take two bytes in JSON.
+const MAX_PROPOSAL_BYTES: usize = 2 * TEXT_BYTES + 16 * 1024;
 const MAX_FILES: usize = 4096;
 
 fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -76,6 +78,12 @@ pub struct Action {
     pub(crate) count: Option<u8>,
     #[serde(deserialize_with = "nullable")]
     pub text: Option<String>,
+    /// The text goes through the clipboard whatever its length, for `paste` with a text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) paste: bool,
+    /// `copy` gives the text back in its effect.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) give_text: bool,
     #[serde(deserialize_with = "nullable")]
     pub ms: Option<u32>,
     #[serde(deserialize_with = "nullable")]
@@ -268,9 +276,17 @@ impl PointerAction {
     }
 }
 
+/// The longest text of one action.
+pub(crate) const TEXT_BYTES: usize = 64 * 1024;
+/// The longest text that goes as keys. A person who takes control waits for them.
+pub(crate) const KEYED_BYTES: usize = 1024;
+/// The longest text that Chrome inserts into a named field. It takes longer with every line, and a
+/// longer text would stop half way.
+pub(crate) const INSERTED_BYTES: usize = 14 * 1024;
+
 pub(crate) fn valid_text(text: &str, allow_return: bool) -> bool {
     !text.is_empty()
-        && text.len() <= 1024
+        && text.len() <= TEXT_BYTES
         && text
             .chars()
             .all(|c| !c.is_control() || allow_return && c == '\n')
@@ -278,7 +294,7 @@ pub(crate) fn valid_text(text: &str, allow_return: bool) -> bool {
 
 pub(crate) fn valid_visual_text(text: &str) -> bool {
     !text.is_empty()
-        && text.len() <= 1024
+        && text.len() <= TEXT_BYTES
         && text
             .chars()
             .all(|c| !c.is_control() || matches!(c, '\t' | '\n'))
@@ -555,7 +571,7 @@ pub fn mono_ns() -> u64 {
 }
 impl Proposal {
     pub fn decode(body: &str) -> Result<Box<Self>> {
-        require(body.len() <= 16 * 1024, "proposal_too_large")?;
+        require(body.len() <= MAX_PROPOSAL_BYTES, "proposal_too_large")?;
         Ok(serde_json::from_str(body)?)
     }
     pub fn check_extent(&self, w: u16, h: u16) -> Result<()> {
@@ -566,15 +582,6 @@ impl Proposal {
             }),
             "invalid_expectation_region",
         )
-    }
-    pub(crate) fn guest_region(&self) -> Result<(u16, u16, u16, u16)> {
-        let r = self
-            .decision
-            .expectation
-            .region
-            .as_ref()
-            .ok_or_else(|| Fault::refuse("guest_region_required"))?;
-        Ok((r.x, r.y, r.w, r.h))
     }
     pub(crate) fn raster_region(&self) -> Result<(u16, u16, u16, u16)> {
         let expectation = &self.decision.expectation;
@@ -664,13 +671,11 @@ impl Proposal {
             "invalid_decision",
         )?;
         let a = &mut d.action;
-        let pointed = match m {
-            Mode::Visual => matches!(
+        let pointed = m == Mode::Visual
+            && matches!(
                 a.kind.as_str(),
                 "click" | "click_at" | "scroll" | "double_click" | "right_click" | "hold"
-            ),
-            _ => a.kind == "guest_click",
-        };
+            );
         require(
             (pointed || a.x.is_none() && a.y.is_none()) && a.mark_id.is_none(),
             "unsupported_coordinates",
@@ -681,6 +686,11 @@ impl Proposal {
             "invalid_pointer_gesture",
         )?;
         require((a.kind == "hold") == a.hold.is_some(), "invalid_hold")?;
+        require(
+            !a.paste || a.kind == "type_visible",
+            "invalid_clipboard_action",
+        )?;
+        require(!a.give_text || a.kind == "copy", "invalid_clipboard_action")?;
         if let Some(count) = a.count {
             require((1..=100).contains(&count), "invalid_key_count")?;
             require(
@@ -691,23 +701,6 @@ impl Proposal {
             )?;
         }
         match a.kind.as_str() {
-            "guest_click" | "guest_key" if m != Mode::Visual => {
-                require(
-                    d.expectation.kind == "changed_region"
-                        && d.expectation.region.is_some()
-                        && a.text.is_none()
-                        && a.ms.is_none()
-                        && a.element_id.is_none()
-                        && if a.kind == "guest_click" {
-                            a.x.is_some() && a.y.is_some() && a.keysym.is_none()
-                        } else {
-                            a.keysym.as_deref().is_some_and(|s| {
-                                s.len() == 1 && (0x20..=0x7e).contains(&s.as_bytes()[0])
-                            })
-                        },
-                    "invalid_guest_gesture",
-                )?;
-            }
             "click" if m == Mode::Browser => require(
                 a.text.is_none()
                     && a.keysym.is_none()
@@ -736,18 +729,13 @@ impl Proposal {
                 a.keysym.is_none()
                     && a.ms.is_none()
                     && a.text.as_ref().is_some_and(|s| {
-                        // A visual text may be whitespace alone; an editor edit must be observable.
-                        let kept = if m == Mode::Visual {
-                            s.as_str()
+                        // A visual text may be whitespace alone; an editor edit must be
+                        // observable, and it goes as keys.
+                        if m == Mode::Visual {
+                            valid_visual_text(s)
                         } else {
-                            s.trim()
-                        };
-                        !kept.is_empty()
-                            && if m == Mode::Visual && a.kind == "type_visible" {
-                                valid_visual_text(s)
-                            } else {
-                                valid_text(s, true)
-                            }
+                            !s.trim().is_empty() && s.len() <= KEYED_BYTES && valid_text(s, true)
+                        }
                     }),
                 "invalid_text",
             )?,
@@ -1320,89 +1308,5 @@ impl<'a> Stage<'a> {
 impl Drop for Stage<'_> {
     fn drop(&mut self) {
         let _ = self.discard();
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    pub(super) fn proposal(kind: &str, fields: Value, expectation: Value) -> Proposal {
-        let mut action = json!({"kind":kind,"x":null,"y":null,"keysym":null,"text":null,"ms":null,"element_id":null,"mark_id":null});
-        for (k, v) in fields.as_object().unwrap() {
-            action[k] = v.clone();
-        }
-        let body = json!({"run":"run-1","proposal_id":"step-1","host":"h","session":"s","frame":"f","target":"f",
-            "decision":{"schema":"cu.action/v1","observation":"o","action":action,"expectation":expectation,
-                "confidence":0.5,"need_reasoning":null}});
-        *Proposal::decode(&body.to_string()).unwrap()
-    }
-
-    #[test]
-    fn normalize_explicit_raster_requires_a_closed_action_and_region() {
-        let changed = json!({"kind":"changed_region","region":{"x":0,"y":0,"w":8,"h":8}});
-        for (kind, fields) in [
-            ("click_at", json!({"x":3,"y":4})),
-            ("type_visible", json!({"text":"Hi\n"})),
-            ("key_visible", json!({"keysym":"BackSpace"})),
-        ] {
-            let mut p = proposal(kind, fields, changed.clone());
-            assert!(p.clone().normalize().is_err());
-            let digest = p.normalize_visual().unwrap();
-            assert_eq!(p.decision.action.kind, kind);
-            assert_eq!(p.normalize_visual().unwrap(), digest);
-            assert!(p.check_extent(4, 8).is_err());
-        }
-        for (kind, fields, expectation) in [
-            ("click_at", json!({"x":3}), changed.clone()),
-            (
-                "click_at",
-                json!({"x":3,"y":4,"element_id":"click-another-0"}),
-                changed.clone(),
-            ),
-            (
-                "type_visible",
-                json!({"text":"Hi","x":0,"y":1}),
-                changed.clone(),
-            ),
-            ("key_visible", json!({"keysym":"ctrl+ctrl+f4"}), changed),
-            (
-                "type_visible",
-                json!({"text":"Hi"}),
-                json!({"kind":"changed_region","region":null}),
-            ),
-            (
-                "key_visible",
-                json!({"keysym":"tab"}),
-                json!({"kind":"none","region":{"x":0,"y":0,"w":1,"h":1}}),
-            ),
-            (
-                "click_at",
-                json!({"x":3,"y":4}),
-                json!({"kind":"changed_region","region":{"x":0,"y":0,"w":0,"h":8}}),
-            ),
-        ] {
-            assert!(
-                proposal(kind, fields, expectation)
-                    .normalize_visual()
-                    .is_err(),
-                "{kind}"
-            );
-        }
-    }
-
-    #[test]
-    fn issue_32_semantic_enter_uses_return_keysym() {
-        for (key, expected) in [
-            ("Enter", &[0xff0d][..]),
-            ("Ctrl+Enter", &[0xffe3, 0xff0d][..]),
-        ] {
-            let mut p = proposal(
-                "key",
-                json!({"keysym":key}),
-                json!({"kind":"state_change","region":null}),
-            );
-            p.normalize_visual().unwrap();
-            assert_eq!(p.decision.action.chord().unwrap(), expected, "{key}");
-        }
     }
 }

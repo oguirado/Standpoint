@@ -300,6 +300,13 @@ profile_warning() {
     say "Close Chrome and the Standpoint sessions, then move these profiles to $shared/standpoint/browser-profiles."
     say "To remove this version and delete its local profiles, use --uninstall --tag ${1##*/} --delete-profiles."
 }
+kept_sessions() {
+    # The resident of a kept session has its name after --keep, and runs from the version that opened it.
+    find /proc -mindepth 2 -maxdepth 2 -name exe -lname "$(readlink -f -- "$1")/*" -printf '%h/cmdline\n' 2>/dev/null |
+        while IFS= read -r words; do
+            tr '\0' '\n' 2>/dev/null < "$words" | sed -n '/^--keep$/{n;p;q;}'
+        done | sort -u
+}
 other_tag_installed() {
     for candidate in "$base"/*; do
         [ "$candidate" != "$base/home" ] && [ "$candidate" != "$base/$tag" ] &&
@@ -461,6 +468,13 @@ download_installer() {
     chmod 700 "$installer"
 }
 if [ -n "$uninstall" ]; then
+    kept=$(kept_sessions "$target")
+    if [ -n "$kept" ]; then
+        say "Kept sessions of this version still run:
+$kept"
+        say "End each one with: standpoint sessions close NAME. That discards its unsaved work. Then uninstall again."
+        exit 1
+    fi
     if [ -z "$delete_profiles" ]; then
         profile_status=0
         profile_warning "$target" || profile_status=$?

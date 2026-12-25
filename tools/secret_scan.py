@@ -13,7 +13,6 @@ from collections import Counter
 import json
 import math
 import os
-from pathlib import PurePosixPath
 import re
 import stat
 import sys
@@ -46,7 +45,6 @@ PATTERNS = {
         rb"(?![A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\()[\"']?([A-Za-z0-9._~+/-]{24,256})", re.I,
     ),
 }
-LABELS = PATTERNS.keys() | {"profile_store"}
 CHUNK_SIZE = 64 * 1024
 OVERLAP = 1024
 
@@ -75,20 +73,6 @@ def content_patterns(stream):
     return found
 
 
-def read_allowlist(path):
-    with open(path, encoding="utf-8") as stream:
-        rows = json.load(stream)
-    if not isinstance(rows, dict):
-        raise ValueError("allowlist must map relative paths to pattern names")
-    for name, patterns in rows.items():
-        relative = PurePosixPath(name)
-        if (relative.is_absolute() or ".." in relative.parts or relative.as_posix() != name or name == "."
-                or not isinstance(patterns, list) or not patterns
-                or any(not isinstance(pattern, str) or pattern not in LABELS for pattern in patterns)):
-            raise ValueError("invalid allowlist entry")
-    return {name: set(patterns) for name, patterns in rows.items()}
-
-
 def report(path, pattern, stream):
     print(json.dumps({"path": path, "pattern": pattern}), file=stream)
 
@@ -107,7 +91,7 @@ def file_patterns(directory, name):
         return content_patterns(stream)
 
 
-def scan(root, allowlist):
+def scan(root):
     status = 0
     root = os.path.abspath(root)
 
@@ -134,7 +118,7 @@ def scan(root, allowlist):
             for name in sorted(files):
                 relative = os.path.normpath(os.path.join(parent, name))
                 try:
-                    patterns = file_patterns(directory, name) - allowlist.get(relative, set())
+                    patterns = file_patterns(directory, name)
                 except OSError:
                     scan_error(relative)
                     continue
@@ -156,14 +140,7 @@ def scan(root, allowlist):
 def main():
     parser = argparse.ArgumentParser(description=" ".join(__doc__.split()))
     parser.add_argument("root", help="directory of run artifacts to scan")
-    parser.add_argument("--allowlist", help="JSON mapping exact relative fixture paths to allowed pattern names")
-    args = parser.parse_args()
-    try:
-        allowlist = read_allowlist(args.allowlist) if args.allowlist else {}
-    except (OSError, ValueError):
-        report(args.allowlist, "allowlist_error", sys.stderr)
-        return 2
-    return scan(args.root, allowlist)
+    return scan(parser.parse_args().root)
 
 
 if __name__ == "__main__":

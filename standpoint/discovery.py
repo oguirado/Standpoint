@@ -248,17 +248,3 @@ class BrowserInventory:
         next_cursor = (self._cursor(query, scope, inventory, candidates[limit - 1]["candidate_id"])
                        if len(candidates) > limit else None)
         return {"candidates": candidates[:limit], "next_cursor": next_cursor, "rejected": rejected}
-
-
-class PreparedVmInventory:
-    def __init__(self, registry):
-        self._registry = registry
-
-    def list(self, *, query=""):
-        result = self._registry.list()
-        query = query.casefold()
-        result["candidates"] = [
-            row for row in result["candidates"]
-            if query in row["preparation_id"].casefold() or query in row["label"].casefold()
-        ]
-        return result

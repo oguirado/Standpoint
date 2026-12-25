@@ -14,13 +14,15 @@ The task is what follows the command. If nothing follows, ask in one line what t
 1. **Open.** One call gives you the session and usually the first view.
    - Web: `standpoint_session_open {"launch":{"kind":"browser","url":"https://example.org"}}`. Go straight to the address that you need, search included: `https://duckduckgo.com/?q=…`.
    - A site where the person is signed in: `standpoint_session_open {"launch":{"kind":"browser","url":"https://example.org","profile":{"mode":"persistent","name":"gemini"}}}` (one name for each account; it keeps the sign-in).
-   - Program: `standpoint_session_open {"launch":{"kind":"program","argv":["soffice","--calc","/absolute/file.ods"]}}`. Unsure of its name: `standpoint_launch_list {"kind":"program","query":"blender"}`.
-2. **Look.** The reply of each step has `context` and `targets` (names with IDs), often a picture. Use them; after a plan they are inside `successor`. Ask for a new look only if they are missing: `standpoint_observe {"include":["targets","image"]}`; to read a page: `standpoint_observe {"include":["text"]}`.
+   - Program: `standpoint_session_open {"launch":{"kind":"program","argv":["soffice","--calc","/absolute/file.ods"]}}`. Unsure of its name: `standpoint_launch_list {"kind":"program","query":"blender"}`. A folder to work in: `"cwd":"/absolute/folder"` beside `argv`.
+   - Work that has to outlive this conversation: `"keep":"notes"` beside `launch`. Later `standpoint_session_list`, then `standpoint_session_resume {"name":"notes"}`.
+2. **Look.** The reply of each step has `context` and `targets` (names with IDs), often a picture. Use them; after a plan they are inside `successor`. Ask for a new look only if they are missing: `standpoint_observe {"include":["targets","image"]}`; to read a page: `standpoint_observe {"include":["text"]}`; the picture alone, for a program without names: `standpoint_observe {"include":["image"]}`.
 3. **Act** with the newest `context`:
-   - Several things at once, in one plan: `standpoint_run {"context":"C","run_id":"r1","return":"compact","steps":[{"kind":"type","target":"ID1","text":"Ada"},{"kind":"type","target":"ID2","text":"Rome"},{"kind":"click","target":"ID3"}]}`. A new `run_id` for each plan. Always send `"return":"compact"`: the answer then has the new view. A plan can type, choose, press, and end with Save or Send.
+   - Several things at once, in one plan: `standpoint_run {"context":"C","run_id":"r1","return":"compact","steps":[{"kind":"type","target":"ID1","text":"Ada"},{"kind":"type","target":"ID2","text":"Rome"},{"kind":"click","target":"ID3"}]}`. A new `run_id` for each plan. Always send `"return":"compact"`: the answer then has the new view. A plan can type, choose, press, and end with Save or Send. Put into one plan only steps whose result you can foresee, and end it where you have to look.
    - One thing: `standpoint_propose {"context":"C","action":{"kind":"click","target":"ID"}}`. Also `{"kind":"type","target":"ID","text":"…"}` (with `"replace":true` if the field is not empty), `{"kind":"key","keysym":"Return"}`, `{"kind":"scroll","dy":5}`.
    - A list (a select): do not open it. `type` the text of the option with the list's `target`, in a plan or alone.
-   - No name for it in `targets` (a canvas, a program without names): by place, from the picture: `{"kind":"click_at","x":10,"y":20}`, `{"kind":"type_visible","text":"…"}`, `{"kind":"key_visible","keysym":"ctrl+s"}`.
+   - No name for it in `targets` (a canvas, a program without names): by place, from the picture: `{"kind":"click_at","x":10,"y":20}`, `{"kind":"type_visible","text":"…"}`, `{"kind":"key_visible","keysym":"ctrl+s"}`, also `double_click`, `drag`, `scroll`. They go in a plan as well: it runs on while the screen answers, and stops at a dialog.
+   - Code or a long text, exactly as it is: `{"kind":"paste","text":"…"}`.
    - A table goes in one `type_visible`: `\t` between cells, `\n` after each row.
    - Another address in the same tab: `{"kind":"key","keysym":"ctrl+l"}`, then `type_visible` with the address and `\n`.
 4. **Close** with `standpoint_session_close {}` when the task is done, and tell the result.
@@ -30,7 +32,7 @@ The task is what follows the command. If nothing follows, ask in one line what t
 | `code` | Means | Do |
 |---|---|---|
 | `SETTLED`, `COMPLETED` | it happened and was seen | go on |
-| `UNPROVED` | it was sent, the effect was not seen | look at the new view; never send it twice blindly |
+| `UNPROVED` | it was sent, the effect was not seen (in a plan: `unproved 1, 3` are the numbers of those steps) | look at the new view; never send it twice blindly |
 | `REFUSED`, `STALE_FRAME` | nothing was sent | follow `next_action`; usually look again and use the new context and IDs |
 | `STOPPED` | a plan ended early | `inputs` says what arrived; go on from there |
 
@@ -41,6 +43,8 @@ If the same thing fails twice, change the way: by name instead of by place, the 
 For three or more independent pages or programs, give each to one sub-agent, with its one task, "use the standpoint tools", and what to bring back: that is the fastest way. One conversation can also work in several machines or sessions at once, and reads fewer tokens: in every answer send the next call of each of them together, keep the latest `context` of each, check each result by itself, and close each session.
 
 `window` in the reply is the number in the title of the window that the person sees, where the conversation letter appears before the number if set.
+
+The same steps many times, or a page of your own after each change, and you can run commands: write one script for `standpoint script -`. `standpoint script --help` is its whole reference.
 
 ## The person
 

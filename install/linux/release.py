@@ -2,7 +2,7 @@
 
 import argparse
 from functools import partial
-from hashlib import file_digest, md5, sha256
+from hashlib import file_digest, sha256
 from http.client import HTTPConnection, HTTPSConnection
 import importlib.util
 from itertools import zip_longest
@@ -71,19 +71,16 @@ def _interpreter_abi() -> dict:
                 ext_suffix=sysconfig.get_config_var("EXT_SUFFIX"), platlib=_platlib())
 
 
-def _python_abi(python, probe="_abi"):
-    probe = f"import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])[{probe!r}]()))"
+def _python_abi(python):
+    probe = "import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])['_interpreter_abi']()))"
     return json.loads(subprocess.check_output([python, "-IBS", "-c", probe, Path(__file__).resolve()], timeout=15))
 
 
 def _require_python_abi(python, abi):
-    """A legacy ``cpXY-cpXY`` release needs the exact ABI; an abi3 release any CPython >= its minimum."""
-    observed = _python_abi(python, "_interpreter_abi")
-    if wheel_backend.abi3_release(abi) is None:
-        _require(observed == abi, f"wrong_python_abi: release requires {abi['tag']}")
-    else:
-        refusal = wheel_backend.abi3_refusal(abi, observed)
-        _require(refusal is None, ": ".join(refusal or ()))
+    """An abi3 release needs any CPython >= its minimum."""
+    observed = _python_abi(python)
+    refusal = wheel_backend.abi3_refusal(abi, observed)
+    _require(refusal is None, ": ".join(refusal or ()))
     return observed
 
 
@@ -130,12 +127,11 @@ def _later_dependency_pins(arch, dependencies):
 
 
 def manifest(out: Path, wheel: Path, installer: Path, helper: Path, wheelhouse: Path,
-             revision: str, python: Path | None = None, *, later_pins: bool = True) -> Path:
+             revision: str, *, later_pins: bool = True) -> Path:
     """Publish the release manifest after resolving its offline wheel closure."""
-    current = Path(sys.executable).absolute()
-    python = current if python is None else python.absolute()
+    python = Path(sys.executable).absolute()
     interpreter = _file_row(python.resolve(strict=True))
-    abi = _abi() if python == current else _python_abi(python)
+    abi = _abi()
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or wheel.name != f"{wheel_backend.DIST}-{abi['tag']}.whl":
         raise ValueError("invalid revision or product wheel ABI")
     product = {"filename": wheel.name, "row": _file_row(wheel)}
@@ -173,10 +169,6 @@ def manifest(out: Path, wheel: Path, installer: Path, helper: Path, wheelhouse: 
 
 X86_TAG = "cp312-abi3-linux_x86_64"
 X86_SOABI = "abi3"
-# Releases published before the stable-ABI wheel; they keep the exact interpreter rule.
-X86_LEGACY_TAG = "cp312-cp312-linux_x86_64"
-X86_LEGACY_SOABI = "cpython-312-x86_64-linux-gnu"
-X86_ABIS = {X86_TAG: X86_SOABI, X86_LEGACY_TAG: X86_LEGACY_SOABI}
 # standpoint-install and venv --copies leave every copied interpreter at this mode.
 VENV_PYTHON_MODE = 0o755
 PROTOCOL_VERSION = "2025-06-18"
@@ -394,7 +386,7 @@ def _published_wheel(payload, arch):
     return name
 
 
-def _release_manifest(path, revision, manifest_pin, installer_pin, *, require_metadata=True):
+def _release_manifest(path, revision, manifest_pin, installer_pin):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         _require(stat.S_ISREG(info.st_mode) and info.st_size <= 4 << 20, "invalid release manifest")
@@ -404,16 +396,13 @@ def _release_manifest(path, revision, manifest_pin, installer_pin, *, require_me
     _require(isinstance(payload, dict) and isinstance(payload.get("installer"), dict), "invalid release manifest")
     _require(payload.get("revision") == revision and payload["installer"].get("sha256") == installer_pin,
              "release revision or installer pin differs")
-    if require_metadata or "schema" in payload:
-        _require(payload.get("schema") == "standpoint.native-release/v1", "invalid release manifest")
-    if require_metadata or "arch" in payload:
-        _require(payload.get("arch") == os.uname().machine, "wrong_release_architecture")
+    _require(payload.get("schema") == "standpoint.native-release/v1", "invalid release manifest")
+    _require(payload.get("arch") == os.uname().machine, "wrong_release_architecture")
     return payload
 
 
 def _require_x86_abi(abi):
-    soabi = X86_ABIS.get(abi["tag"])
-    _require(soabi is not None and abi["soabi"] == soabi and abi["ext_suffix"] == f".{soabi}.so",
+    _require(abi["tag"] == X86_TAG and abi["soabi"] == X86_SOABI and abi["ext_suffix"] == f".{X86_SOABI}.so",
              "wrong_release_python_abi")
 
 
@@ -558,7 +547,7 @@ def _stage_x86_release(work, out, revision):
     index = source / "runtime-manifest.json"
     payload = json.loads(index.read_bytes())
     wheel = _published_wheel(payload, "x86_64")
-    _require(payload["revision"] == revision and payload["abi"]["tag"] in X86_ABIS,
+    _require(payload["revision"] == revision and payload["abi"]["tag"] == X86_TAG,
              "smoke built a different release revision or wheel ABI")
     checked = {index.name: "manifest", "standpoint-install": "installer",
                "standpoint-viewer": "viewer", wheel: "wheel"}
@@ -591,12 +580,8 @@ def _stage_x86_release(work, out, revision):
 _X86_SUMS = "SHA256SUMS-x86_64"
 
 
-def _x86_asset_names(present=()):
-    # Exactly one product wheel: the stable-ABI one, or a legacy cp312 one already present.
-    wheels = {f"{wheel_backend.DIST}-{tag}.whl" for tag in X86_ABIS}
-    found = wheels.intersection(present)
-    wheel, = found if len(found) == 1 else {f"{wheel_backend.DIST}-{X86_TAG}.whl"}
-    return {*_published_assets("x86_64").values(), wheel, _X86_SUMS,
+def _x86_asset_names():
+    return {*_published_assets("x86_64").values(), f"{wheel_backend.DIST}-{X86_TAG}.whl", _X86_SUMS,
             *_symbol_asset_names("x86_64")}
 
 
@@ -612,9 +597,8 @@ def _write_release_sums(directory, name, assets):
 
 
 def _verify_x86_stage(directory, sums_pin, revision):
-    present = {path.name for path in directory.iterdir()}
-    names = _x86_asset_names(present)
-    _require(present == names, "staged asset inventory mismatch")
+    names = _x86_asset_names()
+    _require({path.name for path in directory.iterdir()} == names, "staged asset inventory mismatch")
     sums = directory / _X86_SUMS
     with os.fdopen(os.open(sums, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         _require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "invalid staged checksums")
@@ -635,7 +619,7 @@ def _extract_x86_stage(archive_path, directory, artifact_pin):
     _require(_sha256_file(archive_path) == artifact_pin, "staged archive digest differs")
     with ZipFile(archive_path) as archive:
         members = archive.infolist()
-        names = _x86_asset_names(member.filename for member in members)
+        names = _x86_asset_names()
         _require(len(members) == len(names) and {member.filename for member in members} == names
                  and all(stat.S_IFMT(member.external_attr >> 16) in (0, stat.S_IFREG) for member in members),
                  "invalid staged archive inventory")
@@ -962,33 +946,6 @@ def _bootstrap_prefix(prefix):
     return prefix
 
 
-def _is_distro_python(python, expected_sha256):
-    # Bind the installed Ubuntu package checksum to the bytes selected for install.
-    system = Path("/usr/bin/python3")
-    package = "python3.12-minimal:amd64"
-    query = ["/usr/bin/dpkg-query", "--admindir=/var/lib/dpkg"]
-    try:
-        if python != Path("/usr/bin/python3.12") or system.resolve(strict=True) != python:
-            return False
-        info = python.stat()
-        if info.st_uid != 0 or info.st_mode & 0o7022:
-            return False
-        version = subprocess.check_output(
-            [*query, "-W", "-f=${Status}\t${Architecture}\t${Version}", package],
-            timeout=10).decode("ascii").split("\t")
-        if (len(version) != 3 or version[:2] != ["install ok installed", "amd64"]
-                or not re.fullmatch(r"3\.12\.[0-9]+-[0-9]+ubuntu[0-9.]+", version[2])):
-            return False
-        checksums = subprocess.check_output([*query, "--control-show", package, "md5sums"], timeout=10)
-        image = python.read_bytes()
-        if sha256(image).hexdigest() != expected_sha256:
-            return False
-        checksum = md5(image, usedforsecurity=False).hexdigest().encode("ascii")
-        return [checksum, b"usr/bin/python3.12"] in (line.split() for line in checksums.splitlines())
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
-
-
 def _abi3_interpreter(payload, python):
     """The local interpreter row for a stable-ABI release, refused as ``standpoint-install`` would.
 
@@ -1008,29 +965,20 @@ def _abi3_interpreter(payload, python):
 
 
 def _x86_release_inputs(payload, python, wheelhouse, *, published=False):
-    abi, expected = payload["abi"], payload["interpreter"]
-    _require_x86_abi(abi)
-    _check_file_row(expected, "python")
-    actual = _file_row(python)
-    patched = actual != expected
-    if wheel_backend.abi3_release(abi) is not None:
-        # The installer admits any trusted CPython the abi3 wheel loads into; the manifest stays as published.
-        actual = _abi3_interpreter(payload, python)
-        patched = False
-    _require(not patched or (actual["mode"] == expected["mode"] and actual["sha256"] != expected["sha256"]
-                             and _is_distro_python(python, actual["sha256"])),
-             f"artifact_drift: python, release requires {abi['tag']}" if published else "artifact_drift: python")
+    _require_x86_abi(payload["abi"])
+    # The installer admits any trusted CPython the abi3 wheel loads into; the manifest stays as published.
+    actual = _abi3_interpreter(payload, python)
     with python.open("rb") as stream:
         header = stream.read(64)
     _require(len(header) == 64 and header[:7] == b"\x7fELF\x02\x01\x01"
              and header[16:18] in (b"\x02\x00", b"\x03\x00") and header[18:20] == b"\x3e\x00",
              "wrong_python_architecture")
-    _require_python_abi(python, abi)
+    _require_python_abi(python, payload["abi"])
 
     if not published and payload.get("dependencies_by_python") is None:
         _require(wheelhouse is not None, "provide --wheelhouse or PIP_FIND_LINKS for offline dependencies")
         _check_dependency_wheels(payload, payload["dependencies"], wheelhouse)
-    return actual, patched
+    return actual
 
 
 def _check_dependency_wheels(payload, dependencies, wheelhouse, missing=None):
@@ -1102,29 +1050,6 @@ def _dependency_wheelhouse(payload, python, wheelhouse, work, *, published):
     return staged
 
 
-def _stage_distro_release(work, release, payload, interpreter):
-    # The native installer still requires an exact interpreter row. Keep the
-    # original manifest intact and pin a private copy with just that row replaced.
-    staged = work / "distro-release"
-    staged.mkdir(mode=0o700)
-    wheel = _published_wheel(payload, "x86_64")
-    for name, pin in (("standpoint-install", payload["installer"]), ("standpoint-viewer", payload["helper"]),
-                      (wheel, payload["wheel"]["row"])):
-        _check_file_row(pin, name)
-        path = staged / name
-        source = release / name
-        fault = f"release artifact differs: {name}"
-        _check_artifact(source, pin, fault)
-        shutil.copyfile(source, path, follow_symlinks=False)
-        _require(not path.is_symlink(), fault)
-        path.chmod(pin["mode"])
-        _check_artifact(path, pin, fault)
-    payload = dict(payload, interpreter=interpreter)
-    data = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
-    (staged / "runtime-manifest.json").write_bytes(data)
-    return staged, payload, sha256(data).hexdigest()
-
-
 def _bootstrap_release(args, work, python, wheelhouse):
     source = Path(__file__).resolve()
     release = args.release
@@ -1139,14 +1064,13 @@ def _bootstrap_release(args, work, python, wheelhouse):
                                         manifest_pin, installer_pin)
         if release is not None:
             release = release.resolve(strict=True)
-            payload = _release_manifest(release / "runtime-manifest.json", args.revision, manifest_pin, installer_pin,
-                                        require_metadata=(route != "local"))
+            payload = _release_manifest(release / "runtime-manifest.json", args.revision, manifest_pin, installer_pin)
             provenance = {"route": route}
             abi = payload.get("abi")
             abi3 = isinstance(abi, dict) and wheel_backend.abi3_release(abi) is not None
-            local_python, patched = None, False
-            if payload.get("arch") == "x86_64" and isinstance(abi, dict) and abi.get("tag") in X86_ABIS:
-                local_python, patched = _x86_release_inputs(payload, python, wheelhouse, published=route == "published")
+            local_python = None
+            if payload["arch"] == "x86_64" and isinstance(abi, dict) and abi.get("tag"):
+                local_python = _x86_release_inputs(payload, python, wheelhouse, published=route == "published")
             elif abi3:
                 local_python = _abi3_interpreter(payload, python)
                 _require_python_abi(python, abi)
@@ -1154,11 +1078,6 @@ def _bootstrap_release(args, work, python, wheelhouse):
             # as the pinned interpreter, as standpoint-install reports them.
             if abi3 and dict(local_python, mode=VENV_PYTHON_MODE) != payload["interpreter"]:
                 provenance.update(interpreter="abi3", local_interpreter_sha256=local_python["sha256"])
-            if patched:
-                provenance.update(interpreter="distro_patch", release_manifest_sha256=manifest_pin,
-                                  release_interpreter_sha256=payload["interpreter"]["sha256"],
-                                  local_interpreter_sha256=local_python["sha256"])
-                release, payload, manifest_pin = _stage_distro_release(work, release, payload, local_python)
             return release, payload, manifest_pin, installer_pin, provenance
         source_reason = "missing_manifest"
     else:
@@ -1298,10 +1217,6 @@ def main() -> None:
     arch = os.uname().machine
     if arch in {"aarch64", "x86_64"}:
         _remap_release_paths()
-    # Keep the new source-only workflow admissible in the native release build.
-    workflow = ".github/workflows/release-x86_64.yml"
-    if (wheel_backend.ROOT / workflow).is_file():
-        wheel_backend.SOURCE_ONLY.add(workflow)
     artifacts = {}
     wheel = args.out / wheel_backend.build_wheel(args.out, _artifacts=artifacts)
     wheel.chmod(0o600)

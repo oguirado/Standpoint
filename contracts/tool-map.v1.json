@@ -37,14 +37,6 @@
         "lifecycle": "compatibility",
         "input_sha256": "2fb83cab3185dfd64ae2f3d236c1039084a7871922612240f8d381f8c5c5b142"
       },
-      "E": {
-        "schema_refs": [],
-        "handler": "standpoint.mcp:EndpointControl.dispatch_mcp",
-        "prerequisites": ["Live endpoint selected by its saved handle and revision; verified endpoint peer."],
-        "consent": "Use only the explicitly selected endpoint and owned guest viewer.",
-        "cleanup_owner": "EndpointControl releases frame credit on EOF. The endpoint owner detaches the viewer.",
-        "lifecycle": "active"
-      },
       "CLI": {
         "schema_refs": [],
         "consent": "Explicit invocation and authority for the selected binding.",
@@ -65,18 +57,8 @@
       },
       "dynamic-launch": {
         "profiles": ["D"],
-        "prerequisites": ["A VM needs a prepared record, matching revision and verified launcher and assets. A graphical VM also needs a verified viewer."],
-        "consent": "Use an authorized profile source for Browser clones and an owned preparation for VM launch."
-      },
-      "endpoint-read": {
-        "profiles": ["E"],
-        "limits": [],
-        "input_sha256": "d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f"
-      },
-      "endpoint-action": {
-        "profiles": ["E"],
-        "limits": ["Keep run, proposal_id, host, session, frame, target and decision.", "Guest keys are one printable ASCII byte."],
-        "input_sha256": "b4391c808f1265730218fb2d92313d51ebce45628a97da60f9dcf17e03cf8e4e"
+        "prerequisites": [],
+        "consent": "Use an authorized profile source for Browser clones."
       },
       "cli-main": {
         "profiles": ["CLI"],
@@ -88,21 +70,14 @@
         "profiles": ["CLI"],
         "handler": "standpoint.cli:_profile_request",
         "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-        "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
+        "prerequisites": ["Private resident socket and an owned session when applicable."],
         "cleanup_owner": "Resident owns the operation until close or detach."
       },
       "cli-session": {
         "profiles": ["CLI"],
         "handler": "standpoint.session:host_request",
         "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-        "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
-        "cleanup_owner": "Resident owns the operation until close or detach."
-      },
-      "cli-endpoint": {
-        "profiles": ["CLI"],
-        "handler": "standpoint.cli:_endpoint_request",
-        "guards": ["parse command and options", "connect to selected resident", "match command binding"],
-        "prerequisites": ["Private resident socket and an owned endpoint or session when applicable."],
+        "prerequisites": ["Private resident socket and an owned session when applicable."],
         "cleanup_owner": "Resident owns the operation until close or detach."
       }
     }
@@ -110,8 +85,7 @@
   "lanes": {
     "visual": "Owned raster, fresh geometry and an owned point or focused receiver.",
     "atspi": "Program semantic target or uniquely bound editable.",
-    "cdp": "Owned Browser document, target and focus.",
-    "guest": "Prepared VM with an owned serial channel or an endpoint viewer with a checked layout and viewport bridge."
+    "cdp": "Owned Browser document, target and focus."
   },
   "operations": {
     "standpoint.capabilities": {
@@ -146,7 +120,7 @@
     "standpoint.launch.list": {
       "mcp_name": "standpoint_launch_list",
       "aliases": [],
-      "purpose": "Discover launchable Program, Browser or prepared VM candidates.",
+      "purpose": "Discover launchable Program or Browser candidates.",
       "lane_profiles": ["D"],
       "variants": [
         {
@@ -155,7 +129,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/1", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:TransportCoordinator._launch_list",
           "guards": ["transport principal", "scope and cursor match"],
-          "live_offers": ["Discover launchable Program, Browser or prepared VM candidates.", "Request Chrome profile metadata with an explicit root or include_profiles.", "Read the names and states of Standpoint's persistent Browser profiles with include_profiles."],
+          "live_offers": ["Discover launchable Program or Browser candidates.", "Request Chrome profile metadata with an explicit root or include_profiles.", "Read the names and states of Standpoint's persistent Browser profiles with include_profiles."],
           "proof": [
             {
               "level": "read_only",
@@ -166,9 +140,9 @@
           "remedies": ["INVALID_BROWSER_QUERY", "INVALID_CURSOR", "LAUNCH_INVENTORY_UNAVAILABLE", "UNSUPPORTED_CAPABILITY"],
           "recovery": "Refresh discovery and restart pagination when scope changes.",
           "limits": ["The adapter selector remains in the schema and is refused by the current dispatcher."],
-          "refusal_tests": ["foreign_cursor", "stale_cursor", "foreign_vm_record"],
+          "refusal_tests": ["foreign_cursor", "stale_cursor"],
           "description": "Find launch candidates. Use an absolute query to select a Chrome profile root. include_profiles also names persistent profiles.",
-          "input_sha256": "08740d97d4741f00345456d9c71247f9dc162bbfebdb9f5dc1aa99c0600ad8c3"
+          "input_sha256": "1aa350d0df1cde48bee2e96721cce110d0efe396c2edb47fe8c74bca821331cb"
         }
       ]
     },
@@ -181,25 +155,25 @@
         {
           "profiles": ["D"],
           "template": "dynamic-launch",
-          "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/2", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/launch-v1.schema.json#/$defs/PreparedVm", "contracts/launch-v1.schema.json#/$defs/Receiver", "contracts/control-v2.schema.json#/$defs/McpCompactReply"],
+          "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/2", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/launch-v1.schema.json#/$defs/Receiver", "contracts/control-v2.schema.json#/$defs/McpCompactReply"],
           "handler": "standpoint.coordinator:SessionActor.open",
           "guards": ["transport principal", "approved launch or task", "owned binding or operator-linked receiver and lease publication"],
-          "live_offers": ["Use receiver with the operator-selected id for an existing linked selection. Only key Up and Down are supported.", "Open an owned Browser or Program for its first view and action context. Use ready_include to select sections of the compact view.", "Open a Browser with profile mode persistent and a name to keep its sign-ins for later sessions, one live session at a time.", "A prepared aarch64 or x86_64 guest registered for standpoint-line/v1 opens on an owned PTY with display and network disabled."],
+          "live_offers": ["Use receiver with the operator-selected id for an existing linked selection. Only key Up and Down are supported.", "Open an owned Browser or Program for its first view and action context. Use ready_include to select sections of the compact view.", "Open a Browser with profile mode persistent and a name to keep its sign-ins for later sessions, one live session at a time.", "Supply keep with a name to leave the Browser or Program open across connections."],
           "proof": [
             {
               "level": "custody_verified",
-              "predicate": "Join the owned process, endpoint and lease. Verify the prepared VM registration and revision, then prove viewer identity or serial child ownership and guest readiness.",
+              "predicate": "Join the owned process, display and lease.",
               "evidence": "absent"
             }
           ],
-          "remedies": ["HOLD", "active_session_limit", "display_range_exhausted", "LAUNCH_FAILED", "LAUNCH_NOT_FOUND", "VM_IDENTITY_UNPROVED", "CLEANUP_UNPROVED"],
+          "remedies": ["HOLD", "active_session_limit", "display_range_exhausted", "LAUNCH_FAILED", "LAUNCH_NOT_FOUND", "retired_launch", "CLEANUP_UNPROVED"],
           "recovery": "Poll an admitted open by its original ID while pending. For a terminal capacity HOLD, close a session and submit a fresh ID. Retain the allocation when teardown is unproved.",
-          "limits": ["The VM revision admits positive integers or the legacy string form.", "Pace and risk ceiling are echoed.", "ocr_languages accepts one to four distinct language IDs."],
-          "refusal_tests": ["unowned_window", "wrong_preparation_revision", "foreign_listener"],
-          "description": "Open a session. For a fresh browser pass {\"launch\":{\"kind\":\"browser\",\"url\":\"https://example.org\"}}. A named persistent profile keeps sign-ins. For a program pass launch with kind program and argv. The reply includes a generated request_id unless you provide one.",
-          "input_sha256": "cf37fa3fbdda696ca16f9eedfd2764c68cd2a661cefd00ff57c329cee024e31f",
+          "limits": ["Pace and risk ceiling are echoed.", "ocr_languages accepts one to four distinct language IDs."],
+          "refusal_tests": ["unowned_window", "retired_launch"],
+          "description": "Open a session. For a fresh browser pass {\"launch\":{\"kind\":\"browser\",\"url\":\"https://example.org\"}}. A named persistent profile keeps sign-ins. For a program pass launch with kind program and argv, and if it needs them cwd, env and home (new, mine, or a name that stays). The reply includes a generated request_id unless you provide one. Supply keep with a name to leave the Browser or Program open across connections.",
+          "input_sha256": "8487e237d2eb2d9b399862a1efc1f3dce4e5c17a4f41f33021a8ef41de3450a9",
           "branches": {
-            "launch": ["program", "browser", "vm", "receiver"]
+            "launch": ["program", "browser", "receiver"]
           }
         },
         {
@@ -255,7 +229,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/3", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:TransportCoordinator._list",
           "guards": ["transport principal", "lane scope"],
-          "live_offers": ["List sessions scoped to the current lane."],
+          "live_offers": ["List sessions scoped to the current lane.", "Include this user's kept sessions with name, kind, title, start time, memory and holder."],
           "proof": [
             {
               "level": "read_only",
@@ -267,7 +241,7 @@
           "recovery": "Refresh on the owning connection.",
           "limits": [],
           "refusal_tests": ["foreign_session_list"],
-          "description": "List your sessions.",
+          "description": "List your sessions. Include this user's kept sessions with name, kind, title, start time, memory and holder.",
           "input_sha256": "8722648333d61e48b38cc4fe042be7c85a3b816afe637dc055da352dbec36d28"
         },
         {
@@ -323,7 +297,7 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/4", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/control-v2.schema.json#/$defs/McpCompactReply"],
           "handler": "standpoint.coordinator:SessionActor.close",
           "guards": ["transport principal", "owned session", "retirement and cleanup checks"],
-          "live_offers": ["Close an owned session and prove removal."],
+          "live_offers": ["Close an owned session and prove removal.", "Pass name to close an available kept session."],
           "grant_spent": "retire the current grant",
           "proof": [
             {
@@ -336,8 +310,8 @@
           "recovery": "Retry close on the owning transport and retain custody until removal is proved.",
           "limits": ["Use one session binding form per request. Mixed nested and flat bindings are refused."],
           "refusal_tests": ["foreign_close", "cleanup_unproved"],
-          "description": "Close the sole session, or send flat binding fields or a nested or opaque context.",
-          "input_sha256": "f6d95e82cdaba0c300b36f77ccb569862396c7b06f413d0d46b8443f18f5796b"
+          "description": "Close the sole session, or send flat binding fields or a nested or opaque context. Pass name to close an available kept session.",
+          "input_sha256": "8f9137736f501ca73751a416e8ddbb92113e88879f0eec44b2fbd220e6e946dd"
         },
         {
           "profiles": ["P", "P-viewer"],
@@ -393,22 +367,22 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/5", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/observation-v1.schema.json", "contracts/control-v2.schema.json#/$defs/ObservationTargetsPage", "contracts/control-v2.schema.json#/$defs/ObservationTextPage", "contracts/control-v2.schema.json#/$defs/ReceiverObservation", "contracts/control-v2.schema.json#/$defs/McpCompactReply"],
           "handler": "standpoint.coordinator:SessionActor.observe",
           "guards": ["transport principal", "owned session", "current frame and inventory"],
-          "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "Pass next_cursor as cursor with the same session binding to continue the compact targets and labels on their issuing frame.", "Pass include [\"text\"] with a target ID as container to read the exact visible text of the Browser pane around it, page by page. A whole-page read of page 1 captures a view only when the current one is stale or missing. Next to other sections, text adds page 1 of the whole page to a fresh view.", "Set ocr_languages to order Tesseract language IDs for OCR and visual mark labels. Omit it to use the installed defaults.", "A serial VM returns text_screen with the projected prompt, echo and fixture readback, channel generation and sequence."],
+          "live_offers": ["Refresh an owned observation with current action offers and optional visual marks, OCR labels or imagery.", "Pass next_cursor as cursor with the same session binding to continue the compact targets and labels on their issuing frame.", "Pass include [\"text\"] with a target ID as container to read the exact visible text of the Browser pane around it, page by page. A whole-page read of page 1 captures a view only when the current one is stale or missing. Next to other sections, text adds page 1 of the whole page to a fresh view.", "Set ocr_languages to order Tesseract language IDs for OCR and visual mark labels. Omit it to use the installed defaults.", "Request include [\"output\"] for recent redacted stdout and stderr from a kept Program."],
           "grant_spent": "A fresh capture retires the superseded frame. Paging and close-ups retain the issuing frame.",
           "proof": [
             {
               "level": "read_only",
-              "predicate": "Join the frame, session, window identity and retained inventory or the bounded text projection and its owned serial generation.",
+              "predicate": "Join the frame, session, window identity and retained inventory.",
               "evidence": "absent"
             }
           ],
-          "remedies": ["-32602", "NO_LEASE", "STALE_FRAME", "VM_IDENTITY_UNPROVED"],
+          "remedies": ["-32602", "NO_LEASE", "STALE_FRAME"],
           "recovery": "Recapture after frame replacement or a lost image. After a stale text page, send include [\"text\"] alone and page 1. After text_changed, read page 1 again.",
           "limits": ["ocr_languages accepts one to four distinct language IDs.", "Browser text is an observation and proves no effect. It ends with text_changed when the text differs from the one page 1 had, with sensitive_text when the pane has masked text, a credential editor or an invisible one with content, and with text_too_large above 4 million characters."],
           "cost": "One MCP call per capture or page, with optional OCR. A fresh capture can include PNG.",
           "refusal_tests": ["foreign_observation", "replaced_window", "stale_observation_cursor", "changed_page_text"],
-          "description": "Observe the sole session or send its binding fields. Use the reply's top-level context to act. Image alone supports positional input. same_picture reuses the last picture. Use area to enlarge part of the current picture with its own pixel context, or areas with two parts for a read-only comparison. In a Browser, text in include adds page 1. Send include [\"text\"] alone to read page 1 of the whole Browser page, refreshing the view if needed. Later pages and container IDs require a current view. Send next_cursor as cursor without include, ocr_languages, container or page. Include choices for experimental numbered actions. Ask for targets explicitly to lift the compact target limit.",
-          "input_sha256": "244b249a5824775cf6fbcc27a275e6ddcc832e1b1403544692f803f50a24c446"
+          "description": "Observe the sole session or send its binding fields. Use the reply's top-level context to act. Image alone supports positional input. same_picture reuses the last picture. Use area to enlarge part of the current picture with its own pixel context, or areas with two parts for a read-only comparison. In a Browser, text in include adds page 1. Send include [\"text\"] alone to read page 1 of the whole Browser page, refreshing the view if needed. Later pages and container IDs require a current view. Send next_cursor as cursor without include, ocr_languages, container or page. Include choices for experimental numbered actions. Ask for targets explicitly to lift the compact target limit. Request include [\"output\"] for recent redacted stdout and stderr from a kept Program.",
+          "input_sha256": "eaa2bd7177793b183e4739a6bed37d296d604ed398d73270a56d5bb20057eaeb"
         },
         {
           "profiles": ["P", "P-viewer"],
@@ -426,7 +400,7 @@
           ],
           "remedies": ["NO_LEASE", "STALE_FRAME"],
           "recovery": "Recapture after frame replacement or a lost image.",
-          "cost": "One MCP call with capture and optional or guest PNG.",
+          "cost": "One MCP call with capture and optional PNG.",
           "refusal_tests": ["foreign_observation", "replaced_window"],
           "description": "Observe the bound session.",
           "input_sha256": "963edfd5dae9fd027afc1f9af05748fab50582342232bca00521c1828b83c855"
@@ -447,7 +421,7 @@
           ],
           "remedies": ["NO_LEASE", "STALE_FRAME"],
           "recovery": "Recapture after frame replacement or a lost image.",
-          "cost": "One MCP call with capture and optional or guest PNG.",
+          "cost": "One MCP call with capture and optional PNG.",
           "refusal_tests": ["foreign_observation", "replaced_window"],
           "description": "Observe the bound session.",
           "input_sha256": "963edfd5dae9fd027afc1f9af05748fab50582342232bca00521c1828b83c855"
@@ -466,24 +440,24 @@
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/DynamicRequest/oneOf/6", "contracts/control-v2.schema.json#/$defs/Reply", "contracts/control-v2.schema.json#/$defs/McpCompactReply"],
           "handler": "standpoint.coordinator:SessionActor.propose",
           "guards": ["transport principal", "normalize decision", "lease and epochs", "fresh frame and target", "claim once", "recheck owned receiver", "select_window requires an owned Program window index from the current observation"],
-          "live_offers": ["Submit an action for the current observation and get a successor view with the sections of the last look. A successor can report image.status on_request when the named elements cover the view. Include image in successor_include to get the picture in that call.", "Visual text offers exact-text-single-line or exact-text-multiline in the current observation when a focused editable receiver supports readback.", "In a Browser view, type enters accents and line breaks exactly in the focused field or rich editor, and moves a focused slider to a number. Disabled controls have enabled false and no actions.", "A serial VM offers type for echo with a public hexadecimal nonce, count, true or false. Its key actions are Enter (Return), Ctrl+C and Ctrl+D.", "A focused owned Browser or Program text receiver offers private-clipboard-copy and private-clipboard-paste."],
+          "live_offers": ["Submit an action for the current observation and get a successor view with the sections of the last look. A successor can report image.status on_request when the named elements cover the view. Include image in successor_include to get the picture in that call.", "Visual text offers exact-text-single-line or exact-text-multiline in the current observation when a focused editable receiver supports readback.", "In a Browser view, type enters accents and line breaks exactly in the focused field or rich editor, and moves a focused slider to a number. Disabled controls have enabled false and no actions.", "A focused owned Browser or Program text receiver offers private-clipboard-copy and private-clipboard-paste."],
           "grant_spent": "one observation grant before dispatch",
           "proof": [
             {
               "level": "state_changed",
-              "predicate": "Join delivery to surface authority and apply the effect predicate. A serial VM requires a fresh correlated guest echo, completion marker with exit status or witnessed line clear.",
+              "predicate": "Join delivery to surface authority and apply the effect predicate.",
               "evidence": "absent"
             }
           ],
           "remedies": ["NO_LEASE", "STALE_FRAME", "STALE_WINDOW", "UNSUPPORTED_CAPABILITY", "INPUT_UNCERTAIN", "UNPROVED", "REFUSED", "CANCELLED"],
           "recovery": "Recover the matching journal entry before permitting new input on uncertain delivery.",
-          "limits": ["Generic Browser launch may lack owned input.", "key and key_visible take any key of the session's keymap with any of Ctrl, Alt, Shift and Super. key without a semantic readback is proved on the whole frame. A Browser refuses chords that close its window, open another window or open developer tools. Caps Lock and Num Lock are refused.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
+          "limits": ["Generic Browser launch may lack owned input.", "key and key_visible take any key of the session's keymap with any of Ctrl, Alt, Shift and Super. key without a semantic readback is proved on the whole frame. A Browser refuses chords that close its window, open another window or open developer tools. Caps Lock and Num Lock are refused."],
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery", "stale_window", "unsupported_chord", "clipboard_source_unproved"],
-          "description": "Act with the latest context and an offered action. Use target for an issued ID or choose with n from choices. Type the option text into a select. Use type_visible for menus triggered by @ or /. Visual actions accept an optional region. A close-up uses its own pixels. Use key or key_visible for chords. Hold keys or a button for ms. The successor repeats the last view sections unless successor_include overrides them.",
-          "input_sha256": "fc341bea493b3192b706d3401f1927bcc37e3c12211921bf04fb3cfe4f03710b",
+          "description": "Act with the latest context and an offered action. Use target for an issued ID or choose with n from choices. Type the option text into a select. Use type_visible for menus triggered by @ or /. Use paste with text to insert it exactly as it is. Visual actions accept an optional region. A close-up uses its own pixels. Use key or key_visible for chords. Hold keys or a button for ms. The successor repeats the last view sections unless successor_include overrides them.",
+          "input_sha256": "7ab2c2c370edf4871c047151d084846445cfa52a50f722794f647d143b0b02a3",
           "branches": {
-            "action": ["click", "key", "type", "select_window", "click_at", "type_visible", "key_visible", "guest_click", "scroll", "drag", "double_click", "right_click", "hold", "copy", "paste", "choose"]
+            "action": ["click", "key", "type", "select_window", "click_at", "type_visible", "key_visible", "scroll", "drag", "double_click", "right_click", "hold", "copy", "paste", "choose"]
           },
           "normalized_actions": {"choose": ["click", "type", "key"]}
         },
@@ -641,7 +615,7 @@
           "profiles": ["D"],
           "surfaces": ["Program"],
           "lane": "atspi",
-          "parameters": ["no payload", "key shortcut Ctrl+C"],
+          "parameters": ["text true to get the copied text back", "key shortcut Ctrl+C"],
           "executor": "standpoint/program.py::_execute_edit → src/authority.rs::Visual::execute_visual",
           "effect": "Capture the exact selected bytes in the owned session clipboard.",
           "proof": [
@@ -660,7 +634,7 @@
           "profiles": ["D"],
           "surfaces": ["Program"],
           "lane": "atspi",
-          "parameters": ["no payload", "key shortcut Ctrl+V"],
+          "parameters": ["text up to 65536 UTF-8 bytes, or none for the text of the clipboard", "key shortcut Ctrl+V"],
           "executor": "standpoint/program.py::_execute_edit → src/authority.rs::Visual::execute_visual",
           "effect": "Prove the exact replacement and resulting caret in the focused receiver.",
           "proof": [
@@ -698,7 +672,7 @@
           "profiles": ["D", "P", "P-viewer"],
           "surfaces": ["Browser"],
           "lane": "cdp",
-          "parameters": ["text", "profile D adds Unicode and line breaks up to 14336 UTF-8 bytes as JSON, in fields of up to 65536 UTF-16 units"],
+          "parameters": ["text", "profile D adds Unicode, tabs and line breaks up to 65536 UTF-8 bytes, in fields of up to 65536 UTF-16 units"],
           "executor": "standpoint/coordinator.py::OwnedBrowser.execute → src/cdp.rs::ProfilePort::owned_input",
           "effect": "Exact replacement joined to structured-field-value and a stable focused field.",
           "proof": [
@@ -741,7 +715,7 @@
           "profiles": ["D"],
           "surfaces": ["Browser"],
           "lane": "cdp",
-          "parameters": ["no payload", "key shortcut Ctrl+C"],
+          "parameters": ["text true to get the copied text back", "key shortcut Ctrl+C"],
           "executor": "standpoint/coordinator.py::OwnedBrowser.execute → src/cdp.rs::ProfilePort::owned_input",
           "effect": "Capture the exact selected bytes in the owned session clipboard.",
           "proof": [
@@ -760,7 +734,7 @@
           "profiles": ["D"],
           "surfaces": ["Browser"],
           "lane": "cdp",
-          "parameters": ["no payload", "key shortcut Ctrl+V"],
+          "parameters": ["text up to 65536 UTF-8 bytes, or none for the text of the clipboard", "key shortcut Ctrl+V"],
           "executor": "standpoint/coordinator.py::OwnedBrowser.execute → src/cdp.rs::ProfilePort::owned_input",
           "effect": "Prove the exact replacement and resulting caret in the focused receiver.",
           "proof": [
@@ -817,9 +791,9 @@
           "profiles": ["D"],
           "surfaces": ["Program"],
           "lane": "visual",
-          "parameters": ["NFC text up to 1024 UTF-8 bytes after normalization", "region", "literal tab requires exact-text-multiline and an available owned clipboard transfer"],
+          "parameters": ["NFC text up to 65536 UTF-8 bytes after normalization", "region", "up to 1024 bytes go as keys, with Return for a line break and Tab for a tab", "a longer text or a letter without a key goes by the clipboard of the session"],
           "executor": "src/authority.rs::Visual::execute_visual",
-          "effect": "Proved focus and changed crop. Exact editable text joins AT-SPI value and caret. Unregistered receivers use the active X keymap.",
+          "effect": "Proved focus and changed crop. Exact editable text joins AT-SPI value and caret. Unregistered receivers use the active X keymap. A text that takes the clipboard settles when it is read again there or in the picture.",
           "proof": [
             {
               "level": "region_changed",
@@ -956,7 +930,7 @@
           "profiles": ["D"],
           "surfaces": ["Browser"],
           "lane": "visual",
-          "parameters": ["NFC text up to 1024 UTF-8 bytes after normalization", "region", "literal tab and line feed require a focused textarea or rich editor for exact insertion", "ASCII text with line feeds in a rich editor requires type"],
+          "parameters": ["NFC text up to 65536 UTF-8 bytes after normalization", "region", "up to 1024 bytes go as keys, with Return for a line break and Tab for a tab", "a longer text goes by the clipboard of the session"],
           "executor": "standpoint/coordinator.py::SessionActor.propose → src/authority.rs::Visual::execute_visual",
           "effect": "Proved focus and changed crop. Exact editable text joins the owned document, field value and selection.",
           "proof": [
@@ -1063,63 +1037,6 @@
           ],
           "refusal": "UNPROVED",
           "native": ["action:right_click", "visual:Pointer", "visual_route:right_click"]
-        },
-        {
-          "kind": "guest_click",
-          "status": "active",
-          "profiles": ["D"],
-          "surfaces": ["VM"],
-          "lane": "guest",
-          "parameters": ["x", "y", "region"],
-          "executor": "src/vm.rs::Viewer::deliver",
-          "effect": "Same layout generation, viewer ACK, changed before and after crop hashes, and independent guest-region-readback.",
-          "proof": [
-            {
-              "level": "state_changed",
-              "predicate": "Same layout generation, viewer ACK, changed before and after crop hashes, and independent guest-region-readback.",
-              "evidence": "absent"
-            }
-          ],
-          "refusal": "UNPROVED",
-          "native": ["action:guest_click", "guest:guest_click"]
-        },
-        {
-          "kind": "type",
-          "status": "active",
-          "profiles": ["D"],
-          "surfaces": ["VM"],
-          "lane": "guest",
-          "parameters": ["text"],
-          "executor": "standpoint/coordinator.py::SerialVmActor._execute_serial",
-          "effect": "Match the exact echo and its nonce on a successor sequence of the owned serial channel.",
-          "proof": [
-            {
-              "level": "edit_verified",
-              "predicate": "Join the exact echo digest, nonce, serial generation and successor sequence.",
-              "evidence": "absent"
-            }
-          ],
-          "refusal": "UNPROVED",
-          "native": []
-        },
-        {
-          "kind": "key",
-          "status": "active",
-          "profiles": ["D"],
-          "surfaces": ["VM"],
-          "lane": "guest",
-          "parameters": ["keysym"],
-          "executor": "standpoint/coordinator.py::SerialVmActor._execute_serial",
-          "effect": "Verify a nonce-matched command exit or line clear, or the owned launcher and process group exit after poweroff.",
-          "proof": [
-            {
-              "level": "state_changed",
-              "predicate": "Join the exit, clear or poweroff proof to the owned serial generation and successor sequence.",
-              "evidence": "absent"
-            }
-          ],
-          "refusal": "UNPROVED",
-          "native": []
         },
         {
           "kind": "type",
@@ -1272,7 +1189,7 @@
     "standpoint.session.resume": {
       "mcp_name": "standpoint_session_resume",
       "aliases": [],
-      "purpose": "Resume after a matching human return.",
+      "purpose": "Resume after a matching human return or claim a kept session.",
       "lane_profiles": ["D"],
       "variants": [
         {
@@ -1280,8 +1197,8 @@
           "template": "dynamic-owned",
           "schema_refs": ["contracts/control-v2.schema.json#/$defs/Session", "contracts/control-v2.schema.json#/$defs/Reply"],
           "handler": "standpoint.coordinator:SessionActor.resume",
-          "guards": ["transport principal", "matching lease", "human_return", "known delivery"],
-          "live_offers": ["Resume after a matching human return."],
+          "guards": ["transport principal", "matching human return or exclusive claim on a kept session", "known delivery"],
+          "live_offers": ["Resume after a matching human return.", "Pass name to claim an available kept session and get a fresh view and action context."],
           "grant_spent": "retire the prior grant",
           "proof": [
             {
@@ -1294,8 +1211,8 @@
           "recovery": "Recover the original delivery before resuming.",
           "limits": [],
           "refusal_tests": ["no_human_return", "unknown_delivery"],
-          "description": "Resume after viewer return. Omit the binding when only one session is open.",
-          "input_sha256": "66eb196018b0aece886e7e9eeb7baaaba0cf18883c29d23c0e88147690e44a77"
+          "description": "Resume after viewer return. Omit the binding when only one session is open. Pass name to claim an available kept session and get a fresh view and action context.",
+          "input_sha256": "a6c9e00d18ba85fe43232f34086eef07605c0b376f8a73e962aa65cd97b5a569"
         }
       ]
     },
@@ -1310,7 +1227,7 @@
           "schema_refs": ["contracts/standpoint-run-v1.schema.json#/$defs/Request", "contracts/standpoint-run-v1.schema.json#/$defs/ShortStep", "contracts/standpoint-run-v1.schema.json#/$defs/Reply", "contracts/standpoint-run-v1.schema.json#/$defs/McpSuccessor", "contracts/control-v2.schema.json#/$defs/McpCompactReply"],
           "handler": "standpoint.coordinator:TransportCoordinator._dispatch_run",
           "guards": ["negotiated native run branch and matching build and tool map", "transport principal", "live observation and holder for execute", "original binding for rejoin"],
-          "prerequisites": ["An installed runtime with pinned run IPC. Execute needs an owned Browser, Program or eligible prepared serial VM observation."],
+          "prerequisites": ["An installed runtime with pinned run IPC. Execute needs an owned Browser or Program observation."],
           "consent": "Every input stays within the authenticated caller's live owned binding.",
           "live_offers": ["Execute a bounded plan or rejoin its committed prefix."],
           "grant_spent": "Native admission spends the observation. An uncertain start fences input until rejoin proves delivery.",
@@ -1323,11 +1240,11 @@
           ],
           "remedies": ["-32602", "REFUSED", "RUN_REPLY_UNCERTAIN"],
           "recovery": "For PENDING or RUN_REPLY_UNCERTAIN, rejoin with mode and the original run_id on the owning connection. When a REFUSED reply has result.path, correct that step. Reuse its context with a new run_id only if next_action offers it.",
-          "limits": ["A fresh released Browser or Program Run that sends input returns a picture, targets and successor.context when return is omitted. Request return compact explicitly for the same view, or return token for the terminal reply. When successor is present, the outer context is the session lease. Rejoin returns the journaled result. A final Browser page wait can use up to 50000 ms in a Run of up to 55000 ms. A fresh wait_unmet reply can include result.observation and a context for the same predicate in a new run_id. Receipts report quiet_ms and include page_busy only when loading is confirmed. For a chat answer, wait with appears for a control shown only when generation finishes, since text_stable can match a pause.", "CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. A first Browser click on an issued control whose state or document proof is unavailable uses the same checks as a click without expect. It settles only if those checks prove the requested result. Otherwise it stops UNPROVED after delivery and says what was seen in the receipt reason. For a short Browser step with no explicit expectation, Standpoint can verify rich-editor focus, exact edits or selection changes through native readback. A trusted click can settle when it opens a JavaScript dialog or produces a witnessed DOM change, such as selecting a page tab. A click on a native single-select can prove focus and report inferred_focus. When no proof is available after delivery, the receipt reports UNPROVED with reason inferred_delivery and native_outcome delivered. The Run stops before any following step. Network requests alone supply no proof.", "A CDP click with expect delivery is sent without proof, on any control that takes a click and is not a text field. Its step is always UNPROVED, with native_outcome delivered, and never counts in verified_prefix. A bare delivery click can continue in the same document when every following step is a wait. An attached wait_until still allows continuation once its condition is met. A condition already met before the click can refuse it before input.", "A Run can press a control at any step. It rechecks each target before input and stops on a lost binding, an unexpected dialog or an unproved effect. Inspect the receipt before continuing.", "In a Browser a Run acts in the main page. Its inner frames may come, load and go meanwhile. A point inside a frame, a target under one, and text or keys while the focus is in one are not sent: foreign_frame or stale_browser_target, with dispatch_count 0. Another load or address of the main page stops the Run with rotated_document.", "The page waits appears and text_stable need a Browser and a wait step or a click that expects delivery. Omit container to watch the main page. A wait step sends no input and proves only its predicate. result.receipts[].matched returns what they matched. A match present when the wait began, or outside the container, never counts. They stop with wait_unmet, ambiguous_target, container_lost or rotated_document.", "Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt.", "A started Run that did not finish says in inputs, above the receipts, which steps arrived, which one is unknown and which were not sent. verified_prefix counts proofs, not arrivals. Use the returned view or observe before proceeding. Never send an arrived or unknown step again.", "The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests."],
+          "limits": ["A fresh released Browser or Program Run that sends input returns a picture, targets and successor.context when return is omitted. Request return compact explicitly for the same view, or return token for the terminal reply. When successor is present, the outer context is the session lease. Rejoin returns the journaled result. A final Browser page wait can use up to 50000 ms in a Run of up to 55000 ms. A fresh wait_unmet reply can include result.observation and a context for the same predicate in a new run_id. Receipts report quiet_ms and include page_busy only when loading is confirmed. For a chat answer, wait with appears for a control shown only when generation finishes, since text_stable can match a pause.", "CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. A first Browser click on an issued control whose state or document proof is unavailable uses the same checks as a click without expect. It settles only if those checks prove the requested result. Otherwise it stops UNPROVED after delivery and says what was seen in the receipt reason. For a short Browser step with no explicit expectation, Standpoint can verify rich-editor focus, exact edits or selection changes through native readback. A trusted click can settle when it opens a JavaScript dialog or produces a witnessed DOM change, such as selecting a page tab. A click on a native single-select can prove focus and report inferred_focus. When no proof is available after delivery, the receipt reports UNPROVED with reason inferred_delivery and native_outcome delivered. The Run stops before any following step. Network requests alone supply no proof.", "A CDP click with expect delivery is sent without proof, on any control that takes a click and is not a text field. Its step is always UNPROVED, with native_outcome delivered, and never counts in verified_prefix. A bare delivery click can continue in the same document when every following step is a wait. An attached wait_until still allows continuation once its condition is met. A condition already met before the click can refuse it before input.", "A Run can press a control at any step. It rechecks each target before input and stops on a lost binding, an unexpected dialog or an unproved effect. Inspect the receipt before continuing.", "In a Browser a Run acts in the main page. Its inner frames may come, load and go meanwhile. A point inside a frame, a target under one, and text or keys while the focus is in one are not sent: foreign_frame or stale_browser_target, with dispatch_count 0. Another load or address of the main page stops the Run with rotated_document.", "The page waits appears and text_stable need a Browser and a wait step or a click that expects delivery. Omit container to watch the main page. A wait step sends no input and proves only its predicate. result.receipts[].matched returns what they matched. A match present when the wait began, or outside the container, never counts. They stop with wait_unmet, ambiguous_target, container_lost or rotated_document.", "A started Run that did not finish says in inputs, above the receipts, which steps arrived, which one is unknown and which were not sent. verified_prefix counts proofs, not arrivals. Use the returned view or observe before proceeding. Never send an arrived or unknown step again.", "The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests."],
           "cost": "One bounded native call for execute or rejoin. A continuation view uses one bounded capture.",
-          "refusal_tests": ["stale_run_build", "stale_run_map", "missing_run_branch", "wrong_profile", "invalid_context", "reserved_run_fields", "serial_run_unavailable", "unsupported_expectation", "wait_step_required", "condition_already_met", "look_first", "foreign_frame"],
-          "description": "Use context, a new run_id and steps. For example, type an option into a select, type into a field and click Send by target ID. Browser type can focus a named field. Omit a key or type target to use focus. Visual steps take an optional region. Each input needs proof to continue. Inspect receipts on STOPPED. For a script click with expect delivery, attach wait_until to verify a new condition. For streaming answers, prefer appears over text_stable. Use successor.context or observe again. Rejoin a lost reply with mode rejoin and the same run_id. Never repeat delivered input.",
-          "input_sha256": "40b350548a86e6a868b892befc3621f5b3576d3fe29246a102fe84a090137d51"
+          "refusal_tests": ["stale_run_build", "stale_run_map", "missing_run_branch", "wrong_profile", "invalid_context", "reserved_run_fields", "unsupported_expectation", "wait_step_required", "condition_already_met", "look_first", "foreign_frame"],
+          "description": "Use context, a new run_id and steps. For example, type an option into a select, type into a field and click Send by target ID. Browser type can focus a named field. Omit a key or type target to use focus. Steps by picture take the coordinates of your picture. Their optional region only says where to expect the change. They go on when the screen answers. A dialog ends the Run. Steps by ID need proof to continue. Inspect receipts on STOPPED and UNPROVED. For a script click with expect delivery, attach wait_until to verify a new condition. For streaming answers, prefer appears over text_stable. Use successor.context or observe again. Rejoin a lost reply with mode rejoin and the same run_id. Never repeat delivered input.",
+          "input_sha256": "8711415e440dd77170b0b0baae1ffbe1d02a7068fcd3431fe40d5c7141b25517"
         }
       ]
     },
@@ -1376,154 +1293,6 @@
           "recovery": "Refresh viewer status before retrying.",
           "refusal_tests": ["retired_viewer", "wrong_summons_workspace"],
           "description": "Dismiss the owned viewer window."
-        }
-      ]
-    },
-    "endpoint_status": {
-      "mcp_name": "endpoint_status",
-      "aliases": [],
-      "purpose": "Inspect the selected endpoint binding and live run.",
-      "lane_profiles": ["E"],
-      "variants": [
-        {
-          "profiles": ["E"],
-          "template": "endpoint-read",
-          "guards": ["verified endpoint peer", "pinned selector", "matching live run and session"],
-          "live_offers": ["Inspect the selected endpoint binding and live run."],
-          "grant_spent": "retire credit on a foreign binding",
-          "proof": [
-            {
-              "level": "read_only",
-              "predicate": "Join the current endpoint status to the selected host, run and session.",
-              "evidence": "absent"
-            }
-          ],
-          "remedies": ["foreign_endpoint_binding", "stale_endpoint_revision"],
-          "recovery": "Refresh the saved selector and bind the current live endpoint.",
-          "cost": "One MCP call. No input dispatch.",
-          "refusal_tests": ["foreign_endpoint_status"],
-          "description": "Inspect the selected live endpoint and run."
-        }
-      ]
-    },
-    "endpoint_observe": {
-      "mcp_name": "endpoint_observe",
-      "aliases": [],
-      "purpose": "Capture a fresh guest frame and target.",
-      "lane_profiles": ["E"],
-      "variants": [
-        {
-          "profiles": ["E"],
-          "template": "endpoint-read",
-          "guards": ["verified endpoint peer", "pinned selector", "owned viewer and layout"],
-          "live_offers": ["Capture a fresh guest frame and target."],
-          "grant_spent": "release prior frame on replacement",
-          "proof": [
-            {
-              "level": "read_only",
-              "predicate": "Return a PNG and native frame metadata from the selected guest binding.",
-              "evidence": "absent"
-            }
-          ],
-          "remedies": ["viewer_not_ready", "retired_session"],
-          "recovery": "Observe again on the owned endpoint after repairing the viewer or bridge.",
-          "cost": "One MCP call with capture and optional or guest PNG.",
-          "refusal_tests": ["foreign_viewer", "replaced_layout"],
-          "description": "Capture a fresh guest frame and one-use input target."
-        }
-      ]
-    },
-    "endpoint_propose": {
-      "mcp_name": "endpoint_propose",
-      "aliases": [],
-      "purpose": "Dispatch a guest action to the selected live endpoint.",
-      "lane_profiles": ["E"],
-      "variants": [
-        {
-          "profiles": ["E"],
-          "template": "endpoint-action",
-          "guards": ["verified endpoint peer", "selector and run", "session, frame and target", "checked guest gesture"],
-          "live_offers": ["Dispatch a guest action to the selected live endpoint."],
-          "grant_spent": "one endpoint frame and target credit",
-          "proof": [
-            {
-              "level": "state_changed",
-              "predicate": "Join the native terminal to the frame, layout, viewer ACK and expected crop change.",
-              "evidence": "absent"
-            }
-          ],
-          "remedies": ["foreign_endpoint_binding", "viewer_not_ready", "INPUT_UNCERTAIN"],
-          "recovery": "Rejoin the matching original proposal before deciding on another action.",
-          "cost": "One MCP call and at most one input dispatch per grant.",
-          "refusal_tests": ["foreign_guest_proposal", "rotated_layout", "guest_no_effect"],
-          "description": "Submit a guest action against the issued frame and target."
-        }
-      ],
-      "actions": [
-        {
-          "kind": "guest_click",
-          "status": "active",
-          "profiles": ["E"],
-          "surfaces": ["VM"],
-          "lane": "guest",
-          "parameters": ["x", "y", "region"],
-          "executor": "src/vm.rs::Viewer::deliver",
-          "effect": "Same layout generation, viewer ACK, changed before and after crop hashes, and independent guest-region-readback.",
-          "proof": [
-            {
-              "level": "state_changed",
-              "predicate": "Same layout generation, viewer ACK, changed before and after crop hashes, and independent guest-region-readback.",
-              "evidence": "absent"
-            }
-          ],
-          "refusal": "viewer_not_ready",
-          "native": ["action:guest_click", "guest:guest_click"]
-        },
-        {
-          "kind": "guest_key",
-          "status": "active",
-          "profiles": ["E"],
-          "surfaces": ["VM"],
-          "lane": "guest",
-          "parameters": ["keysym", "region"],
-          "executor": "src/vm.rs::Viewer::deliver",
-          "effect": "Same layout generation, viewer ACK, changed before and after crop hashes, and independent guest-region-readback.",
-          "proof": [
-            {
-              "level": "state_changed",
-              "predicate": "Same layout generation, viewer ACK, changed before and after crop hashes, and independent guest-region-readback.",
-              "evidence": "absent"
-            }
-          ],
-          "refusal": "viewer_not_ready",
-          "native": ["action:guest_key", "guest:guest_key"]
-        }
-      ]
-    },
-    "endpoint_rejoin": {
-      "mcp_name": "endpoint_rejoin",
-      "aliases": [],
-      "purpose": "Recover a terminal for the original endpoint proposal.",
-      "lane_profiles": ["E"],
-      "variants": [
-        {
-          "profiles": ["E"],
-          "template": "endpoint-action",
-          "guards": ["verified endpoint peer", "selector and run", "canonical proposal digest", "matching terminal binding"],
-          "live_offers": ["Recover a terminal for the original endpoint proposal."],
-          "grant_spent": "release credit on matching persisted terminal",
-          "proof": [
-            {
-              "level": "read_only",
-              "predicate": "Release retained credit only for a matching persisted terminal. Fence intent_without_terminal.",
-              "evidence": "absent"
-            }
-          ],
-          "remedies": ["foreign_endpoint_binding", "INPUT_UNCERTAIN"],
-          "recovery": "Inspect the guest independently while delivery remains uncertain.",
-          "cost": "One MCP call. No input dispatch.",
-          "refusal_tests": ["foreign_terminal", "intent_without_terminal"],
-          "description": "Look up a terminal for the original proposal in this binding."
         }
       ]
     },
@@ -1677,6 +1446,28 @@
             {
               "level": "custody_verified",
               "predicate": "Hold the profile's exclusive lease, prove that no browser runs on it and remove its directory.",
+              "evidence": "absent"
+            }
+          ]
+        }
+      ]
+    },
+    "standpoint.cli.script": {
+      "mcp_name": null,
+      "aliases": [],
+      "purpose": "Run a Python script that drives Browser and Program sessions over MCP.",
+      "lane_profiles": ["CLI"],
+      "cli": ["script"],
+      "variants": [
+        {
+          "profiles": ["CLI"],
+          "template": "cli-main",
+          "handler": "standpoint.cli:main",
+          "live_offers": ["Open pages and programs and act on their controls by name or place."],
+          "proof": [
+            {
+              "level": "custody_verified",
+              "predicate": "Take each effect from the receipt of the MCP server, and close every session that the script opened.",
               "evidence": "absent"
             }
           ]
@@ -1991,154 +1782,27 @@
         }
       ]
     },
-    "standpoint.cli.host.endpoint-add": {
+    "standpoint.cli.sessions": {
       "mcp_name": null,
       "aliases": [],
-      "purpose": "Save a VNC or SPICE endpoint with an idempotency key.",
+      "purpose": "List this user's kept sessions or close one by name.",
       "lane_profiles": ["CLI"],
-      "cli": ["host", "endpoint-add"],
+      "cli": ["sessions"],
       "variants": [
         {
           "profiles": ["CLI"],
-          "template": "cli-endpoint",
-          "live_offers": ["Save a VNC or SPICE endpoint with an idempotency key."],
+          "template": "cli-main",
+          "handler": "standpoint.cli:_sessions",
+          "live_offers": ["List this user's kept sessions or close one by name."],
           "proof": [
             {
               "level": "custody_verified",
-              "predicate": "Save a VNC or SPICE endpoint with an idempotency key.",
+              "predicate": "Pin the resident before listing and require exclusive custody to close.",
               "evidence": "absent"
             }
           ]
         }
       ]
-    },
-    "standpoint.cli.host.endpoint-list": {
-      "mcp_name": null,
-      "aliases": [],
-      "purpose": "List active saved endpoints.",
-      "lane_profiles": ["CLI"],
-      "cli": ["host", "endpoint-list"],
-      "variants": [
-        {
-          "profiles": ["CLI"],
-          "template": "cli-endpoint",
-          "live_offers": ["List active saved endpoints."],
-          "proof": [
-            {
-              "level": "read_only",
-              "predicate": "List active saved endpoints.",
-              "evidence": "absent"
-            }
-          ]
-        }
-      ]
-    },
-    "standpoint.cli.host.endpoint-status": {
-      "mcp_name": null,
-      "aliases": [],
-      "purpose": "Inspect the saved endpoint and live binding.",
-      "lane_profiles": ["CLI"],
-      "cli": ["host", "endpoint-status"],
-      "variants": [
-        {
-          "profiles": ["CLI"],
-          "template": "cli-endpoint",
-          "live_offers": ["Inspect the saved endpoint and live binding."],
-          "proof": [
-            {
-              "level": "read_only",
-              "predicate": "Inspect the saved endpoint and live binding.",
-              "evidence": "absent"
-            }
-          ]
-        }
-      ],
-      "related_ops": ["endpoint_status"]
-    },
-    "standpoint.cli.host.endpoint-open": {
-      "mcp_name": null,
-      "aliases": [],
-      "purpose": "Open the saved endpoint on the resident.",
-      "lane_profiles": ["CLI"],
-      "cli": ["host", "endpoint-open"],
-      "variants": [
-        {
-          "profiles": ["CLI"],
-          "template": "cli-endpoint",
-          "live_offers": ["Open the saved endpoint on the resident."],
-          "proof": [
-            {
-              "level": "custody_verified",
-              "predicate": "Open the saved endpoint on the resident.",
-              "evidence": "absent"
-            }
-          ]
-        }
-      ]
-    },
-    "standpoint.cli.host.endpoint-detach": {
-      "mcp_name": null,
-      "aliases": [],
-      "purpose": "Detach the selected endpoint from the resident.",
-      "lane_profiles": ["CLI"],
-      "cli": ["host", "endpoint-detach"],
-      "variants": [
-        {
-          "profiles": ["CLI"],
-          "template": "cli-endpoint",
-          "live_offers": ["Detach the selected endpoint from the resident."],
-          "proof": [
-            {
-              "level": "custody_verified",
-              "predicate": "Detach the selected endpoint from the resident.",
-              "evidence": "absent"
-            }
-          ]
-        }
-      ]
-    },
-    "standpoint.cli.host.endpoint-retire": {
-      "mcp_name": null,
-      "aliases": [],
-      "purpose": "Retire the saved endpoint.",
-      "lane_profiles": ["CLI"],
-      "cli": ["host", "endpoint-retire"],
-      "variants": [
-        {
-          "profiles": ["CLI"],
-          "template": "cli-endpoint",
-          "live_offers": ["Retire the saved endpoint."],
-          "proof": [
-            {
-              "level": "custody_verified",
-              "predicate": "Retire the saved endpoint.",
-              "evidence": "absent"
-            }
-          ]
-        }
-      ]
-    },
-    "standpoint.cli.host.endpoint-mcp": {
-      "mcp_name": null,
-      "aliases": [],
-      "purpose": "Serve the selected endpoint's MCP tools over stdio.",
-      "lane_profiles": ["CLI"],
-      "cli": ["host", "endpoint-mcp"],
-      "variants": [
-        {
-          "profiles": ["CLI"],
-          "template": "cli-endpoint",
-          "live_offers": ["Serve the selected endpoint's MCP tools over stdio."],
-          "proof": [
-            {
-              "level": "read_only",
-              "predicate": "Serve the selected endpoint's MCP tools over stdio.",
-              "evidence": "absent"
-            }
-          ]
-        }
-      ],
-      "related_ops": ["endpoint_status", "endpoint_observe", "endpoint_propose", "endpoint_rejoin"]
     }
   },
   "remedies": {
@@ -2246,9 +1910,9 @@
       "retryable": true,
       "next_action": "Inspect startup details and confirm removal of allocated resources before retrying."
     },
-    "VM_IDENTITY_UNPROVED": {
+    "retired_launch": {
       "retryable": false,
-      "next_action": "Check the prepared revision, native viewer identity and layout binding."
+      "next_action": "Install Standpoint in the machine and connect to it with ssh -Y MACHINE standpoint mcp, or open its screen with a remote-desktop program such as remmina."
     },
     "CANCELLED": {
       "retryable": true,
@@ -2302,21 +1966,9 @@
       "retryable": true,
       "next_action": "Retain custody. Check owned resources and retry close on the owning connection."
     },
-    "viewer_not_ready": {
-      "retryable": true,
-      "next_action": "Check the saved viewer and guest viewport bridge."
-    },
-    "foreign_endpoint_binding": {
-      "retryable": false,
-      "next_action": "Refresh the saved endpoint and match the live host, run and session."
-    },
     "retired_session": {
       "retryable": false,
       "next_action": "Select a current owned session before sending a proposal."
-    },
-    "stale_endpoint_revision": {
-      "retryable": false,
-      "next_action": "Refresh the saved record and use its current revision."
     }
   },
   "deferred": [

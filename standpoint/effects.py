@@ -1,6 +1,6 @@
 """Provider-independent evidence for one admitted proposal."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from hashlib import sha256
 
 from contracts.wire import Binding, Frame, sha256 as valid_sha256
@@ -47,7 +47,6 @@ _EFFECTS = {
     "program-control-value": ("state_changed", {"click"}),
     "program-control-state": ("state_changed", {"click"}),
     "program-modal-closed": ("state_changed", {"key"}),
-    "program-startup-dialog-closed": ("state_changed", {"click_at", "key_visible"}),
     "private-clipboard-copy": ("state_changed", {"copy"}),
     "private-clipboard-paste": ("edit_verified", {"paste"}),
     "program-region-change": ("region_changed", {"click_at", "key_visible", "type_visible",
@@ -72,10 +71,6 @@ def exact_edit(before, after, selection, text):
     return isinstance(after, str) and after != before and after == edited_value(before, selection, text)
 
 
-class _Delivery(dict):
-    document_effect = None
-
-
 def delivery_evidence(terminal, *, joined=False, attempted=True):
     """The word of the wire: nothing written, the last release acknowledged, or neither."""
     terminal = terminal or {}
@@ -88,16 +83,7 @@ def delivery_evidence(terminal, *, joined=False, attempted=True):
     if not attempted or status in ("refused", "settled") and count == 0:
         result = {"status": "not_sent", "dispatch_count": 0}
     elif joined and count == 1:
-        result = _Delivery(status="delivered", dispatch_count=1)
-        # The Program adapter attaches this only after checking the native modal
-        # receipt and independently recapturing the new drawable and document.
-        proof = terminal.get("program_document_effect")
-        if (status == "settled" and isinstance(proof, dict) and proof.get("kind") in {
-                "save-as-dialog-open", "save-as-dialog-cancelled", "persisted-program-copy"}
-                and (proof["kind"] != "persisted-program-copy" or valid_sha256(proof.get("value_sha256")))):
-            result.document_effect = _EffectProof(proof["kind"], "key", proof["target"],
-                                                 terminal["before"]["frame_id"], proof["after_frame"],
-                                                 value_sha256=proof.get("value_sha256"))
+        result = {"status": "delivered", "dispatch_count": 1}
     else:
         result = {"status": "unknown", "dispatch_count": count}
     if status in {"settled", "refused", "unknown", "unproved"}:
@@ -152,8 +138,6 @@ def verification_result(proposal_id, observation_id, delivery, *, pending=False,
     levels = ["delivered"] if delivery["status"] == "delivered" else []
     if levels and region_changed:
         levels.append("region_changed")
-    if proof is None:
-        proof = getattr(delivery, "document_effect", None)
     level = proof.level() if isinstance(proof, _EffectProof) else None
     effect = {}
     if pending:
@@ -220,25 +204,3 @@ class TextSample:
     value: str | None
     focused: bool
     selection: tuple[int, int] | None = None
-
-
-
-def text_effect(before, after, text, *, field=False):
-    """Classify exact insertion or replacement on the same live control."""
-    old, new = before.publication, after.publication
-    base = before.frame.binding
-    if (not all(isinstance(value, str) and value for value in (before.document, before.control))
-            or before.focused is not True or after.focused is not True
-            or (before.document, before.control, before.geometry) != (after.document, after.control, after.geometry)
-            or before.frame.binding != after.frame.binding or before.frame.frame_id == after.frame.frame_id
-            or not before.frame.seq < after.frame.seq
-            or (old.generation, new.generation) != (before.frame.seq, after.frame.seq)
-            or new.control_epoch != old.control_epoch + 1
-            or base != replace(old, generation=base.generation, control_epoch=base.control_epoch)
-            or replace(new, generation=old.generation, control_epoch=old.control_epoch) != old
-            or not exact_edit(before.value, after.value, before.selection, text)):
-        return None
-    start, end = before.selection
-    if field:
-        return "structured-field-value"
-    return "visible-buffer-insert" if start == end else "visible-buffer-replacement"

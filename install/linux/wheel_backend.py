@@ -44,6 +44,7 @@ SOURCE_FILES = {
     "skills/standpoint/SKILL.md",
     "standpoint/__init__.py",
     "standpoint/__main__.py",
+    "standpoint/batch.py",
     "standpoint/cli.py",
     "standpoint/computer_use.py",
     "standpoint/control.py",
@@ -58,10 +59,10 @@ SOURCE_FILES = {
     "standpoint/observation.py",
     "standpoint/outcome.py",
     "standpoint/planner_adapter.py",
-    "standpoint/prepared_vm.py",
     "standpoint/program.py",
     "standpoint/protocol.py",
     "standpoint/runtime_identity.py",
+    "standpoint/script.py",
     "standpoint/session.py",
     "standpoint/task_profiles.py",
     "tools/check_pins.py",
@@ -92,6 +93,7 @@ SOURCE_ONLY = {
     "contracts/standpoint-run-skill-v1.schema.json",
     "contracts/standpoint-run-v1.schema.json",
     "docs/AGENT_INSTALL.md",
+    "docs/BOARD_AGENT.md",
     "docs/CODE_MAP.md",
     "docs/CONTEXT.md",
     "docs/RUNBOOK.md",
@@ -122,20 +124,14 @@ SOURCE_ONLY = {
     "src/run_journal.rs",
     "src/run_protocol.rs",
     "src/run_reactor.rs",
-    "src/run_serial.rs",
     "src/run_skills.rs",
     "src/vision.rs",
-    "src/vm.rs",
     "src/x11.rs",
     "tools/code_map.py",
     "tools/secret_scan.py",
     TOOL_MAP_COMPILER,
     "tools/viewer_labels.py",
 }
-
-
-def public_path(name):
-    return name in SOURCE_FILES
 
 
 def verify_payload_paths(names):
@@ -199,7 +195,7 @@ def committed_payload():
         blob = sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest().encode()
         if blob != oid:
             raise ValueError(f"source drift: {name}")
-        if public_path(name):
+        if name in SOURCE_FILES:
             payload[name] = (data, int(mode, 8) & 0o777)
         if name == TOOL_MAP_COMPILER:
             compiler = data
@@ -328,9 +324,6 @@ def wheel_metadata(tag=None):
 
 
 def _invalid_tool_map_member(data):
-    if not data:
-        # Layout-only wheel fixtures use empty source members.
-        return False
     try:
         parsed = json.loads(data)
     except ValueError:

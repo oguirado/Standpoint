@@ -26,12 +26,12 @@ _WIRE_EXPECTED = {
 }
 _STEP_PATH = re.compile(r"/steps/(0|[1-9][0-9]?)/(target|action/kind|action/keysym|expect/kind)")
 _STEP_TIMEOUT_PATH = re.compile(r"/steps/(0|[1-9][0-9]?)/timeout_ms")
-_STEP_BOUNDS_PATH = re.compile(r"/steps/(0|[1-9][0-9]?)/(target|expect/box|action/path)")
+_STEP_BOUNDS_PATH = re.compile(r"/steps/(0|[1-9][0-9]?)/(target|expect/box|action/path|action/to)")
 # Each Run target kind selects the actions that src/run_protocol.rs::Step::check admits with it.
 _STEP_ACTIONS = {
-    "session": "type | key",
     **dict.fromkeys(("id", "relation"), "click | type | key"),
-    **dict.fromkeys(("point", "match"), "click_at | right_click | scroll | type | key | hold"),
+    **dict.fromkeys(("point", "match"),
+                    "click_at | right_click | double_click | drag | scroll | type | key | keys | hold"),
 }
 
 
@@ -58,20 +58,23 @@ def _step_expected(steps, path):
     try:
         step = steps[int(match[1])]
         target, action, proof = (step[field]["kind"] for field in ("target", "action", "expect"))
-        actions = _STEP_ACTIONS[target]
+        actions = "" if target == "session" else _STEP_ACTIONS[target]
     except (IndexError, KeyError, TypeError):
         return None, ()
     if match[2] == "action/keysym":
-        return ("unsupported_chord", _WIRE_EXPECTED["unsupported_chord"]) if action == "key" else (None, ())
+        return ("unsupported_chord", _WIRE_EXPECTED["unsupported_chord"]) if action in ("key", "keys") else (None, ())
     if match[2] == "target":
+        # A picture alone gives no IDs. Older contracts named the session, which is no place on the screen.
         return "unsupported_target", ({"id | relation | point | match", "point | match"} if target == "session" else
-                                      {"session"} if target in ("point", "match") else {"session", "point | match"})
+                                      {"point | match"} if target in ("id", "relation") else ())
+    if target == "session":
+        return None, ()
     admitted = action in actions.split(" | ")
     if match[2] == "action/kind":
         return "unsupported_expectation", () if admitted else {actions}
     proofs = ({"region"} if target in ("point", "match") else {"value"} if action == "type" else
               # A Browser admits a requested delivery on this click. Only a Program names a correction.
-              {"state"} if target == "session" or (action, proof) == ("click", "delivery") else
+              {"state"} if (action, proof) == ("click", "delivery") else
               {"state", "state | document"})
     return "unsupported_expectation", {kinds for kinds in proofs if admitted and proof not in kinds.split(" | ")}
 

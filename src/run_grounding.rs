@@ -275,29 +275,7 @@ pub(super) struct SearchDamage {
     drawable: u32,
     id: u32,
     dirty: Option<Rect>,
-    // The Lab lane keeps every rectangle in arrival order. None after more
-    // than it can hold: ordered coverage is then lost, never assumed.
-    #[cfg(test)]
-    ordered: Option<Vec<(u16, u16, u16, u16)>>,
 }
-
-#[cfg(test)]
-impl SearchDamage {
-    const ORDERED_LIMIT: usize = 256;
-
-    pub(super) fn lane(x: &Arc<X>, drawable: u32) -> Result<Option<Self>> {
-        Ok(Self::arm(x, drawable)?.map(|mut damage| {
-            damage.ordered = Some(Vec::new());
-            damage
-        }))
-    }
-
-    /// Everything read since the previous call, in order.
-    pub(super) fn ordered(&mut self) -> Option<Vec<(u16, u16, u16, u16)>> {
-        self.ordered.as_mut().map(std::mem::take)
-    }
-}
-
 impl SearchDamage {
     fn request<const N: usize>(opcode: u8, minor: u8, word: u32) -> [u8; N] {
         let mut bytes = [0; N];
@@ -331,8 +309,6 @@ impl SearchDamage {
             drawable,
             id,
             dirty: None,
-            #[cfg(test)]
-            ordered: None,
         }))
     }
 
@@ -345,14 +321,6 @@ impl SearchDamage {
             && bytes[8..12] == self.id.to_ne_bytes()
         {
             let at = |i| u32::from(u16::from_ne_bytes([bytes[i], bytes[i + 1]]));
-            #[cfg(test)]
-            if let Some(all) = &mut self.ordered {
-                if all.len() < Self::ORDERED_LIMIT {
-                    all.push((at(16) as u16, at(18) as u16, at(20) as u16, at(22) as u16));
-                } else {
-                    self.ordered = None;
-                }
-            }
             self.dirty = Some(Rect {
                 x: at(16),
                 y: at(18),
@@ -495,17 +463,20 @@ impl Pin {
     }
 }
 
+#[cfg(test)]
 pub(super) enum GuardPhase {
     BeforeMotion,
     AfterHover,
     Text,
 }
 
+#[cfg(test)]
 pub(super) struct GuardCell {
     pub(super) area: Rect,
     expected: Vec<u8>,
 }
 
+#[cfg(test)]
 impl GuardCell {
     fn new(frame: Plane<'_>, area: Rect) -> Result<Self> {
         Ok(Self {
@@ -532,7 +503,6 @@ impl GuardCell {
         )
     }
 
-    #[cfg(test)]
     #[allow(dead_code)] // Private Lab overlay.
     pub(super) fn check(&self, live: Plane<'_>) -> Result<()> {
         self.check_with_caret(live, None)
@@ -552,6 +522,7 @@ pub(super) fn visual_cells(
     visual_cells_with_caret(issued, current, effects, step, point, region, None)
 }
 
+#[cfg(test)]
 fn visual_cells_with_caret(
     issued: &VisualPublication,
     current: &VisualPublication,
@@ -604,8 +575,9 @@ fn visual_cells_with_caret(
     Ok((cell, None))
 }
 
-/// A non-cloneable placement, bound to one publication and deadline. It is
+/// A non-cloneable placement of a Lab lane, bound to one publication and deadline. It is
 /// checked in both grabs, including when a hover witness falls back to dwell.
+#[cfg(test)]
 pub(super) struct VisualGuard<'s> {
     pin: Pin,
     pub point: Pixel,
@@ -792,14 +764,12 @@ impl BrowserRegion {
         gesture: &Gesture,
         window: std::ops::Range<Instant>,
         witness: (&Witness, u64, u64),
-        hover: Option<RunHover<'_>>,
+        step: Option<&StepWindow<'_>>,
     ) -> Result<Option<BrowserPaint>> {
         let cutoff = (window.start + POINT_PAINT_WINDOW).min(window.end);
         let (source, geometry, control) = witness;
         let check_window = || {
-            if let Some(run) = hover {
-                run.window.check()?;
-            }
+            step.map_or(Ok(()), StepWindow::check)?;
             authority_live()
         };
         let (x, y) = (u32::from(self.point.0), u32::from(self.point.1));
@@ -919,6 +889,7 @@ impl BrowserPaint {
     }
 }
 
+#[cfg(test)]
 impl VisualGuard<'_> {
     // Only the native dwell can authorize this exception, after observing
     // a bounded blink and independent content change on a Program chord.
@@ -1089,7 +1060,11 @@ impl Scope {
             .transpose()?;
         Ok(Self {
             drawable: b.w.clone(),
-            focus: x11::focus(&b.x, b.w.xid)?,
+            // On our own screen the keyboard can be with nobody. A press does not ask.
+            focus: match x11::focus(&b.x, b.w.xid) {
+                Err(_) if b.on_screen() => 0,
+                focus => focus?,
+            },
             program: b.program.as_ref().map(|p| p.focus),
             document,
         })
@@ -1131,19 +1106,13 @@ fn publication<'a>(b: &'a Binding, id: &str) -> Result<&'a VisualPublication> {
             && b.credits.len() <= 2
             && b.grant
                 .as_ref()
-                .is_some_and(|(issued, at)| issued == id && *at == (b.geometry, b.control))
+                .is_some_and(|(issued, at)| issued == id && b.holds(*at).is_ok())
             && f.frame_id == id
             && f.sequence == b.sequence
-            && (f.geometry_epoch, f.control_epoch) == (b.geometry, b.control)
-            && (f.pid, f.start_time, f.xid, f.width, f.height)
-                == (
-                    b.w.pid,
-                    b.w.start_time,
-                    b.w.xid,
-                    b.seen.picture.width,
-                    b.seen.picture.height,
-                )
-            && f.guest.is_none(),
+            && b.holds((f.geometry_epoch, f.control_epoch)).is_ok()
+            && (b.on_screen()
+                || (f.pid, f.start_time, f.xid) == (b.w.pid, b.w.start_time, b.w.xid))
+            && (f.width, f.height) == (b.seen.picture.width, b.seen.picture.height),
         "stale_frame",
     )?;
     f.verify(&f.session, value.1.len())?;
@@ -1153,6 +1122,7 @@ fn publication<'a>(b: &'a Binding, id: &str) -> Result<&'a VisualPublication> {
 struct Pending {
     pin: Pin,
     proposal: Option<String>,
+    #[cfg(test)]
     visual_effect: Option<Rect>,
     stimulus: Option<(Rect, Rect)>,
     semantic: Option<Transition>,
@@ -1164,6 +1134,8 @@ struct Pending {
 pub(super) struct Grounding<'b> {
     pub(super) binding: &'b mut Binding,
     original: Option<VisualPublication>,
+    /// Where the picture that the agent saw lies on its screen.
+    placement: Witness,
     scope: Scope,
     held: Option<String>,
     last: (String, u64),
@@ -1173,6 +1145,7 @@ pub(super) struct Grounding<'b> {
     targets: Targets,
     plan: Option<(String, String)>,
     stimuli: Vec<(Rect, Rect)>,
+    #[cfg(test)]
     visual_effects: Vec<Rect>,
     index: u8,
     trace: Trace,
@@ -1184,8 +1157,7 @@ impl Drop for Grounding<'_> {
             browser.port.end_run_cover();
         }
         self.binding.dead.search.take();
-        #[cfg(test)]
-        overlap::Lane::disarm(self.binding);
+        self.binding.dead.plan.take();
         self.retire();
     }
 }
@@ -1229,7 +1201,7 @@ impl Grounding<'_> {
         require(
             f.session == original.session
                 && f.host == original.host
-                && f.geometry_epoch == original.geometry_epoch
+                && (self.binding.on_screen() || f.geometry_epoch == original.geometry_epoch)
                 && f.control_epoch == self.control
                 && (f.depth, f.bpp, f.stride) == (original.depth, original.bpp, original.stride)
                 && f.frame_id == self.last.0
@@ -1256,7 +1228,10 @@ impl Grounding<'_> {
         window.check()?;
         self.binding.refresh()?;
         let (f, _, _) = self.live()?;
-        self.scope.check(self.binding, &f.frame_id)?;
+        // The windows of our own screen come and go with the plan.
+        if !self.binding.on_screen() {
+            self.scope.check(self.binding, &f.frame_id)?;
+        }
         window.check()
     }
 
@@ -1330,12 +1305,20 @@ impl<'b> Grounding<'b> {
         window.check()?;
         binding.holder.ai()?;
         binding.refresh()?;
+        binding.keep_keyboard()?;
         let (f, pixels, _) = publication(binding, id)?;
         require(frame::digest(pixels) == f.sha256, "invalid_frame")?;
         let scope = Scope::read(binding, id)?;
         let targets = Targets::issued(binding, id)?;
         window.check()?;
         let (sequence, control) = (f.sequence, f.control_epoch);
+        binding.dead.plan = binding.on_screen().then(|| Plan {
+            shown: binding.seen.windows.iter().map(|w| w.id).collect(),
+            parents: (binding.seen.windows.iter())
+                .filter_map(|w| Some((w.id, x11::program_transient(&binding.x, w.id).ok()??)))
+                .collect(),
+            keyboards: binding.seen.keyboard.into_iter().collect(),
+        });
         if let Some(browser) = &mut binding.owned_browser {
             browser.port.begin_run_cover(
                 id,
@@ -1348,6 +1331,7 @@ impl<'b> Grounding<'b> {
             );
         }
         Ok(Self {
+            placement: binding.seen.picture.clone(),
             binding,
             last: (id.to_owned(), sequence),
             control,
@@ -1359,6 +1343,7 @@ impl<'b> Grounding<'b> {
             targets,
             plan: None,
             stimuli: Vec::new(),
+            #[cfg(test)]
             visual_effects: Vec::new(),
             index: 0,
             trace: Trace::default(),
@@ -1373,6 +1358,7 @@ impl<'b> Grounding<'b> {
         self.trace
     }
 
+    #[cfg(test)]
     pub(super) fn visual<'s>(
         &mut self,
         step: &'s Step,
@@ -1392,6 +1378,7 @@ impl<'b> Grounding<'b> {
         result
     }
 
+    #[cfg(test)]
     fn resolve_visual<'s>(
         &mut self,
         step: &'s Step,
@@ -1474,28 +1461,7 @@ impl<'b> Grounding<'b> {
             {
                 return error;
             }
-            let [x, y] = [i64::from(point.0), i64::from(point.1)];
-            let mut candidates = self
-                .targets
-                .expected()
-                .iter()
-                .filter_map(Row::browser_field)
-                .filter(|field| x11::covers(field.bounds(), [x, y]));
-            if let (Some(field), None, Some((doc, _)), Some(browser)) = (
-                candidates.next(),
-                candidates.next(),
-                &self.scope.document,
-                &mut self.binding.owned_browser,
-            ) {
-                return browser.port.covered_at_position(
-                    doc,
-                    &self.binding.w,
-                    field,
-                    [x, y],
-                    error,
-                );
-            }
-            error
+            self.covered(point, error)
         })?;
         let current = self.visual_live()?;
         let pin = Pin::new(&current.0, step, window)?;
@@ -1587,6 +1553,7 @@ impl<'b> Grounding<'b> {
     /// Use inside Run::step, after intent. Keep the existing staged motion,
     /// native ACK, two baselines, dwell and provider checks. The independent
     /// final capture is taken with Visual restored, not from F or G metadata.
+    #[cfg(test)]
     pub(super) fn execute_visual(
         &mut self,
         guard: VisualGuard<'_>,
@@ -1614,7 +1581,8 @@ impl<'b> Grounding<'b> {
                 .take()
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
             let result = in_main_page(self.binding, p, |b| {
-                visual.execute_grounded(b, p, record, None, Some(hover), Some(&guard))
+                let guard = Some(&guard);
+                visual.execute_grounded(b, p, record, None, Some(Strict { hover, guard }))
             });
             self.binding.visual = Some(visual);
             self.trace.full += guard.full.get();
@@ -1724,9 +1692,8 @@ impl<'b> Grounding<'b> {
             if let Some(stimulus) = pending.stimulus {
                 self.stimuli.push(stimulus);
             }
-            if let Some(region) = pending.visual_effect {
-                self.visual_effects.push(region);
-            }
+            #[cfg(test)]
+            self.visual_effects.extend(pending.visual_effect);
             self.targets.commit(self.index, pending.semantic);
             self.index = self
                 .index
@@ -1743,24 +1710,95 @@ impl<'b> Grounding<'b> {
     }
 }
 
-// Isolated Lab builds only. The lane splits execute_visual after its checked
-// ACK. Nothing here hands a frame to a successor: every later input still
-// grounds on a fresh publication taken after the previous ACK.
-#[cfg(test)]
+/// Where a step by picture goes in the picture that it is sent from.
+pub(super) struct Place {
+    pin: Pin,
+    pub(super) point: Pixel,
+    pub(super) region: Rect,
+    /// From the picture that the agent saw into this one.
+    pub(super) shift: (i32, i32),
+    aim: Option<Aim>,
+    named: bool,
+    stimulus: Option<(Rect, Rect)>,
+}
+
+/// What a step of a plan left on the screen.
+#[derive(Default)]
+pub(super) struct Answer {
+    pub(super) boxes: Vec<Rect>,
+    pub(super) answered: bool,
+    /// Nothing changed, and the input is where the keyboard is.
+    pub(super) there: bool,
+    /// A dialog waits for an answer.
+    pub(super) dialog: bool,
+}
+
+/// The time that a step keeps for its last look.
+const LOOK: Duration = Duration::from_millis(500);
+
+/// A window came or went under a look. The next one can hold.
+fn passing(error: &Fault) -> bool {
+    matches!(
+        error.code.as_str(),
+        "focus_mismatch"
+            | "late_frame"
+            | "runtime"
+            | "stale_focus"
+            | "stale_frame"
+            | "stale_geometry"
+            | "stale_target"
+            | "stale_window"
+            | "unjoined_effect"
+            | "window_not_viewable"
+    )
+}
+
+/// A plan by picture: look, send, rest, look.
 impl Grounding<'_> {
-    /// A fresh publication and grant after the previous ACK. Use it before
-    /// each lane input and before returning to the serial route.
-    pub(super) fn reground(&mut self, window: &StepWindow<'_>) -> Result<()> {
-        self.pending = None;
-        self.ready = true;
-        if self.original.is_none() {
-            // No locator has displaced the initial publication: a first step
-            // refused before start() left it in place with its grant and
-            // credit. It still grounds the first input, and the serial
-            // route reports that step's own refusal.
-            return Ok(());
+    fn look_again(&mut self, window: &StepWindow<'_>) -> Result<()> {
+        let end = window.deadline().min(Instant::now() + 4 * LOOK);
+        let mut slow = false;
+        loop {
+            match self.capture(window) {
+                Err(e) if self.binding.on_screen() && passing(&e) && retry_poll(end) => {}
+                // A page on a busy computer can take longer than one look has. It gets another.
+                Err(e)
+                    if matches!(e.code.as_str(), "child_deadline" | "cdp_read_failed")
+                        && !std::mem::replace(&mut slow, true)
+                        && retry_poll(window.deadline()) => {}
+                result => return result,
+            }
         }
-        let result = with_child_deadline(window.deadline(), || self.capture(window));
+    }
+
+    /// Start from the picture that the agent saw, or from the one after the step before.
+    fn look(&mut self, window: &StepWindow<'_>) -> Result<()> {
+        require(std::mem::take(&mut self.ready), "run_stopped")?;
+        if self.original.is_none() {
+            window.check()?;
+            self.binding.refresh()?;
+            let (f, rgb, view) = publication(self.binding, &self.last.0)?;
+            require(
+                f.sequence == self.last.1 && f.control_epoch == self.control,
+                "stale_frame",
+            )?;
+            let f = serde_json::from_value(json!(f))?;
+            self.original = Some((f, rgb.clone(), view.clone()));
+            self.held = Some(self.last.0.clone());
+        }
+        match self.validate(window) {
+            Err(e) if self.index > 0 && self.binding.on_screen() && passing(&e) => {
+                self.look_again(window)
+            }
+            result => result,
+        }
+    }
+
+    pub(super) fn place(&mut self, step: &Step, window: &StepWindow<'_>) -> Result<Place> {
+        let start = Instant::now();
+        let result = with_child_deadline(window.deadline(), || self.place_at(step, window, start));
+        self.binding.dead.search.take();
+        self.trace.successor_ns = ns(start);
         if result.is_err() {
             self.ready = false;
             self.retire();
@@ -1768,83 +1806,260 @@ impl Grounding<'_> {
         result
     }
 
-    /// The whole-window bytes of the publication the next input will use.
-    pub(super) fn sample(&self) -> Result<(&Frame, &[u8])> {
-        let (f, rgb, _) = self.live()?;
-        Ok((f, rgb))
+    fn place_at(&mut self, step: &Step, window: &StepWindow<'_>, start: Instant) -> Result<Place> {
+        let (named, effect) = match step.expect {
+            Some(Expect::Region { r#box }) => (true, r#box),
+            Some(Expect::InferredRegion { r#box }) => (false, r#box),
+            _ => return Err(Fault::refuse("invalid_input_step")),
+        };
+        let first = self.original.is_none();
+        self.look(window)?;
+        let original = self.reference()?;
+        let area = extent(original.0.width, original.0.height);
+        require(contains(area, effect), "outside_frame")?;
+        let picture = &self.binding.seen.picture;
+        let mut shift = (
+            i32::from(self.placement.x) - i32::from(picture.x),
+            i32::from(self.placement.y) - i32::from(picture.y),
+        );
+        let (at, region, matched) = match step.target.as_ref() {
+            Some(Locator::Point { x, y }) => {
+                require(*x < area.w && *y < area.h, "outside_frame")?;
+                ((*x as u16, *y as u16), effect, None)
+            }
+            Some(locator @ Locator::Match { await_ms, .. }) => {
+                require(*await_ms <= step.timeout_ms, "invalid_match")?;
+                let template = Template::new(Plane::new(area, &original.1)?, locator)?;
+                let cutoff = window.deadline().min(start + template.wait);
+                self.ready = true;
+                let found =
+                    with_child_deadline(cutoff, || self.await_match(&template, window, cutoff))?;
+                let (at, region) = template.resolve(found, effect)?;
+                shift = (0, 0);
+                (at, region, Some((template.source, found)))
+            }
+            _ => return Err(Fault::refuse("unsupported_target")),
+        };
+        let f = self.frame()?;
+        let size = (f.width, f.height);
+        let near = |(x, y): Pixel| {
+            let place = shifted((x, y, 1, 1), shift, size);
+            place.map(|(x, y, ..)| (x, y))
+        };
+        // The place of a press must look as the agent saw it. A scroll, a match and a step that
+        // is independent of the ones before it only ask that it holds still.
+        let pressed = match &step.action {
+            RunAction::ClickAt {} | RunAction::RightClick {} | RunAction::DoubleClick {} => {
+                vec![at]
+            }
+            RunAction::Drag { to } => vec![at, (to.x as u16, to.y as u16)],
+            _ => vec![],
+        };
+        let known = first || matched.is_some() || step.independent == Some(true);
+        let original = self.reference()?;
+        let aim = (!known && !pressed.is_empty())
+            .then(|| {
+                let old = (original.0.width, original.0.height);
+                let patches = pressed.iter().map(|&point| {
+                    let area = patch(point, old);
+                    Ok(Patch {
+                        area: shifted(area, shift, size)
+                            .ok_or_else(|| Fault::refuse("stale_region"))?,
+                        before: crop(&original.1, old.0, area).flatten().copied().collect(),
+                        last: RefCell::default(),
+                        changes: Cell::default(),
+                    })
+                });
+                patches.collect::<Result<_>>().map(Aim)
+            })
+            .transpose()?;
+        let aimed = !pressed.is_empty() || matches!(step.action, RunAction::Scroll { .. });
+        let point = near(at)
+            .or((!aimed).then_some((0, 0)))
+            .ok_or_else(|| Fault::refuse("stale_region"))?;
+        // The box only says where the change is expected. What left the picture is expected
+        // anywhere in it.
+        let frame = extent(size.0, size.1);
+        let edge = |from: u32, by: i32, end: u32| {
+            (i64::from(from) + i64::from(by)).clamp(0, end.into()) as u32
+        };
+        let (x, y) = (
+            edge(region.x, shift.0, frame.w),
+            edge(region.y, shift.1, frame.h),
+        );
+        let (right, bottom) = (
+            edge(region.x + region.w, shift.0, frame.w),
+            edge(region.y + region.h, shift.1, frame.h),
+        );
+        let region = if x < right && y < bottom {
+            Rect {
+                x,
+                y,
+                w: right - x,
+                h: bottom - y,
+            }
+        } else {
+            frame
+        };
+        Ok(Place {
+            pin: Pin::new(f, step, window)?,
+            point,
+            named: named && effect != area,
+            region,
+            shift,
+            aim,
+            stimulus: matched,
+        })
     }
 
-    /// The dispatch half of execute_visual: the same pin, admission, staged
-    /// motion and final guards under the grab, ending at the checked ACK.
-    /// `strict` also requires erratum 2 before the press. The spent
-    /// publication is retired whatever the outcome.
-    pub(super) fn dispatch_visual(
+    /// Send a step as a proposal is sent, let the screen come to rest and look again. `goes_on`
+    /// tells whether the plan does.
+    pub(super) fn act(
         &mut self,
-        guard: &VisualGuard<'_>,
+        place: Place,
         p: &Proposal,
         record: &mut Value,
-        hover: RunHover<'_>,
-        strict: bool,
-    ) -> Result<(overlap::Sent, bool)> {
-        let result = with_child_deadline(hover.window.deadline(), || {
-            self.validate(hover.window)?;
-            require(
-                record["dispatch_count"] == 0
-                    && record["effect"].is_null()
-                    && record["ack"].is_null(),
-                "stale_record",
-            )?;
-            guard.pin.check(self.frame()?, hover.window)?;
-            guard.admits(p)?;
-            require(
-                self.binding.visual.as_ref().is_some_and(|v| v.run == p.run),
-                "stale_target",
-            )?;
+        window: &StepWindow<'_>,
+        goes_on: impl FnOnce(&Value, &Answer) -> bool,
+    ) -> Result<Answer> {
+        let room = window.deadline().saturating_duration_since(Instant::now());
+        let step = PlanStep {
+            window,
+            end: window.deadline() - LOOK.min(room / 4),
+            aim: Cell::new(place.aim),
+            named: place.named,
+            first: self.index == 0,
+            rest: RefCell::default(),
+        };
+        let result = with_child_deadline(window.deadline(), || {
+            place.pin.check(self.frame()?, window)?;
             let mut visual = self
                 .binding
                 .visual
                 .take()
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
-            self.binding.dead.overlap = Some(Box::new(overlap::Detach {
-                strict,
-                ..Default::default()
-            }));
-            let result = in_main_page(self.binding, p, |b| {
-                visual.execute_grounded(b, p, record, None, Some(hover), Some(guard))
+            let sent = in_main_page(self.binding, p, |b| {
+                visual.execute_grounded(
+                    b,
+                    p,
+                    record,
+                    Some(&step),
+                    #[cfg(test)]
+                    None,
+                )
             });
             self.binding.visual = Some(visual);
-            let detached = self.binding.dead.overlap.take();
-            self.trace.full += guard.full.get();
-            self.trace.narrow += guard.narrow.get();
-            result?;
-            let detached = detached.ok_or_else(|| Fault::refuse("unjoined_effect"))?;
-            let clean = detached.hover_clean == Some(true);
-            let sent = detached
-                .sent
-                .ok_or_else(|| Fault::refuse("unjoined_effect"))?;
-            require(record["dispatch_count"] == 1, "unjoined_effect")?;
-            Ok((sent, clean))
+            if self.binding.uncertain || record["dispatch_count"] != 1 {
+                let error = sent
+                    .err()
+                    .unwrap_or_else(|| Fault::refuse("unjoined_effect"));
+                let first = place.pin.epoch == self.reference()?.0.control_epoch;
+                return Err(if error.code == "stale_region" && first {
+                    self.covered(place.point, error)
+                } else {
+                    error
+                });
+            }
+            // The input is out. What could not be proved about it does not end the plan.
+            if let Err(error) = sent {
+                record["status"] = json!("unproved");
+                record["reason"] = json!(error.code);
+            }
+            let answer = self.rest(step.rest.take(), step.end, window)?;
+            if goes_on(record, &answer) {
+                self.pending = Some(Pending {
+                    pin: place.pin,
+                    proposal: Some(p.proposal_id.clone()),
+                    #[cfg(test)]
+                    visual_effect: Some(place.region),
+                    stimulus: place.stimulus,
+                    semantic: None,
+                });
+            }
+            Ok(answer)
         });
-        // Whether this publication was spent or refused, it grounds nothing
-        // else. The writer's own acknowledged input is the only epoch change.
-        self.control = self.binding.control;
-        self.ready = false;
-        self.retire();
+        if result.is_err() {
+            self.retire();
+        }
         result
     }
 
-    /// Bookkeeping of a published lane ordinal, as committed() does it.
-    pub(super) fn overlapped_commit(&mut self, region: Rect) -> Result<()> {
-        self.visual_effects.push(region);
-        self.targets.commit(self.index, None);
-        self.index = self
-            .index
-            .checked_add(1)
-            .ok_or_else(|| Fault::refuse("invalid_step_index"))?;
-        Ok(())
+    /// Name what covers the control that a page showed at this point.
+    fn covered(&mut self, point: Pixel, error: Fault) -> Fault {
+        let at = [i64::from(point.0), i64::from(point.1)];
+        let fields = self.targets.expected().iter();
+        let mut candidates = fields
+            .filter_map(Row::browser_field)
+            .filter(|field| x11::covers(field.bounds(), at));
+        let (Some(field), None, Some((doc, _)), Some(browser)) = (
+            candidates.next(),
+            candidates.next(),
+            &self.scope.document,
+            &mut self.binding.owned_browser,
+        ) else {
+            return error;
+        };
+        let w = &self.binding.w;
+        browser.port.covered_at_position(doc, w, field, at, error)
+    }
+
+    /// Whether the last input left the plan a next step.
+    pub(super) fn goes_on(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Wait until the screen holds still and take the picture that the next step starts from.
+    fn rest(
+        &mut self,
+        mut rest: Option<Rest>,
+        end: Instant,
+        window: &StepWindow<'_>,
+    ) -> Result<Answer> {
+        let f = &self.reference()?.0;
+        let (session, host) = (f.session.clone(), f.host.clone());
+        let b = &mut *self.binding;
+        while let Some(rest) = rest.as_mut().filter(|rest| !rest.still())
+            && retry_named_poll(end, "settle_wait")
+        {
+            window.check()?;
+            match b.capture_frame(&session, &host, false) {
+                Ok((meta, rgb)) => {
+                    b.grant.take();
+                    release(
+                        &mut b.credits,
+                        meta["frame_id"].as_str().unwrap_or_default(),
+                    )?;
+                    rest.see(b, &rgb);
+                }
+                Err(e) if passing(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        b.keep_keyboard()?;
+        self.control = b.control;
+        self.look_again(window)?;
+        let Some(mut rest) = rest else {
+            return Ok(Answer::default());
+        };
+        let (frame, rgb, _) = self.live()?;
+        rest.see(self.binding, rgb);
+        let there = rest.changes().is_empty() && rest.at_keyboard(frame, end);
+        let b = &mut *self.binding;
+        let plan = b.dead.plan.as_ref();
+        let dialog = plan.is_some_and(|plan| plan.admits(&b.x, &b.seen.windows, None).is_err());
+        let (boxes, answered) = rest.answer(b);
+        Ok(Answer {
+            boxes,
+            answered,
+            there,
+            dialog,
+        })
     }
 }
 
+// Isolated Lab builds only. The lane splits execute_visual after its checked
+// ACK. Nothing here hands a frame to a successor: every later input still
+// grounds on a fresh publication taken after the previous ACK.
 // AT-SPI relations are scoped to one complete, authenticated walk. A parent
 // edge is a child-list edge (reproved by Reader::read with the chosen target).
 // Label/controller links are explicit GetRelationSet edges in either direction.
@@ -2103,25 +2318,6 @@ fn edited_browser_row<'a>(
     Ok(next)
 }
 
-#[test]
-fn mu28_select_focus_joins_without_a_backend() {
-    let field = BrowserField::test_select();
-    let key = Key::Field(field_id(&field).unwrap());
-    let proof = json!({"kind": "focused_control"});
-    let mut focused = field.clone();
-    focused.row["focused"] = json!(true);
-    let after = [Row::field(&focused, "successor".into()).unwrap()];
-    let next = edited_browser_row(&after, &key, &field, &proof, false).unwrap();
-    assert!(next.key == key && next.id == "successor");
-
-    focused.row["select"]["value"] = json!("afternoon");
-    let after = [Row::field(&focused, "successor".into()).unwrap()];
-    assert!(
-        matches!(edited_browser_row(&after, &key, &field, &proof, false),
-                     Err(error) if error.code == "stale_browser_target")
-    );
-}
-
 struct Transition {
     previous: Key,
     key: Key,
@@ -2261,9 +2457,18 @@ fn rekey(live: &BrowserField, stable: &BrowserField) -> bool {
 }
 
 impl Grounding<'_> {
-    fn browser_rows(&mut self, id: &str, after_input: bool) -> Result<Vec<Row>> {
+    fn browser_rows(
+        &mut self,
+        id: &str,
+        after_input: bool,
+        edit: Option<&str>,
+    ) -> Result<Vec<Row>> {
         let b = &mut self.binding;
-        require(b.browser_observe(id)?["page_zoom"] != true, "page_zoom")?;
+        let view = b.browser_observe(id)?;
+        require(view["page_zoom"] != true, "page_zoom")?;
+        if let Some(expected) = edit {
+            require(view["edited_sha256"] == expected, "browser_text_rewritten")?;
+        }
         let browser = b
             .owned_browser
             .as_mut()
@@ -2323,10 +2528,10 @@ impl Grounding<'_> {
             .collect()
     }
 
-    fn current_rows(&mut self, after_input: bool) -> Result<Vec<Row>> {
+    fn current_rows(&mut self, after_input: bool, edit: Option<&str>) -> Result<Vec<Row>> {
         let id = self.frame()?.frame_id.clone();
         if self.binding.owned_browser.is_some() {
-            return timed("cdp", || self.browser_rows(&id, after_input));
+            return timed("cdp", || self.browser_rows(&id, after_input, edit));
         }
         let b = &self.binding;
         let sample = b
@@ -2420,7 +2625,7 @@ impl Grounding<'_> {
     fn choose(&mut self, step: &Step, window: &StepWindow<'_>) -> Result<Selection> {
         let (key, relation) = self.targets.lookup(semantic_locator(step)?)?;
         let key = key.clone();
-        let rows = self.current_rows(false)?;
+        let rows = self.current_rows(false, None)?;
         let previous = by_key(self.targets.expected(), &key)?;
         let anchor = if relation.is_none()
             && let Some(field) = previous.browser_field()
@@ -2797,7 +3002,16 @@ impl Grounding<'_> {
             self.validate(window)?;
             guard.pin.check(self.frame()?, window)?;
         }
-        let after = self.current_rows(proposal.is_some())?;
+        let edit = if proof["kind"] == "field_value" {
+            Some(
+                proof["sha256"]
+                    .as_str()
+                    .ok_or_else(|| Fault::refuse("unjoined_effect"))?,
+            )
+        } else {
+            None
+        };
+        let after = self.current_rows(proposal.is_some(), edit)?;
         self.hand_over(guard, after, proposal, proof, window)
     }
 
@@ -2834,7 +3048,7 @@ impl Grounding<'_> {
             .min(Instant::now() + Duration::from_secs(1));
         let after = loop {
             self.capture(window)?;
-            match self.current_rows(true) {
+            match self.current_rows(true, None) {
                 // The condition can be met while its controls still move.
                 Err(e) if e.code == "stale_browser_target" && retry_poll(end) => {}
                 rows => break rows?,
@@ -2864,6 +3078,7 @@ impl Grounding<'_> {
         let SemanticGuard { pin, selected, .. } = guard;
         // A committed input repaints its own control. A later dependent point
         // cannot claim that box, but a read-only step repaints nothing.
+        #[cfg(test)]
         let visual_effect = proposal
             .is_some()
             .then(|| selected.row.framed(self.binding))
@@ -2884,6 +3099,7 @@ impl Grounding<'_> {
         self.pending = Some(Pending {
             pin,
             proposal: proposal.map(str::to_owned),
+            #[cfg(test)]
             visual_effect,
             stimulus: None,
             semantic: Some(Transition {

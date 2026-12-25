@@ -440,8 +440,6 @@ _EPISODES = {
         "entry": ("ax_private_toggle", "ax_ack_without_effect", "byo_supplied_gui", "byo_ack_without_effect"),
         "freeze": ("fixture_sha256",),
     },
-    "connected-viewport": {"entry": ("live_v.py vnc connected", "live_v.py spice connected"),
-                           "freeze": ("fixture_sha256",)},
     "passive-paint": {"entry": ("simulated_passive_focus_and_paint", "occluded backing render"),
                       "freeze": ("fixture_sha256",)},
     "frame-readback": {"entry": "standpoint run", "profile": "Program",

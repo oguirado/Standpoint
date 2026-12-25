@@ -1,10 +1,10 @@
 # Why use Standpoint?
 
-Standpoint gives an AI assistant an MCP interface to real Linux applications. The assistant can discover installed programs and browsers, open owned sessions on private displays, observe them, and propose actions against the state it just observed. A separate MCP route can observe and submit guest input to a provisioned VNC or SPICE console.
+Standpoint gives an AI assistant an MCP interface to real Linux applications. The assistant can discover installed programs and browsers, open owned sessions on private displays, observe them, and propose actions against the state it just observed. Installed in another machine, it gives the assistant that machine over ssh.
 
-Use it when the task depends on application state. Installed runs have witnessed ASCII text insertion in gedit, field focus and text replacement in an owned Chrome session, and refusal of input based on a stale frame. The VNC or SPICE route binds input to a live guest frame and checks for a changed region, with installed guest effect proof still pending. [Truth map](../MAP.md#promises)
+Use it when the task depends on application state. Installed runs have witnessed ASCII text insertion in gedit, field focus and text replacement in an owned Chrome session, and refusal of input based on a stale frame. [Truth map](../MAP.md#promises)
 
-A provisioned guest can also run over headless serial. Standpoint discovers its prepared VM record, publishes a bounded `text_screen` and checks input against nonce-bound guest acknowledgements. Controlled fixtures cover native QEMU serial replay and poweroff and Firecracker admission and cleanup. Independent installed qualification remains open for native `x86_64` QEMU serial and Firecracker. [Prepared guest prerequisites](AGENT_INSTALL.md#open-a-prepared-vm-over-headless-serial)
+An assistant can have a computer of its own. Install Standpoint in a virtual machine or a spare computer, sign in there once and take a snapshot before a job. [Set up the machine](AGENT_INSTALL.md#a-computer-of-its-own-for-an-agent)
 
 ## What the assistant can check
 

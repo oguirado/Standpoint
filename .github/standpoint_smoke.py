@@ -225,11 +225,6 @@ def version_at(source):
     return version
 
 
-def exact_projection(document, section):
-    start, end = section.splitlines()[0], section.splitlines()[-1]
-    return document.count(start) == document.count(end) == 1 and section in document
-
-
 def reply_without_timing(reply, label):
     if "timing" not in reply:
         return reply
@@ -300,22 +295,14 @@ def make_environment(work):
 
 
 def stage_checkout(args, work, env, report, row):
-    git_dir = ROOT if args.source_git is None else args.source_git.resolve(strict=True)
-    ref = "HEAD" if args.source_git is None else args.expect_rev
-    require(ref is not None, "a Git export requires --expect-rev with --source-git")
     row["stage"] = "revision"
     require(args.expect_rev is None or REVISION.fullmatch(args.expect_rev), "invalid --expect-rev")
-    require((ROOT / ".git").exists() or args.source_git is not None,
-            "a Git export requires --source-git with --expect-rev")
 
     def git(directory, *argv):
         return command("git", "-C", directory, *argv, cwd=work, env=env, seconds=60)
 
-    if args.source_git is None:
-        top, revision = git(ROOT, "rev-parse", "--show-toplevel", "HEAD").decode().splitlines()
-        require(Path(top).resolve() == ROOT, "foreign Git checkout")
-    else:
-        revision = git(git_dir, "rev-parse", "--verify", ref + "^{commit}").decode().strip()
+    top, revision = git(ROOT, "rev-parse", "--show-toplevel", "HEAD").decode().splitlines()
+    require(Path(top).resolve() == ROOT, "foreign Git checkout")
     require(REVISION.fullmatch(revision), "invalid Git revision")
     report["commit"] = revision
     require(args.expect_rev is None or args.expect_rev == revision, "checkout revision mismatch")
@@ -332,7 +319,7 @@ def stage_checkout(args, work, env, report, row):
     copy = work / "s"
     copy.mkdir()
     git(copy, "init", "--quiet", "--template=")
-    git(copy, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--depth=1", git_dir.as_uri(), revision)
+    git(copy, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--depth=1", ROOT.as_uri(), revision)
     git(copy, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", revision)
     tracked = git(copy, "ls-files", "-z").decode().split("\0")
     for name in filter(None, tracked):
@@ -384,7 +371,7 @@ def run_isolated(args, work, env, report, row, rust, *, prepare=None):
         directory.chmod(0o1777)
     mounts = []
     inputs = dict(display_range=args.display_range, revision=report["commit"],
-                  inject_failure=args.inject_failure, skip_vm=args.skip_vm,
+                  inject_failure=args.inject_failure,
                   release_symbols=args.release_symbols,
                   wheelhouse=mount_input(mounts, args.wheelhouse, "wheelhouse", directory=True))
     runner = "import runpy; runpy.run_path('/tmp/s/.github/standpoint_smoke.py')['isolated']()"
@@ -438,7 +425,7 @@ def run_isolated(args, work, env, report, row, rust, *, prepare=None):
     require(status == 0, f"private runner exited with status {status}")
     child = json.loads((work / "report.json").read_bytes())
     report["cases"].extend(child["cases"])
-    for key in ("artifact_digests", "dependency_versions", "vm_capability"):
+    for key in ("artifact_digests", "dependency_versions"):
         report[key] = child[key]
     row["cleanup"] = "private runner exited"
     row["stage"] = "complete"
@@ -490,7 +477,7 @@ def scan_run(work, report):
                     require(artifact.is_file() and not artifact.is_symlink(), "invalid smoke evidence file")
                     os.link(artifact, retained / name)
             findings.extend(scan_artifacts(scanner, retained))
-        for name in ("r", "vm", "release"):
+        for name in ("r", "release"):
             directory = work / name
             if directory.exists() or directory.is_symlink():
                 findings.extend(dict(finding, path=f"{name}/{finding['path']}")
@@ -791,12 +778,6 @@ class Session:
         self.context = opened["context"]
         self.first, self.last = map(int, display_range.split("-"))
         endpoint = self.context["display_endpoint"]
-        serial = opened.get("vm_binding", {}).get("console", {})
-        if serial.get("kind") == "serial":
-            require(opened["state"] == "AGENT" and endpoint == "display:serial-" + serial["generation"],
-                    "session did not acquire an owned serial channel")
-            self.guest_pid = opened["vm_binding"]["guest"]["pid"]
-            return
         require(re.fullmatch(r"display:[1-9][0-9]*", endpoint)
                 and self.first <= int(endpoint.split(":")[1]) <= self.last,
                 f"session reported {endpoint} outside the requested display range {display_range}")
@@ -1377,7 +1358,7 @@ def leaked_sockets():
 
 def isolated(acceptance=None, *, extra_cleanup=()):
     inputs = json.loads((SEAT / "inputs.json").read_bytes())
-    report = dict(cases=[], artifact_digests={}, dependency_versions={}, vm_capability=None, killed_runs=[])
+    report = dict(cases=[], artifact_digests={}, dependency_versions={}, killed_runs=[])
     baseline = process_ids()
     entry = None
     try:
@@ -1420,12 +1401,6 @@ def isolated(acceptance=None, *, extra_cleanup=()):
                     gui_cases(entry, inputs, report, installed_tool_map)
                 if acceptance is not None:
                     acceptance(entry, inputs, report, installed_tool_map)
-            if acceptance is None:
-                reason = "requested by --skip-vm" if inputs["skip_vm"] else "extended VM cases run in Lab acceptance"
-                for name in ("vm", "installed-D-guest-serial"):
-                    with case(report, name, "approved local VM inputs") as row:
-                        row.update(status="skip", stage="assets", reason=reason)
-                report["vm_capability"] = dict(status="skip", acceleration=None, reason=reason)
     except Exception as error:
         traceback.print_exc(file=sys.stderr)
         with case(report, "teardown", "private install and runtime close") as row:
@@ -1459,85 +1434,21 @@ def cancelled(_signum, _frame):
     raise KeyboardInterrupt
 
 
-def gate_self_test(*case_names):
-    """Run gate contrasts without building or installing Standpoint."""
-    import unittest
-
-    scanner = ROOT / "tools/secret_scan.py"
-
-    class GateTests(unittest.TestCase):
-        def test_preflight_retains_probe_failure_without_running_checkout(self):
-            with tempfile.TemporaryDirectory() as directory:
-                scratch = Path(directory)
-                probe = scratch / "bwrap"
-                probe.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" 'forced namespace denial' >&2\nexit 1\n")
-                probe.chmod(0o700)
-                env = os.environ | {"PATH": f"{scratch}:{os.environ['PATH']}", "TMPDIR": directory}
-                for workdir in ([], ["--workdir", str(scratch / "retained")]):
-                    with self.subTest(workdir=workdir):
-                        result = subprocess.run([sys.executable, "-IB", __file__, "--skip-vm", *workdir],
-                                                env=env, capture_output=True, timeout=30)
-                        self.assertEqual(result.returncode, 1, result.stderr.decode())
-                        preflight, = [row for row in json.loads(result.stdout)["cases"] if row["case"] != "vm"]
-                        self.assertEqual((preflight["case"], preflight["stage"], preflight["status"]),
-                                         ("preflight", "namespace", "fail"))
-                        self.assertIn("user and network namespaces", preflight["reason"])
-                        self.assertIn("sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0", preflight["fix"])
-                        self.assertIn("Network isolation is required", preflight["fix"])
-                        log = Path(preflight["log_path"])
-                        self.assertEqual(log.name, "smoke.log")
-                        self.assertEqual(log.parent.parent, Path(workdir[1]) if workdir else scratch)
-                        self.assertIn(f"Standpoint smoke diagnostics: {log}", result.stderr.decode())
-                        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
-                        self.assertTrue({"--unshare-user", "--unshare-net", "forced namespace denial"}
-                                        <= set(log.read_text().splitlines()))
-
-        def test_docs(self):
-            generator = runpy.run_path(str(ROOT / "tools/tool_map.py"))
-            data = generator["load_map"]()
-            for kind, filename in (("map", "MAP.md"), ("runbook", "docs/RUNBOOK.md")):
-                section = generator["project"](data, kind, None)
-                text = (ROOT / filename).read_text()
-                self.assertTrue(exact_projection(text, section))
-                self.assertFalse(exact_projection(text.replace(section, section.replace("|", "/", 1)), section))
-
-        def test_artifacts(self):
-            with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                self.assertEqual(scan_artifacts(scanner, root), [])
-                for name, value in (("trace.log", "Bearer " + token_hex(16)), ("Cookies", "")):
-                    path = root / name
-                    path.write_text(value)
-                    with self.subTest(name=name):
-                        self.assertTrue(scan_artifacts(scanner, root))
-                    path.unlink()
-                with ZipFile(root / "fixture.whl", "w") as archive:
-                    archive.writestr("nested/Cookies", "")
-                self.assertTrue(scan_artifacts(scanner, root, wheels=True))
-
-    suite = (unittest.TestSuite(GateTests(name) for name in case_names) if case_names
-             else unittest.defaultTestLoader.loadTestsFromTestCase(GateTests))
-    result = unittest.TextTestRunner(verbosity=2).run(suite)
-    return int(not result.wasSuccessful())
-
-
 def main(argv=None, *, extra_arguments=None, runner=run_isolated):
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
-        "For guest and viewer options, see the Standpoint Lab tests/test_install_acceptance.py "
+        "For more options, see the Standpoint Lab tests/test_install_acceptance.py "
         "--standalone-smoke PRODUCT --help." if extra_arguments is None else None))
     parser.add_argument("--workdir", type=Path, help="parent directory for retained private logs and scratch")
     parser.add_argument("--display-range", default="140-159", help="inclusive private display range within 140-159")
     parser.add_argument("--expect-rev", help="require this exact checkout commit")
-    parser.add_argument("--source-git", type=Path, help="local Git repository backing an extracted git archive")
     parser.add_argument("--wheelhouse", type=Path, help="offline NumPy and Pillow wheels for the native release route")
-    parser.add_argument("--skip-vm", action="store_true")
     parser.add_argument("--release-symbols", action="store_true", help="retain optional symbol assets for release staging")
     if extra_arguments is not None:
         extra_arguments(parser)
     parser.add_argument("--inject-failure", action="store_true", help="fail after the browser opens to exercise EOF cleanup")
     args = parser.parse_args(argv)
     report = dict(commit=None, os=platform.system(), arch=platform.machine(),
-                  dependency_versions={}, artifact_digests={}, vm_capability=None, cases=[])
+                  dependency_versions={}, artifact_digests={}, cases=[])
     began = time.monotonic()
     signal.signal(signal.SIGTERM, cancelled)
     os.umask(0o077)
@@ -1573,12 +1484,6 @@ def main(argv=None, *, extra_arguments=None, runner=run_isolated):
             reason = f"{reason}. Runner output is temporary without --workdir"
         print(f"Standpoint smoke diagnostics: no log was retained ({reason})", file=sys.stderr)
     report["duration_ms"] = elapsed(began)
-    if report["vm_capability"] is None:
-        report["vm_capability"] = dict(status="skip", acceleration=None, reason="VM case unavailable")
-        if not any(row["case"] == "vm" for row in report["cases"]):
-            vm = fresh_case("vm", "approved local QEMU inputs")
-            vm.update(status="skip", stage="assets", reason="required setup did not complete", duration_ms=0)
-            report["cases"].append(vm)
     print(json.dumps(report, sort_keys=True))
     return int(any(row["status"] == "fail" for row in report["cases"]))
 

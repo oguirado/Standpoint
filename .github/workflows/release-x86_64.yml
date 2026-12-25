@@ -89,7 +89,7 @@ jobs:
           raw="${RUNNER_TEMP}/standpoint-smoke-private"
           mkdir -m 700 "$raw"
           /usr/bin/python3 -IB .github/standpoint_smoke.py \
-            --expect-rev "$REVISION" --wheelhouse "${RUNNER_TEMP}/standpoint-wheelhouse" --skip-vm --release-symbols \
+            --expect-rev "$REVISION" --wheelhouse "${RUNNER_TEMP}/standpoint-wheelhouse" --release-symbols \
             --workdir "$raw" > "$raw/summary.json" 2> "$raw/smoke.log"
 
       - name: Redact and scan failed smoke diagnostics

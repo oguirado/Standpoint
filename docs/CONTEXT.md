@@ -2,7 +2,7 @@
 
 Start with [README](../README.md) for entry points, [AGENTS](../AGENTS.md) for development, the [truth map](../MAP.md) for owners and evidence, and the [Runbook](RUNBOOK.md) for operations. The [installation guide](AGENT_INSTALL.md) works from Product alone. Read [Why](WHY.md) for fit and [CHANGELOG](../CHANGELOG.md) for revision differences.
 
-For `standpoint_run`, use live `result.run` for the schema, route budgets, Browser proof matrix, serial eligibility and remedies. The map locates public Run, reviewed native templates and private hover, consent and timing records. MAP37 traces witnessed Browser close notifications (FX29), retained Program accessibility samples (FX127) and moved Rust tests (RL1). Lab's `LAB_MAP.md` links runners and tests to their owners. Lab's `docs/LOG.md` indexes the REL37 extracted-wheel handshake and the pinned Lab revision. Earlier release evidence also lives in Lab's `CHANGELOG_HISTORY.md` (RL2). [Bounded runs over MCP](../MAP.md#bounded-runs-over-mcp) · [Public route ownership](../MAP.md#promises)
+For `standpoint_run`, use live `result.run` for the schema, route budgets, Browser proof matrix and remedies. The map locates public Run, reviewed native templates and private hover, consent and timing records. MAP37 traces witnessed Browser close notifications (FX29), retained Program accessibility samples (FX127) and moved Rust tests (RL1). Lab's `LAB_MAP.md` links runners and tests to their owners. Lab's `docs/LOG.md` indexes the REL37 extracted-wheel handshake and the pinned Lab revision. Earlier release evidence also lives in Lab's `CHANGELOG_HISTORY.md` (RL2). [Bounded runs over MCP](../MAP.md#bounded-runs-over-mcp) · [Public route ownership](../MAP.md#promises)
 
 ## Context budget
 

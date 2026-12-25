@@ -18,7 +18,8 @@ pub mod skills;
 // MCP counts written steps. Native ordinals also include generated field focus.
 pub const PUBLIC_STEPS: usize = 64;
 pub const MAX_STEPS: usize = PUBLIC_STEPS * 2;
-pub const MAX_REQUEST_BYTES: usize = MAX_STEPS * 512;
+/// Room for a few of the longest texts, whose quotes and line breaks take two bytes in JSON.
+pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_RECEIPT_BYTES: usize = 1024;
 pub const MAX_REPLY_BYTES: usize = MAX_STEPS * MAX_RECEIPT_BYTES + 1024;
 // Admission includes target setup and the scaled Run completion reserves.
@@ -278,7 +279,6 @@ pub enum Route {
     Atspi,
     Cdp,
     Visual,
-    Serial,
 }
 
 #[derive(Debug, Serialize)]
@@ -380,6 +380,7 @@ pub enum Locator {
     Relation {
         relation: Relation,
     },
+    /// Named in older contracts. No screen has it, so the step is refused by its path.
     Session {},
 }
 
@@ -424,7 +425,7 @@ impl Locator {
                     "invalid_anchor",
                 )
             }
-            Self::Session {} => Ok(()),
+            Self::Session {} => Err(Fault::refuse("unsupported_target")),
         }
     }
 }
@@ -435,13 +436,26 @@ pub enum Action {
     Click {},
     ClickAt {},
     RightClick {},
+    DoubleClick {},
+    /// It starts at the target.
+    Drag {
+        to: Point,
+    },
     Type {
         text: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         replace: bool,
+        /// Through the clipboard whatever its length. Only a step by picture takes it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        paste: bool,
     },
     Key {
         keysym: String,
+    },
+    /// The same key several times, in a picture.
+    Keys {
+        keysym: String,
+        count: u8,
     },
     Scroll {
         #[serde(default)]
@@ -451,6 +465,8 @@ pub enum Action {
     },
     /// It starts at the target.
     Hold(Hold),
+    /// It leaves the pointer where it is. The server writes it for a short hold without a place.
+    HoldHere(Hold),
     Wait {},
     Assert {},
 }
@@ -462,6 +478,7 @@ pub enum Expect {
     Region {
         r#box: Rect,
     },
+    /// The same for a step whose caller did not say where.
     InferredRegion {
         r#box: Rect,
     },
@@ -737,20 +754,29 @@ impl Step {
         self.independent = self.independent.filter(|flag| *flag);
         match &self.action {
             Action::Type { text, .. } => {
-                require(text.len() <= 1024, "text_too_large")?;
-                require(
-                    valid_text(text, true)
-                        || matches!(self.expect, Some(Expect::Region { .. }))
-                            && crate::action::valid_visual_text(text),
-                    "invalid_text",
-                )
+                require(text.len() <= crate::action::TEXT_BYTES, "text_too_large")?;
+                require(crate::action::valid_visual_text(text), "invalid_text")
             }
             Action::Key { keysym } => crate::action::chord(keysym).map(drop),
+            Action::Keys { keysym, count } => {
+                require((1..=100).contains(count), "invalid_key_count")?;
+                let (keys, _) = crate::action::chord(keysym)?;
+                require(
+                    crate::action::caret_chord(&keys, true),
+                    "unsupported_key_count",
+                )
+            }
             Action::Scroll { dx, dy } => {
                 let distance = u32::from(dx.unsigned_abs()) + u32::from(dy.unsigned_abs());
                 require((1..=16).contains(&distance), "invalid_scroll_delta")
             }
-            Action::Hold(hold) => hold.check(),
+            // At a place a hold can be a rest of the pointer alone.
+            Action::Hold(hold) if hold.still() => {
+                let time = |ms: u16| (1..=2000).contains(&ms) && ms <= hold.ms;
+                let ended = hold.by.and_then(|by| by.ms).is_none_or(time);
+                require(time(hold.ms) && ended, "invalid_hold")
+            }
+            Action::Hold(hold) | Action::HoldHere(hold) => hold.check(),
             _ => Ok(()),
         }
     }
@@ -786,11 +812,24 @@ impl Step {
                 &format!("{}×{} frame", frame.width, frame.height),
             )
         };
+        let misplaced = || {
+            Fault::wire(
+                "unsupported_target",
+                &format!("/steps/{index}/target"),
+                match frame.route {
+                    Route::Atspi | Route::Cdp => "id | relation | point | match",
+                    Route::Visual => "point | match",
+                },
+            )
+        };
+        if matches!(target, Locator::Session {}) {
+            return Err(misplaced());
+        }
         let positioned = matches!(target, Locator::Point { .. });
         target
             .check(frame, index, self.timeout_ms)
             .map_err(|error| if positioned { out("target") } else { error })?;
-        if let Action::Hold(hold) = &self.action
+        if let Action::Hold(hold) | Action::HoldHere(hold) = &self.action
             && hold
                 .path
                 .iter()
@@ -798,32 +837,21 @@ impl Step {
         {
             return Err(out("action/path"));
         }
+        if let Action::Drag { to } = &self.action
+            && (to.x >= frame.width || to.y >= frame.height)
+        {
+            return Err(out("action/to"));
+        }
         if let Expect::Region { r#box: area } | Expect::InferredRegion { r#box: area } = expect {
             area.check(frame)
                 .map_err(|error| if positioned { out("expect/box") } else { error })?;
         }
         // The server selects the semantic lane. A point or template selects
-        // visual input on a graphical surface, never on a serial console.
+        // visual input.
         let route = match (target, frame.route) {
-            (Locator::Session {}, Route::Serial) => Route::Serial,
-            (Locator::Point { .. } | Locator::Match { .. }, route) if route != Route::Serial => {
-                Route::Visual
-            }
-            (
-                Locator::Id { .. } | Locator::Relation { .. },
-                route @ (Route::Atspi | Route::Cdp),
-            ) => route,
-            _ => {
-                return Err(Fault::wire(
-                    "unsupported_target",
-                    &format!("/steps/{index}/target"),
-                    match frame.route {
-                        Route::Atspi | Route::Cdp => "id | relation | point | match",
-                        Route::Visual => "point | match",
-                        Route::Serial => "session",
-                    },
-                ));
-            }
+            (Locator::Point { .. } | Locator::Match { .. }, _) => Route::Visual,
+            (_, route @ (Route::Atspi | Route::Cdp)) => route,
+            (_, Route::Visual) => return Err(misplaced()),
         };
         // Name the field to correct with the kinds that can prove this target.
         // `delivery` proves nothing, so it is never offered as a correction.
@@ -833,7 +861,11 @@ impl Step {
             Fault::wire("unsupported_expectation", &path, kinds)
         };
         require(
-            !matches!(self.action, Action::Type { replace: true, .. }) || route == Route::Cdp,
+            match self.action {
+                Action::Type { paste: true, .. } => route == Route::Visual,
+                Action::Type { replace: true, .. } => route == Route::Cdp,
+                _ => true,
+            },
             "unsupported_target",
         )?;
         let proofs = match (route, &self.action) {
@@ -841,22 +873,26 @@ impl Step {
                 Route::Visual,
                 Action::ClickAt {}
                 | Action::RightClick {}
+                | Action::DoubleClick {}
+                | Action::Drag { .. }
                 | Action::Scroll { .. }
                 | Action::Hold(..)
+                | Action::HoldHere(..)
                 | Action::Type { .. }
-                | Action::Key { .. },
+                | Action::Key { .. }
+                | Action::Keys { .. },
             ) => "region",
-            (Route::Atspi | Route::Cdp | Route::Serial, Action::Type { .. }) => "value",
+            (Route::Atspi | Route::Cdp, Action::Type { .. }) => "value",
             (Route::Cdp, Action::Click {} | Action::Key { .. }) => "state | document",
-            (Route::Atspi, Action::Click {} | Action::Key { .. })
-            | (Route::Serial, Action::Key { .. }) => "state",
+            (Route::Atspi, Action::Click {} | Action::Key { .. }) => "state",
             _ => {
                 return Err(unsupported(
                     "action",
                     match route {
-                        Route::Visual => "click_at | right_click | scroll | type | key | hold",
+                        Route::Visual => {
+                            "click_at | right_click | double_click | drag | scroll | type | key | keys | hold"
+                        }
                         Route::Atspi | Route::Cdp => "click | type | key",
-                        Route::Serial => "type | key",
                     },
                 ));
             }
@@ -865,12 +901,7 @@ impl Step {
             Expect::State {} => "state",
             Expect::Region { .. } => "region",
             Expect::InferredRegion { .. }
-                if route == Route::Visual
-                    && self.independent.is_none()
-                    && matches!(target, Locator::Point { .. })
-                    && matches!(self.action, Action::Type { .. } | Action::Key { .. })
-                    && self.precondition.is_none()
-                    && self.wait_until.is_none() =>
+                if route == Route::Visual && matches!(target, Locator::Point { .. }) =>
             {
                 "region"
             }
@@ -902,7 +933,7 @@ impl Step {
             .get(&route)
             .map(|&minimum| {
                 let held = match &self.action {
-                    Action::Hold(hold) => u32::from(hold.ms),
+                    Action::Hold(hold) | Action::HoldHere(hold) => u32::from(hold.ms),
                     _ => 0,
                 };
                 let minimum = if route == Route::Cdp
@@ -1138,11 +1169,6 @@ pub fn admit(
     };
     let frame = live.ok_or_else(|| Fault::refuse("invalid_context"))?;
     require(plan.context == frame.context, "invalid_context")?;
-    // The serial console has a separate writer without GUI predecessor admission.
-    require(
-        plan.chain.is_none() || frame.route != Route::Serial,
-        "unsupported",
-    )?;
     require(
         plan.evidence_policy == frame.capabilities.evidence_policy,
         "invalid_policy",
@@ -1228,7 +1254,8 @@ pub enum Custody {
 
 /// Page-wait evidence occupies the original match slot in the journal and
 /// projects as separate receipt fields. Failed waits can carry a sample.
-#[derive(Debug, Serialize, Deserialize)]
+/// So does what a step by picture left on the screen.
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WaitEvidence {
     #[serde(
@@ -1249,6 +1276,13 @@ pub struct WaitEvidence {
         skip_serializing_if = "Option::is_none"
     )]
     pub page_busy: Option<bool>,
+    /// Where the screen is different since the input, largest first.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub changed: Option<Vec<Rect>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1302,11 +1336,25 @@ impl Receipt {
 
     /// A proved step can advance. A requested delivery can advance after
     /// its own verified condition or into the explicitly wait-only suffix.
+    /// A step by picture can advance when the screen answered, and a key when it did not.
     pub fn goes_on(&self) -> bool {
         self.proved()
             || self.status == StepStatus::Unproved
-                && self.delivered()
-                && (self.wait_outcome.as_deref() == Some("verified") || self.reason == "wait_only")
+                && (self.answered()
+                    || self.delivered()
+                        && (self.wait_outcome.as_deref() == Some("verified")
+                            || self.reason == "wait_only"))
+    }
+
+    pub(crate) fn changed(&self) -> Option<&Vec<Rect>> {
+        self.matched.as_ref()?.changed.as_ref()
+    }
+
+    pub(crate) fn answered(&self) -> bool {
+        matches!(
+            self.native_outcome.as_deref(),
+            Some("answered" | "unchanged")
+        )
     }
 
     pub(crate) fn delivered(&self) -> bool {
@@ -1340,6 +1388,9 @@ impl Receipt {
                     .value
                     .as_ref()
                     .is_none_or(|value| value.chars().count() <= 80)
+                && self
+                    .changed()
+                    .is_none_or(|boxes| (1..=3).contains(&boxes.len()) && self.ack == Some(true))
                 && matches!(
                     self.popup_closed.as_deref(),
                     None | Some("select" | "suggestion")
@@ -1598,81 +1649,5 @@ impl Reply {
     pub fn encode(&self, claim: &Claim) -> Result<Vec<u8>> {
         self.check(claim)?;
         encode(self, MAX_REPLY_BYTES, "reply_too_large")
-    }
-}
-
-/// A Lab operator issues this opaque value locally. Nothing on the Run wire
-/// can deserialize it. Review::qualification commits the review nonce, signer,
-/// skill ID, whole template (including schema and typed slot bounds), scope
-/// and signed evidence. A newly opened review cannot inherit this grant.
-#[cfg(test)]
-pub(crate) mod standing {
-    use super::*;
-    use skills::{Review, Scope};
-    use std::time::{Duration, Instant};
-
-    pub(crate) struct Consent {
-        pub id: String,
-        pub limit: u32,
-        pub expires: Instant,
-        pub qualification: String,
-        audience: String,
-    }
-
-    fn audience(issuer: &str, binding: &str, identity: &str) -> Result<String> {
-        require(valid_id(identity), "consent_scope")?;
-        Ok(digest(&serde_json::to_vec(&(issuer, binding, identity))?))
-    }
-
-    impl Consent {
-        pub fn issue(
-            issuer: &str,
-            binding: &str,
-            identity: &str,
-            review: &Review,
-            scope: &Scope,
-            limit: u32,
-            ttl: Duration,
-        ) -> Result<Self> {
-            require(limit > 0 && !ttl.is_zero(), "consent_bounds")?;
-            let audience = audience(issuer, binding, identity)?;
-            let qualification = review.qualification(scope)?;
-            let issued = Instant::now();
-            let expires = issued
-                .checked_add(ttl)
-                .ok_or_else(|| Fault::refuse("consent_bounds"))?;
-            let id = digest(&serde_json::to_vec(&(
-                "standpoint.lab.consent/v1",
-                crate::token()?,
-                &audience,
-                &qualification,
-                scope,
-                limit,
-                ttl,
-                crate::action::mono_ns(),
-            ))?);
-            Ok(Self {
-                id,
-                limit,
-                expires,
-                qualification,
-                audience,
-            })
-        }
-
-        pub fn authenticate(&self, issuer: &str, binding: &str, identity: &str) -> Result<()> {
-            require(
-                self.audience == audience(issuer, binding, identity)?,
-                "consent_scope",
-            )
-        }
-
-        pub fn check(&self, review: &Review, scope: &Scope) -> Result<()> {
-            require(
-                review.qualification(scope)? == self.qualification,
-                "consent_qualification",
-            )?;
-            require(Instant::now() < self.expires, "consent_expired")
-        }
     }
 }

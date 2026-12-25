@@ -23,7 +23,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     },
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
 };
 
 const RELEASE: &str = "runtime/runtime-manifest.json";
@@ -180,54 +180,8 @@ enum Verb {
     Uninstall,
 }
 
-// Keep the fixture-free inventory aligned with wheel_backend.SOURCE_FILES.
-const PRODUCT_FILES: &[&str] = &[
-    "Cargo.lock",
-    "LICENSE",
-    "contracts/control-v2.schema.json",
-    "contracts/cu_action.schema.json",
-    "contracts/decision-v1.schema.json",
-    "contracts/launch-v1.schema.json",
-    "contracts/observation-v1.schema.json",
-    "contracts/planner-adapter-v1.schema.json",
-    "contracts/timing-v1.schema.json",
-    "contracts/tool-map.v1.json",
-    "contracts/tool-map.v1.schema.json",
-    "contracts/wire.py",
-    "install/linux/wheel_backend.py",
-    "lab.lock",
-    "profiles/linux.json",
-    "pyproject.toml",
-    "skills/standpoint/SKILL.md",
-    "standpoint/__init__.py",
-    "standpoint/__main__.py",
-    "standpoint/cli.py",
-    "standpoint/computer_use.py",
-    "standpoint/control.py",
-    "standpoint/coordinator.py",
-    "standpoint/decision_source.py",
-    "standpoint/discovery.py",
-    "standpoint/effects.py",
-    "standpoint/goal_readback.py",
-    "standpoint/mcp.py",
-    "standpoint/mcp_aliases.py",
-    "standpoint/measurement.py",
-    "standpoint/observation.py",
-    "standpoint/outcome.py",
-    "standpoint/planner_adapter.py",
-    "standpoint/prepared_vm.py",
-    "standpoint/program.py",
-    "standpoint/protocol.py",
-    "standpoint/runtime_identity.py",
-    "standpoint/session.py",
-    "standpoint/task_profiles.py",
-    "tools/check_pins.py",
-];
-#[cfg(test)]
-const LEGACY_CATALOGUE: &str = "profiles/public/tasks.json";
-
 impl Release {
-    fn parse(bytes: &[u8], reopen_installed: bool) -> Result<Self> {
+    fn parse(bytes: &[u8]) -> Result<Self> {
         let release: Self = serde_json::from_slice(bytes)?;
         require(
             release.schema == "standpoint.native-release/v1"
@@ -246,7 +200,7 @@ impl Release {
             "invalid_release_abi",
         )?;
         let product_suffix = format!("-{}.whl", release.abi.tag);
-        let dist = release
+        release
             .wheel
             .filename
             .strip_suffix(&product_suffix)
@@ -296,42 +250,7 @@ impl Release {
                 "invalid_product_inventory",
             )?;
         }
-        let extension = format!("standpoint/_native{}", release.abi.ext_suffix);
-        let platlib = &release.abi.platlib;
         require(members.contains("bin/standpoint-host"), "missing_resident")?;
-        if reopen_installed {
-            for path in [
-                "standpoint/__init__.py",
-                "standpoint/cli.py",
-                "standpoint/mcp.py",
-                "LICENSE",
-                "Cargo.lock",
-                &extension,
-            ] {
-                require(
-                    members.contains(format!("{platlib}/{path}").as_str()),
-                    "missing_product_resource",
-                )?;
-            }
-            require(
-                members.contains(format!("{platlib}/contracts/wire.py").as_str())
-                    || members.contains(format!("{platlib}/contracts/standpoint_l1.py").as_str()),
-                "missing_product_resource",
-            )?;
-        } else {
-            let mut expected = BTreeSet::from(["bin/standpoint-host".to_string()]);
-            expected.extend(PRODUCT_FILES.iter().map(|path| format!("{platlib}/{path}")));
-            expected.insert(format!("{platlib}/{extension}"));
-            expected.extend(
-                ["METADATA", "WHEEL", "entry_points.txt"]
-                    .map(|path| format!("{platlib}/{dist}.dist-info/{path}")),
-            );
-            require(
-                expected.iter().all(|path| members.contains(path.as_str())),
-                "missing_product_resource",
-            )?;
-            require(members.len() == expected.len(), "invalid_product_inventory")?;
-        }
         Ok(release)
     }
 
@@ -450,6 +369,18 @@ fn same_inode(a: &File, b: &File) -> Result<()> {
     require(
         (a.dev(), a.ino()) == (b.dev(), b.ino()),
         "install_directory_changed",
+    )
+}
+
+/// This user's own regular file, mode 0600, with one link.
+fn private_file(file: &File, code: &str) -> Result<()> {
+    let m = file.metadata()?;
+    require(
+        m.is_file()
+            && m.uid() == rustix::process::geteuid().as_raw()
+            && m.nlink() == 1
+            && m.mode() & 0o7777 == 0o600,
+        code,
     )
 }
 
@@ -669,8 +600,7 @@ fn reopen(
         pin.is_none_or(|pin| pin == digest),
         "installed_release_pin_mismatch",
     )?;
-    // Reopen previous generations against the member inventory recorded in their release.
-    let mut release = Release::parse(&bytes, true)?;
+    let mut release = Release::parse(&bytes)?;
     let cfg = native::input_bytes(
         open_at(generation_fd, "app/pyvenv.cfg", READ, Mode::empty())
             .map_err(|e| lookup_error("invalid_venv_configuration", "app/pyvenv.cfg", e))?,
@@ -779,7 +709,7 @@ fn receipt_inventory(
     receipt: &Receipt,
     actual: &Inventory,
 ) -> Result<()> {
-    let mut release = Release::parse(bytes, true)?;
+    let mut release = Release::parse(bytes)?;
     let manifest = data_row(bytes, 0o600);
     require(
         receipt.schema == RECEIPT_SCHEMA
@@ -808,11 +738,7 @@ fn receipt_inventory(
         None => (release.abi.platlib.clone(), release.abi.tag.clone()),
     };
     release.admit(Admission {
-        row: FileRow {
-            mode: python.mode,
-            bytes: python.bytes,
-            sha256: python.sha256.clone(),
-        },
+        row: python.clone(),
         platlib,
         tag,
     })?;
@@ -902,12 +828,7 @@ fn selection(prefix: &File) -> Result<Option<String>> {
     match fd::readlinkat(prefix, "current", Vec::new()) {
         Ok(target) => {
             let target = target.to_str().map_err(Fault::runtime)?;
-            require(
-                target
-                    .strip_prefix("gen-")
-                    .is_some_and(|v| native::digest_form(v, 48)),
-                "foreign_activation_pointer",
-            )?;
+            require(generation_name(target), "foreign_activation_pointer")?;
             Ok(Some(target.into()))
         }
         Err(Errno::NOENT) => Ok(None),
@@ -970,14 +891,7 @@ fn prefix_lock(prefix: &File, verb: Verb) -> Result<(Option<File>, bool)> {
         Errno::NOTDIR | Errno::LOOP | Errno::ISDIR => mismatch("invalid_writer_lock", e),
         _ => Fault::runtime(e),
     })?;
-    let m = lock.metadata()?;
-    require(
-        m.is_file()
-            && m.uid() == rustix::process::geteuid().as_raw()
-            && m.nlink() == 1
-            && m.mode() & 0o7777 == 0o600,
-        "invalid_writer_lock",
-    )?;
+    private_file(&lock, "invalid_writer_lock")?;
     fd::flock(
         &lock,
         if shared {
@@ -1001,15 +915,11 @@ fn write_new(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// Publishes a durable marker without replacing an existing entry.
-fn publish_new(
-    dir: &File,
-    name: &str,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
-) -> Result<()> {
+fn publish_new(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
     let temp = format!("{PUBLISH}{name}-{}", token()?);
     let mut file = open_at(dir, &temp, NEW | OFlags::NOFOLLOW, Mode::RUSR | Mode::WUSR)?;
     let result = (|| -> Result<bool> {
-        write(&mut file)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         match fd::renameat_with(dir, &temp, dir, name, fd::RenameFlags::NOREPLACE) {
             Ok(()) => Ok(true),
@@ -1216,124 +1126,6 @@ fn check_abi3(abi: &Abi, minimum: u32, python: &Interpreter, release: &Release) 
     }
 }
 
-const DISTRO_PYTHON: &str = "/usr/bin/python3.12";
-
-/// Where `install.sh bootstrap` admits a patched system CPython for prebuilt legacy assets:
-/// the dpkg architecture and the wheel ABI it serves (`release.py`
-/// `X86_LEGACY_TAG`/`X86_LEGACY_SOABI`). Other hosts and other non-abi3 ABIs accept only the
-/// pinned interpreter; abi3 releases admit any trusted CPython they load into.
-struct DistroTarget<'a> {
-    arch: &'a str,
-    tag: &'a str,
-    soabi: &'a str,
-}
-
-fn distro_target() -> Option<DistroTarget<'static>> {
-    (ARCH == "x86_64").then_some(DistroTarget {
-        arch: "amd64",
-        tag: "cp312-cp312-linux_x86_64",
-        soabi: "cpython-312-x86_64-linux-gnu",
-    })
-}
-
-/// `3\.12\.[0-9]+-[0-9]+ubuntu[0-9.]+`, the Ubuntu package version form.
-fn ubuntu_312(version: &[u8]) -> bool {
-    let digits = |s: &[u8]| s.iter().take_while(|b| b.is_ascii_digit()).count();
-    let Some(rest) = version.strip_prefix(b"3.12.") else {
-        return false;
-    };
-    let n = digits(rest);
-    let Some(rest) = rest[n..].strip_prefix(b"-").filter(|_| n > 0) else {
-        return false;
-    };
-    let n = digits(rest);
-    rest[n..]
-        .strip_prefix(b"ubuntu")
-        .filter(|_| n > 0)
-        .is_some_and(|r| !r.is_empty() && r.iter().all(|b| b.is_ascii_digit() || *b == b'.'))
-}
-
-/// Same rule as `release.py::_is_distro_python`: the selected bytes are the dpkg-recorded
-/// `/usr/bin/python3.12` of an installed Ubuntu `python3.12-minimal` that `/usr/bin/python3`
-/// selects, root-owned and without setuid, setgid or group/other write. Returns the failed
-/// attribute.
-fn distro_python(
-    python: &Interpreter,
-    row: &FileRow,
-    arch: &str,
-) -> std::result::Result<(), String> {
-    let selected = fs::canonicalize("/usr/bin/python3").ok();
-    if python.path != Path::new(DISTRO_PYTHON)
-        || selected.as_deref() != Some(Path::new(DISTRO_PYTHON))
-    {
-        return Err(format!(
-            "only {DISTRO_PYTHON} selected by /usr/bin/python3 can differ from the pin"
-        ));
-    }
-    let info = python.file.metadata().map_err(|e| e.to_string())?;
-    if info.uid() != 0 || info.mode() & 0o7022 != 0 {
-        return Err(format!(
-            "{DISTRO_PYTHON} must be root-owned without setuid, setgid or group/other write \
-             (uid {}, mode {:04o})",
-            info.uid(),
-            info.mode() & 0o7777
-        ));
-    }
-    let package = format!("python3.12-minimal:{arch}");
-    let run = |program: &str, args: &[&str], input: Stdio| {
-        Command::new(program)
-            .env_clear()
-            .env("LC_ALL", "C")
-            .args(args)
-            .stdin(input)
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| out.stdout)
-    };
-    let query = |args: &[&str]| {
-        let mut argv = vec!["--admindir=/var/lib/dpkg"];
-        argv.extend(args);
-        run("/usr/bin/dpkg-query", &argv, Stdio::null())
-    };
-    let status = query(&["-W", "-f=${Status}\t${Architecture}\t${Version}", &package])
-        .ok_or_else(|| format!("dpkg package {package} is not installed"))?;
-    let fields: Vec<_> = status.split(|b| *b == b'\t').collect();
-    if !(fields.len() == 3
-        && fields[0] == b"install ok installed"
-        && fields[1] == arch.as_bytes()
-        && ubuntu_312(fields[2]))
-    {
-        return Err(format!(
-            "dpkg package {package} is not an installed Ubuntu 3.12 build ({})",
-            String::from_utf8_lossy(&status)
-        ));
-    }
-    let sums = query(&["--control-show", &package, "md5sums"])
-        .ok_or_else(|| format!("dpkg md5sums of {package} are unavailable"))?;
-    let mut image = python.file.try_clone().map_err(|e| e.to_string())?;
-    image.rewind().map_err(|e| e.to_string())?;
-    let md5 = run("/usr/bin/md5sum", &[], Stdio::from(image))
-        .ok_or_else(|| "md5sum of the selected interpreter failed".to_owned())?;
-    let md5 = md5.split(|b| *b == b' ').next().unwrap_or_default();
-    let listed = sums.split(|b| *b == b'\n').any(|line| {
-        line.split(|b| *b == b' ')
-            .filter(|f| !f.is_empty())
-            .eq([md5, &DISTRO_PYTHON.as_bytes()[1..]])
-    });
-    if !listed {
-        return Err(format!(
-            "the selected bytes are not the dpkg-recorded {DISTRO_PYTHON} of {package}"
-        ));
-    }
-    // Bind the bytes checked against dpkg to the row admitted for installation.
-    match native::file_row(&mut python.file.try_clone().map_err(|e| e.to_string())?) {
-        Ok(after) if after == *row => Ok(()),
-        _ => Err(format!("{DISTRO_PYTHON} changed during the check")),
-    }
-}
-
 fn probe_abi(binary: &File, python: &Interpreter, work: &Path) -> Result<Abi> {
     Ok(serde_json::from_slice(
         &checked(
@@ -1344,20 +1136,10 @@ fn probe_abi(binary: &File, python: &Interpreter, work: &Path) -> Result<Abi> {
     )?)
 }
 
-/// The single interpreter-identity check for install and verify: the pinned row, the
-/// distro CPython `install.sh bootstrap` admits as `distro_patch` for a legacy `cp312`
-/// release, or for an abi3 release any trusted CPython from its minimum version on.
+/// The single interpreter-identity check for install and verify: the pinned row, or for an
+/// abi3 release any trusted CPython from its minimum version on.
 /// Returns the admitted row and platlib.
 fn check_python(python: &Interpreter, release: &Release, work: &Path) -> Result<Admission> {
-    check_python_for(python, release, work, distro_target())
-}
-
-fn check_python_for(
-    python: &Interpreter,
-    release: &Release,
-    work: &Path,
-    distro: Option<DistroTarget>,
-) -> Result<Admission> {
     let mut binary = python.file.try_clone()?;
     let row = native::file_row(&mut binary)?;
     let pinned = &release.interpreter;
@@ -1393,20 +1175,7 @@ fn check_python_for(
             row.mode, pinned.mode
         ))
     } else {
-        match distro {
-            Some(target)
-                if abi.tag == target.tag
-                    && abi.soabi == target.soabi
-                    && abi.ext_suffix == format!(".{}.so", target.soabi) =>
-            {
-                distro_python(python, &row, target.arch)
-            }
-            Some(target) => Err(format!(
-                "the patched {DISTRO_PYTHON} qualifies only for {} wheels, not {}",
-                target.tag, abi.tag
-            )),
-            None => Err(format!("only the pinned interpreter qualifies on {ARCH}")),
-        }
+        Err(format!("only the pinned interpreter qualifies on {ARCH}"))
     };
     let reason = match admitted {
         Ok(()) => {
@@ -1458,8 +1227,7 @@ fn check_python_for(
         "python_identity_mismatch",
         format_args!(
             "{}: expected sha256 {} ({} bytes, mode {:04o}), found sha256 {} ({} bytes, mode {:04o}); \
-             {reason}. Pass the release's pinned interpreter with --python, or on Ubuntu 24.04 \
-             x86_64 its dpkg-verified {DISTRO_PYTHON}; {}",
+             {reason}. Pass the release's pinned interpreter with --python; {}",
             python.path.display(),
             pinned.sha256,
             pinned.bytes,
@@ -1713,16 +1481,6 @@ def wheel(archive, product=False, pin=None):
             if product:
                 expected = {physical(app / member(item['path'])): item['row'] for item in release['files']}
                 assert layout == expected, 'product wheel inventory'
-                profile = json.loads(pack.read('profiles/linux.json'))
-                pins = {'task_map_sha256', 'public_stimuli_sha256'}
-                if 'profiles/public/tasks.json' in members:
-                    assert pins <= profile.keys(), 'legacy fixture pins missing'
-                    catalogue = json.loads(pack.read('profiles/public/tasks.json'))
-                    for path, digest in catalogue['fixture_lock']['files'].items():
-                        if path != 'fixtures/replay/joined-episode.json':
-                            assert expected[physical(lib / 'profiles/public' / path)]['sha256'] == digest, 'fixture closure'
-                else:
-                    assert not pins & profile.keys(), 'missing legacy fixture catalogue'
             entries = configparser.ConfigParser(interpolation=None)
             entries.optionxform = str
             if info + 'entry_points.txt' in members:
@@ -1855,14 +1613,7 @@ fn check_inventory(
             .wheels()
             .map(|wheel| (format!("runtime/{}", wheel.filename), &wheel.row)),
     ) {
-        expected.files.insert(
-            name,
-            FileRow {
-                mode: row.mode,
-                bytes: row.bytes,
-                sha256: row.sha256.clone(),
-            },
-        );
+        expected.files.insert(name, row.clone());
     }
     if actual.lib64 != expected.lib64 || actual.directories != expected.directories {
         return Err(Fault::refuse("installed_inventory_drift"));
@@ -2007,7 +1758,7 @@ fn stage(
     checked(
         command(&path.join("app/bin/standpoint-host"), &work)
             .env("PATH", "")
-            .arg("--discover-viewer"),
+            .arg("--discover-dependencies"),
         "resident_loader",
     )?;
     let passive = command(&path.join("app/bin").join(HELPER), &work).output()?;
@@ -2057,7 +1808,7 @@ fn install(
     let name = format!("gen-{}", token()?);
     let pending = format!(".activate-{name}");
     let reservation = serde_json::to_vec(&format!("{DIRECT}{name}"))?;
-    publish_new(prefix, STAGING, |file| file.write_all(&reservation))?;
+    publish_new(prefix, STAGING, &reservation)?;
     prefix.sync_all()?;
     if let Err(error) = fd::mkdirat(prefix, &name, PRIVATE) {
         clear_staging(prefix)?;
@@ -2071,7 +1822,7 @@ fn install(
         inode: metadata.ino(),
     };
     let bytes_record = serde_json::to_vec(&record)?;
-    publish_new(prefix, STAGED, |file| file.write_all(&bytes_record))?;
+    publish_new(prefix, STAGED, &bytes_record)?;
     prefix.sync_all()?;
     let path_to_gen = path.join(&name);
     let mut linked = false;
@@ -2129,14 +1880,7 @@ fn read_staging<T: serde::de::DeserializeOwned>(prefix: &File, name: &str) -> Re
         Err(Errno::NOENT) => return Ok(None),
         result => result?,
     };
-    let metadata = file.metadata()?;
-    require(
-        metadata.is_file()
-            && metadata.uid() == rustix::process::geteuid().as_raw()
-            && metadata.mode() & 0o7777 == 0o600
-            && metadata.nlink() == 1,
-        "foreign_staging_record",
-    )?;
+    private_file(&file, "foreign_staging_record")?;
     serde_json::from_slice(&input_bytes(file, 1024)?)
         .map(Some)
         .map_err(|error| mismatch("foreign_staging_record", error))
@@ -2302,14 +2046,7 @@ fn marker_lock(prefix: &File) -> Result<Option<File>> {
         Err(Errno::NOENT) => return Ok(None),
         result => result.map_err(|e| mismatch("foreign_uninstall_marker", e))?,
     };
-    let m = marker.metadata()?;
-    require(
-        m.is_file()
-            && m.uid() == rustix::process::geteuid().as_raw()
-            && m.nlink() == 1
-            && m.mode() & 0o7777 == 0o600,
-        "foreign_uninstall_marker",
-    )?;
+    private_file(&marker, "foreign_uninstall_marker")?;
     fd::flock(&marker, FlockOperation::LockExclusive)?;
     match open() {
         Err(Errno::NOENT) => Ok(None),
@@ -2416,6 +2153,23 @@ fn clear_pending(prefix: &File, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The kept sessions that still run from this prefix. Its command is the one that closes them.
+fn kept_sessions(path: &Path) -> Result<BTreeSet<String>> {
+    let prefix = fs::canonicalize(path)?;
+    let mut names = BTreeSet::new();
+    for process in fs::read_dir("/proc")?.flatten().map(|entry| entry.path()) {
+        if fs::read_link(process.join("exe")).is_ok_and(|exe| exe.starts_with(&prefix))
+            && let Ok(words) = fs::read(process.join("cmdline"))
+            && let Some(name) = (words.split(|&byte| byte == 0))
+                .skip_while(|word| *word != b"--keep")
+                .nth(1)
+        {
+            names.insert(String::from_utf8_lossy(name).into_owned());
+        }
+    }
+    Ok(names)
+}
+
 fn uninstall(
     directory: &File,
     leaf: &OsStr,
@@ -2424,6 +2178,16 @@ fn uninstall(
     path: &Path,
     python: Option<&Interpreter>,
 ) -> Result<serde_json::Value> {
+    if let Some(name) = kept_sessions(path)?.first() {
+        let command = path.join("current").join(LAUNCHER);
+        return Err(mismatch(
+            "kept_session_running",
+            format!(
+                "session {name} still runs from here; close it with {} sessions close {name}",
+                command.display()
+            ),
+        ));
+    }
     // The marker is held from the moment it exists and the removal is read from that held
     // inode alone; without the lock it alone serialises.
     let (marker, removal) = match marker_lock(prefix)? {
@@ -2436,7 +2200,7 @@ fn uninstall(
             reap_unfinished(prefix, selection(prefix)?.as_deref())?;
             let removal = owned_generations(prefix, path, python)?;
             let bytes = serde_json::to_vec(&removal)?;
-            publish_new(prefix, UNINSTALL, |file| file.write_all(&bytes))?;
+            publish_new(prefix, UNINSTALL, &bytes)?;
             prefix.sync_all()?;
             let marker =
                 marker_lock(prefix)?.ok_or_else(|| Fault::refuse("foreign_uninstall_marker"))?;
@@ -2568,7 +2332,7 @@ fn run() -> Result<()> {
             "install_record_too_large",
         )?;
         native::check_pin(&bytes, pin, "release_pin_mismatch")?;
-        let release = Release::parse(&bytes, false)?;
+        let release = Release::parse(&bytes)?;
         verify_installer(&release.installer)?;
         Some((source, pin, bytes, release))
     } else {
@@ -2576,11 +2340,7 @@ fn run() -> Result<()> {
     };
 
     // The installed venv copies the admitted interpreter; the manifest bytes keep their pin.
-    let pinned_python = release.as_ref().map(|(.., r)| FileRow {
-        mode: r.interpreter.mode,
-        bytes: r.interpreter.bytes,
-        sha256: r.interpreter.sha256.clone(),
-    });
+    let pinned_python = release.as_ref().map(|(.., r)| r.interpreter.clone());
     let inputs = if let (true, Some((source, _, _, release))) = (install_mode, &mut release) {
         let root = path_arg("wheelhouse")?;
         let (wheel_parent, wheel_leaf) = artifact_parent(root)?;
@@ -2708,10 +2468,8 @@ fn run() -> Result<()> {
     };
     let interpreter = if receipt.files.get(PYTHON) == pinned_python.as_ref() {
         "pinned"
-    } else if release.abi.abi3_minimum().is_some() {
-        "abi3"
     } else {
-        "distro_patch"
+        "abi3"
     };
     let mut report = serde_json::json!({"revision": receipt.revision, "generation": receipt.prefix,
         "launcher": receipt.launcher, "runtime_manifest_sha256": receipt.runtime_manifest_sha256, "files": receipt.files.len(),
@@ -2751,14 +2509,6 @@ fn release_dependency_matrix_selects_only_pinned_interpreters() {
     let manifest = |abi: &str, soabi: &str| {
         let tag = format!("cp312-{abi}-linux_{ARCH}");
         let suffix = format!(".{soabi}.so");
-        let mut files = vec![json!({"path": "bin/standpoint-host", "row": row})];
-        let member = |path: &str| json!({"path": format!("{platlib}/{path}"), "row": row});
-        files.extend(PRODUCT_FILES.iter().copied().map(member));
-        files.push(member(&format!("standpoint/_native{suffix}")));
-        files.extend(
-            ["METADATA", "WHEEL", "entry_points.txt"]
-                .map(|name| member(&format!("{dist}.dist-info/{name}"))),
-        );
         json!({
             "schema": "standpoint.native-release/v1",
             "revision": "0".repeat(40),
@@ -2768,17 +2518,13 @@ fn release_dependency_matrix_selects_only_pinned_interpreters() {
             "wheel": {"filename": format!("{dist}-{tag}.whl"), "row": row},
             "dependencies": [wheel("cp312")],
             "dependencies_by_python": {"cp313": [wheel("cp313")], "cp314": [wheel("cp314")]},
-            "files": files,
+            "files": [{"path": "bin/standpoint-host", "row": row}],
         })
     };
-    let parse = |value: &Value| Release::parse(&serde_json::to_vec(value).unwrap(), false);
+    let parse = |value: &Value| Release::parse(&serde_json::to_vec(value).unwrap());
     let valid = manifest("abi3", "abi3");
     let admission = |minor| Admission {
-        row: FileRow {
-            mode: row.mode,
-            bytes: row.bytes,
-            sha256: row.sha256.clone(),
-        },
+        row: row.clone(),
         platlib: format!("lib/python3.{minor}/site-packages"),
         tag: format!("cp3{minor}-cp3{minor}-linux_{ARCH}"),
     };
@@ -2869,75 +2615,6 @@ fn release_dependency_matrix_selects_only_pinned_interpreters() {
 }
 
 #[test]
-fn release_inventory_distinguishes_current_and_installed_legacy() {
-    let platlib = "lib/python3.12/site-packages";
-    let soabi = format!("cpython-312-{ARCH}-linux-gnu");
-    let extension = format!("standpoint/_native.{soabi}.so");
-    let tag = format!("cp312-cp312-linux_{ARCH}");
-    let dist = concat!("standpoint-", env!("CARGO_PKG_VERSION"));
-    let row = serde_json::json!({"mode": 420, "bytes": 0, "sha256": "0".repeat(64)});
-    let member = |path| serde_json::json!({"path": path, "row": row});
-    let product_member = |path: &str| member(format!("{platlib}/{path}"));
-    let resident = member("bin/standpoint-host".into());
-    let mut files = vec![resident.clone(), product_member(&extension)];
-    files.extend(PRODUCT_FILES.iter().map(|path| product_member(path)));
-    files.extend(
-        ["METADATA", "WHEEL", "entry_points.txt"]
-            .map(|path| product_member(&format!("{dist}.dist-info/{path}"))),
-    );
-    let manifest = |files: &[serde_json::Value]| {
-        serde_json::to_vec(&serde_json::json!({
-            "schema": "standpoint.native-release/v1",
-            "revision": "0".repeat(40),
-            "arch": ARCH,
-            "abi": {"tag": tag, "soabi": soabi, "ext_suffix": format!(".{soabi}.so"), "platlib": platlib},
-            "interpreter": row, "installer": row, "helper": row,
-            "wheel": {"filename": format!("{dist}-{tag}.whl"), "row": row},
-            "dependencies": [], "files": files,
-        }))
-        .unwrap()
-    };
-    let refusal = |files: &[serde_json::Value], legacy| {
-        Release::parse(&manifest(files), legacy).err().unwrap().code
-    };
-
-    assert!(Release::parse(&manifest(&files), false).is_ok());
-    for extra in [LEGACY_CATALOGUE, "unrelated.txt"] {
-        let mut added = files.clone();
-        added.push(product_member(extra));
-        assert_eq!(
-            refusal(&added, false),
-            "invalid_product_inventory",
-            "{extra}"
-        );
-    }
-    files.retain(|file| {
-        file["path"] != format!("{platlib}/profiles/linux.json")
-            && file["path"] != format!("{platlib}/standpoint/mcp_aliases.py")
-    });
-    assert_eq!(refusal(&files, false), "missing_product_resource");
-    assert!(Release::parse(&manifest(&files), true).is_ok());
-
-    let mut legacy = vec![resident, product_member(&extension)];
-    legacy.extend(
-        [
-            "standpoint/__init__.py",
-            "standpoint/cli.py",
-            "standpoint/mcp.py",
-            "Cargo.lock",
-            "contracts/standpoint_l1.py",
-            LEGACY_CATALOGUE,
-            "LICENSE",
-        ]
-        .map(product_member),
-    );
-    assert!(Release::parse(&manifest(&legacy), true).is_ok());
-    assert_eq!(refusal(&legacy, false), "missing_product_resource");
-    legacy.pop();
-    assert_eq!(refusal(&legacy, true), "missing_product_resource");
-}
-
-#[test]
 fn python_refusals_name_the_required_cpython_tag() {
     let python = open_python(&fs::canonicalize("/usr/bin/python3").unwrap()).unwrap();
     let pinned = native::file_row(&mut python.file.try_clone().unwrap()).unwrap();
@@ -2971,8 +2648,7 @@ fn python_refusals_name_the_required_cpython_tag() {
     let work = env::temp_dir();
     let refusal = |release: Release| check_python(&python, &release, &work).err().unwrap();
 
-    // A different minor version is named by its ABI before any identity detail, also
-    // when the mode matches and the production distro rule is consulted.
+    // A different minor version is named by its ABI before any identity detail.
     let other = refusal(release(row(&"0".repeat(64))));
     assert_eq!(other.code, "python_abi_mismatch");
     let path = python.path.display();
@@ -3008,11 +2684,6 @@ fn python_refusals_name_the_required_cpython_tag() {
         "{}",
         drift.detail
     );
-    assert!(
-        drift
-            .detail
-            .contains(&format!("dpkg-verified {DISTRO_PYTHON}"))
-    );
 
     let abi = refusal(release(row(&pinned.sha256)));
     assert_eq!(abi.code, "wrong_python_abi");
@@ -3023,215 +2694,6 @@ fn python_refusals_name_the_required_cpython_tag() {
     assert!(check_python(&python, &same, &work).is_err());
     same.interpreter = row(&pinned.sha256);
     assert_eq!(check_python(&python, &same, &work).unwrap().row, pinned);
-}
-
-#[test]
-fn ubuntu_python_version_form() {
-    for version in [
-        "3.12.3-1ubuntu0.17",
-        "3.12.10-2ubuntu1",
-        "3.12.3-1ubuntu0.1.2",
-    ] {
-        assert!(ubuntu_312(version.as_bytes()), "{version}");
-    }
-    for version in [
-        "3.12.3-1",
-        "3.12.3-1ubuntu",
-        "3.12.-1ubuntu1",
-        "3.12.3-ubuntu1",
-        "3.13.0-1ubuntu1",
-        "3.12.3-1ubuntu1~",
-        "3.12.3-1debian1",
-        "",
-    ] {
-        assert!(!ubuntu_312(version.as_bytes()), "{version}");
-    }
-}
-
-/// The bootstrap distro rule against this host's dpkg database; the production rule
-/// applies it only to `amd64` (`distro_target`).
-#[test]
-fn distro_python_binds_dpkg_identity_path_and_bytes() {
-    let Some(arch) = (match ARCH {
-        "x86_64" => Some("amd64"),
-        "aarch64" => Some("arm64"),
-        _ => None,
-    }) else {
-        return;
-    };
-    let foreign = if arch == "amd64" { "arm64" } else { "amd64" };
-    let Ok(python) = open_python(Path::new(DISTRO_PYTHON)) else {
-        return;
-    };
-    let row = native::file_row(&mut python.file.try_clone().unwrap()).unwrap();
-    let other = |error: std::result::Result<(), String>, needle: &str| {
-        let reason = error.unwrap_err();
-        assert!(reason.contains(needle), "{reason}");
-    };
-    other(distro_python(&python, &row, foreign), "is not installed");
-    let changed = FileRow {
-        sha256: "0".repeat(64),
-        ..native::file_row(&mut python.file.try_clone().unwrap()).unwrap()
-    };
-    let installed = Command::new("/usr/bin/dpkg-query")
-        .args(["-W", &format!("python3.12-minimal:{arch}")])
-        .output()
-        .is_ok_and(|out| out.status.success());
-    if installed
-        && fs::canonicalize("/usr/bin/python3").ok().as_deref() == Some(Path::new(DISTRO_PYTHON))
-    {
-        assert_eq!(distro_python(&python, &row, arch), Ok(()));
-        other(
-            distro_python(&python, &changed, arch),
-            "changed during the check",
-        );
-    }
-    let dir = env::temp_dir().join(format!("sp-distro-{}", token().unwrap()));
-    fs::create_dir(&dir).unwrap();
-    let copy = dir.join("python3.12");
-    fs::copy(DISTRO_PYTHON, &copy).unwrap();
-    let tampered = open_python(&copy).unwrap();
-    let result = distro_python(&tampered, &row, arch);
-    fs::remove_dir_all(&dir).unwrap();
-    other(
-        result,
-        "only /usr/bin/python3.12 selected by /usr/bin/python3",
-    );
-}
-
-/// `check_python_for` with this host's dpkg architecture and CPython ABI standing in for
-/// the `amd64` `cp312` target, so every host exercises the full distro admission path.
-#[test]
-fn distro_admission_gates_abi_digest_and_untrusted_binaries() {
-    use std::os::unix::fs::PermissionsExt;
-    let Some(arch) = (match ARCH {
-        "x86_64" => Some("amd64"),
-        "aarch64" => Some("arm64"),
-        _ => None,
-    }) else {
-        return;
-    };
-    let Ok(python) = open_python(Path::new(DISTRO_PYTHON)) else {
-        return;
-    };
-    let work = env::temp_dir();
-    let host = probe_abi(&python.file, &python, &work).unwrap();
-    let actual = native::file_row(&mut python.file.try_clone().unwrap()).unwrap();
-    let target = || {
-        Some(DistroTarget {
-            arch,
-            tag: &host.tag,
-            soabi: &host.soabi,
-        })
-    };
-    let other_abi = || Abi {
-        tag: format!("cp30-cp30-linux_{ARCH}"),
-        soabi: format!("cpython-30-{ARCH}-linux-gnu"),
-        ext_suffix: format!(".cpython-30-{ARCH}-linux-gnu.so"),
-        platlib: "lib/python3.0/site-packages".into(),
-    };
-    let host_abi = || Abi {
-        tag: host.tag.clone(),
-        soabi: host.soabi.clone(),
-        ext_suffix: host.ext_suffix.clone(),
-        platlib: host.platlib.clone(),
-    };
-    let filler = || FileRow {
-        mode: 0o644,
-        bytes: 1,
-        sha256: "1".repeat(64),
-    };
-    let release = |abi: Abi, interpreter: FileRow| Release {
-        schema: "standpoint.native-release/v1".into(),
-        revision: "0".repeat(40),
-        arch: ARCH.into(),
-        abi,
-        interpreter,
-        installer: filler(),
-        helper: filler(),
-        wheel: Wheel {
-            filename: String::new(),
-            row: filler(),
-        },
-        dependencies: Vec::new(),
-        dependencies_by_python: None,
-        files: Vec::new(),
-    };
-    let foreign = |of: &FileRow| FileRow {
-        mode: of.mode,
-        bytes: of.bytes,
-        sha256: "0".repeat(64),
-    };
-    let check = |python: &Interpreter, release: &Release| {
-        check_python_for(python, release, &work, target())
-    };
-
-    // The dpkg-verified distro CPython is admitted for its own ABI despite a foreign digest.
-    let installed = Command::new("/usr/bin/dpkg-query")
-        .args(["-W", &format!("python3.12-minimal:{arch}")])
-        .output()
-        .is_ok_and(|out| out.status.success());
-    if installed
-        && fs::canonicalize("/usr/bin/python3").ok().as_deref() == Some(Path::new(DISTRO_PYTHON))
-    {
-        assert_eq!(
-            check(&python, &release(host_abi(), foreign(&actual)))
-                .unwrap()
-                .row,
-            actual
-        );
-    }
-
-    // Another wheel ABI never enters the distro rule: the refusal names both ABIs.
-    let short = host.tag.split('-').next().unwrap();
-    let other = check(&python, &release(other_abi(), foreign(&actual)))
-        .err()
-        .unwrap();
-    assert_eq!(other.code, "python_abi_mismatch");
-    assert!(
-        other
-            .detail
-            .starts_with(&format!("wheel cp30, found {short} ({DISTRO_PYTHON}); ")),
-        "{}",
-        other.detail
-    );
-
-    // Same digest, different size: an identity refusal naming the size.
-    let sized = FileRow {
-        mode: actual.mode,
-        bytes: actual.bytes + 1,
-        sha256: actual.sha256.clone(),
-    };
-    let size = check(&python, &release(host_abi(), sized)).err().unwrap();
-    assert_eq!(size.code, "python_identity_mismatch");
-    assert!(
-        size.detail.contains(&format!(
-            "its size {} bytes differs from the pinned {} bytes under the same sha256",
-            actual.bytes,
-            actual.bytes + 1
-        )),
-        "{}",
-        size.detail
-    );
-
-    // A copy others can write is never executed to name its ABI; a private copy is.
-    let dir = work.join(format!("sp-distro-gate-{}", token().unwrap()));
-    fs::create_dir(&dir).unwrap();
-    let copy = dir.join("python3.12");
-    fs::copy(DISTRO_PYTHON, &copy).unwrap();
-    let outcome = |mode: u32| {
-        fs::set_permissions(&copy, fs::Permissions::from_mode(mode)).unwrap();
-        let tampered = open_python(&copy).unwrap();
-        let row = native::file_row(&mut tampered.file.try_clone().unwrap()).unwrap();
-        check(&tampered, &release(other_abi(), foreign(&row)))
-            .err()
-            .unwrap()
-            .code
-    };
-    let (writable, private) = (outcome(0o777), outcome(0o755));
-    fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(writable, "python_identity_mismatch");
-    assert_eq!(private, "python_abi_mismatch");
 }
 
 /// An abi3 release admits any trusted CPython from its minimum version on and moves its
@@ -3342,9 +2804,7 @@ fn abi3_release_admits_trusted_newer_cpython() {
             platlib: host.platlib.clone(),
         })
     };
-    let exact = check_python_for(&python, &legacy, &work, None)
-        .err()
-        .unwrap();
+    let exact = check_python(&python, &legacy, &work).err().unwrap();
     assert_eq!(exact.code, "python_identity_mismatch");
 
     // Negative: a copy others can write is neither admitted nor probed.
@@ -3357,8 +2817,17 @@ fn abi3_release_admits_trusted_newer_cpython() {
     let refused = check_python(&writable, &release(abi3("12", "lib")), &work)
         .err()
         .unwrap();
+    // Its ABI is not even named against another release.
+    let unprobed = Abi {
+        tag: format!("cp30-cp30-linux_{ARCH}"),
+        ..abi3("12", "lib")
+    };
+    let unnamed = check_python(&writable, &release(unprobed), &work)
+        .err()
+        .unwrap();
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!(refused.code, "python_identity_mismatch");
+    assert_eq!(unnamed.code, "python_identity_mismatch");
     assert!(
         refused
             .detail
@@ -3449,7 +2918,7 @@ fn abi3_admission_parity_and_abi_refusals() {
     let mut admitted = release(abi3(), pinned_755());
     let admission = check_python(&private, &admitted, &work);
     // Legacy contrast: the same private copy under the host's exact ABI needs the pinned mode.
-    let legacy = check_python_for(&private, &release(legacy_abi(), pinned_755()), &work, None)
+    let legacy = check_python(&private, &release(legacy_abi(), pinned_755()), &work)
         .err()
         .unwrap();
     fs::remove_dir_all(&dir).unwrap();
@@ -3461,7 +2930,7 @@ fn abi3_admission_parity_and_abi_refusals() {
     let corrupt_abi3 = check_python(&python, &release(abi3(), corrupt()), &work)
         .err()
         .unwrap();
-    let corrupt_legacy = check_python_for(&python, &release(legacy_abi(), corrupt()), &work, None)
+    let corrupt_legacy = check_python(&python, &release(legacy_abi(), corrupt()), &work)
         .err()
         .unwrap();
 

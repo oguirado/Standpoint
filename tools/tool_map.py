@@ -5,7 +5,6 @@ source-only tool never opens a Standpoint session or writes generated docs.
 """
 
 import argparse
-import ast
 from contextlib import closing, ExitStack
 from functools import partial
 from hashlib import sha256
@@ -13,6 +12,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import re
+from runpy import run_path
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -21,7 +21,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 MAP = ROOT / "contracts/tool-map.v1.json"
 SCHEMA = ROOT / "contracts/tool-map.v1.schema.json"
-PROFILES = {"D": "D", "P": "P", "P-viewer": "P", "R": "R", "R-program": "R", "E": "E"}
+PROFILES = {"D": "D", "P": "P", "P-viewer": "P", "R": "R", "R-program": "R"}
 SELECTORS = PROFILES.keys() | {"CLI"}
 VARIANT_FIELDS = (
     "profiles", "schema_refs", "handler", "guards", "prerequisites", "consent", "live_offers",
@@ -31,21 +31,11 @@ VARIANT_FIELDS = (
 OPTIONAL_VARIANT_FIELDS = {"description", "input_sha256", "branches", "normalized_actions"}
 REQUIRED_VARIANT_FIELDS = set(VARIANT_FIELDS) - OPTIONAL_VARIANT_FIELDS
 OVERRIDABLE_FIELDS = {"cost", "grant_spent", "lifecycle", "limits"}
-PROJECTIONS = ("tools", "capabilities", "map", "runbook", "run-schema")
+PROJECTIONS = ("map", "runbook", "run-schema")
 PROJECTION_DOCS = {"map": "MAP.md", "runbook": "docs/RUNBOOK.md"}
 FILE_REFERENCE = re.compile(r"(?P<path>[\w./-]+\.[\w-]+)(?P<location>:[^\s]*)?")
 FILE_SUFFIXES = {".py", ".rs", ".md", ".json", ".sh", ".yml", ".lock", ".toml"}
 SYMBOL_REFERENCE = re.compile(r"::(?P<symbol>[A-Za-z_]\w*(?:(?:\.|::)[A-Za-z_]\w*)*)")
-RUST_NON_CODE = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|r(?P<hashes>#+)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""",
-    re.DOTALL,
-)
-RUST_ITEM = re.compile(
-    r"^(?P<indent> *)(?:pub(?:\([^)]*\))? +)?"
-    r"(?:mod +(?P<module>\w+) *\{|impl(?:<[^\n>]*>)? +(?:[^\n{}]+? +for +)?(?P<owner>\w+)[^\n{}]*\{|"
-    r"(?:(?:async|unsafe) +)*(?:fn|struct|enum|trait|type|const|static|mod) +(?P<name>\w+))",
-    re.MULTILINE,
-)
 
 
 def unique_fields(pairs):
@@ -252,14 +242,10 @@ def schema_reference(ref, parents=()):
     visit(node)
 
 
-def validate_form(data, form, *, allow_legacy_evidence=False):
+def validate_form(data, form):
     from jsonschema import Draft202012Validator
 
     schema = read_json(SCHEMA)
-    if form == "Expanded" and allow_legacy_evidence:
-        # Archived expanded maps predate the public "absent" value.
-        evidence = schema["$defs"]["Proof"]["properties"]["evidence"]
-        evidence["oneOf"].append({"const": "ausente".upper()})
     Draft202012Validator.check_schema(schema)
     del schema["oneOf"]
     schema["$ref"] = f"#/$defs/{form}"
@@ -267,9 +253,9 @@ def validate_form(data, form, *, allow_legacy_evidence=False):
         raise ValueError(f"{error.json_path}: {error.message}")
 
 
-def validate_map(data, *, allow_legacy_evidence=True):
-    """Validate an expanded map, including stored maps with legacy evidence."""
-    validate_form(data, "Expanded", allow_legacy_evidence=allow_legacy_evidence)
+def validate_map(data):
+    """Validate an expanded map."""
+    validate_form(data, "Expanded")
     names = {op: op for op in data["operations"]}
     refs = set()
     active = set()
@@ -330,7 +316,7 @@ def validate_map(data, *, allow_legacy_evidence=True):
 
 
 def native_inventory(action, authority):
-    """Read the action normalizer, gesture enum and guest/visual route selectors."""
+    """Read the action normalizer, gesture enum and visual route selector."""
     def capture(pattern, source, label):
         match = re.search(pattern, source, re.MULTILINE | re.DOTALL)
         if match is None:
@@ -346,17 +332,13 @@ def native_inventory(action, authority):
     visual = capture(r'^(?:pub(?:\([^)]*\))?\s+)?enum Gesture\s*\{(.*?)^\}', authority, "gesture enum")
     direct = capture(r'^fn visual_gesture\b.*?\bmatch a\.kind\.as_str\(\)\s*\{(.*?)\n    \}\)',
                      authority, "visual route")
-    guest = capture(r'let guest\s*=\s*matches!\(\s*p\.decision\.action\.kind\.as_str\(\),\s*(.*?)\);',
-                    authority, "guest route")
     kinds = arms(normalized)
     visual_names = set(re.findall(r'^\s+([A-Z]\w*)\s*(?:\(|\{|,)', visual, re.MULTILINE))
-    guest_names = set(re.findall(r'"([\w-]+)"', guest)) | {kind for kind in kinds if kind.startswith("guest_")}
     direct_names = arms(direct)
-    if not all((kinds, visual_names, guest_names, direct_names)):
+    if not all((kinds, visual_names, direct_names)):
         raise ValueError("empty native capability inventory")
     return ({f"action:{name}" for name in kinds} | {f"visual:{name}" for name in visual_names}
-            | {f"visual_route:{name}" for name in direct_names}
-            | {f"guest:{name}" for name in guest_names})
+            | {f"visual_route:{name}" for name in direct_names})
 
 
 def qualified(handler):
@@ -379,7 +361,7 @@ def run_capability_fixture():
     return {
         "request": "standpoint.run.req/v1", "reply": "standpoint.run.reply/v1",
         "evidence_policy": "v1", "min_room_ms": {"atspi": 100, "cdp": 4000, "visual": 100},
-        "max_request_bytes": bounds * 1024, "max_reply_bytes": (2 * bounds + 1) * 1024,
+        "max_request_bytes": 4 * bounds * 1024, "max_reply_bytes": (2 * bounds + 1) * 1024,
         "max_receipt_bytes": 1024, "max_steps": bounds,
         "cdp_steps": {
             "unoffered": "unsupported_capability", "select": "unsupported_capability",
@@ -401,21 +383,17 @@ def runtime_surface():
     from standpoint import cli, computer_use, control, mcp, protocol, session
     from standpoint.coordinator import TransportCoordinator
 
-    def snapshot(server, registry=None):
+    def snapshot(server, registry):
         tools = advertised(server, mcp)
-        if registry is None:
-            dispatch = qualified(server.dispatch_mcp)
-            return tools, {tool["name"]: dispatch for tool in tools}, {}
         handlers = {op: qualified(handler) for op, handler in server.dispatcher.handlers.items()}
         registered = {tool["name"]: registry.mcp_operation(tool["name"]) for tool in tools}
         return tools, handlers, registered
 
     with TemporaryDirectory(prefix="standpoint-tool-map-") as directory, ExitStack() as stack:
         state = Path(directory)
-        coordinator = TransportCoordinator(state, allocate=None, vm_actor=cli._PreparedVmActor,
-                                           vm_registry=cli.PreparedVmRegistry)
+        coordinator = TransportCoordinator(state, allocate=None)
         stack.callback(coordinator.shutdown)
-        cli._vm_control_contract(coordinator)
+        cli._browser_listing_contract(coordinator)
         # Assert the real registry's negotiated branch independently of an installed resident.
         revision = "a" * 40
         witness = dict(build_revision=revision, tool_map_sha256=sha256(load_map_bytes()).hexdigest(),
@@ -447,15 +425,6 @@ def runtime_surface():
                   patch.object(computer_use, "EditorRecording", return_value=SimpleNamespace(sha="fixture"))):
                 with closing(control.ResidentControl(subdir)) as lane:
                     profiles[name] = snapshot(lane, lane.dispatcher.registry)
-
-        class EndpointClient:
-            def endpoint(self, _host, _request):
-                return '{"live":{"session":"fixture","run":"fixture"}}'
-
-        # EndpointControl imports HostError even when the status is supplied by the fixture.
-        if "standpoint._native" not in sys.modules:
-            stack.enter_context(patch.dict(sys.modules, {"standpoint._native": SimpleNamespace(HostError=RuntimeError)}))
-        profiles["E"] = snapshot(mcp.EndpointControl(EndpointClient(), "fixture", {}))
 
     parser = cli._parser()
     commands = next(action.choices for action in parser._actions if action.dest == "command")
@@ -550,7 +519,7 @@ def check_surface(data, surface):
         for name, (op, variant) in expected.items():
             if handlers.get(op) != variant["handler"]:
                 errors.append(f"{selector}: handler drift for {op}: expected {variant['handler']}")
-            if selector != "E" and registered.get(name) != op:
+            if registered.get(name) != op:
                 errors.append(f"{selector}: registry binding drift for {name}")
             tool = live.get(name)
             if tool is None:
@@ -589,43 +558,16 @@ def check_native(data, action, authority):
 
 
 def check(data, surface=None):
-    validate_map(data, allow_legacy_evidence=False)
+    validate_map(data)
     if surface is None:
         surface = runtime_surface()
     return check_surface(data, surface) + check_native(data, (ROOT / "src/action.rs").read_text(),
                                                        (ROOT / "src/authority.rs").read_text())
 
 
-def tools_projection(data, surface):
-    result = {}
-    for selector, (tools, _, _) in surface[0].items():
-        schemas = {tool["name"]: tool["inputSchema"] for tool in tools}
-        result[selector] = {"tools": [
-            {"name": name, "description": variant["description"], "inputSchema": schemas[name]}
-            for _, row, variant in projected_variants(data, selector) if (name := row["mcp_name"])
-        ]}
-    return result
-
-
 def project(data, kind, surface):
     if kind == "run-schema":
         return run_schema_projection()
-    if kind == "tools":
-        return json.dumps(tools_projection(data, surface), indent=2, ensure_ascii=False)
-    if kind == "capabilities":
-        profiles = {}
-        for selector in PROFILES:
-            variants = list(projected_variants(data, selector))
-            profiles[selector] = {
-                "profile": PROFILES[selector],
-                "tools": [row["mcp_name"] for _, row, _ in variants],
-                "lanes": sorted({a["lane"] for _, row, _ in variants for a in row.get("actions", ())
-                                 if a["status"] == "active" and selector in a["profiles"]}),
-                "async_sessions": selector == "D",
-            }
-        *_, discovery = surface
-        profiles["D"].update(discovery)
-        return json.dumps(profiles, indent=2)
     run = data["operations"]["standpoint.run"]
     if kind == "map":
         lines = ["<!-- BEGIN TOOL MAP INVENTORY -->",
@@ -682,37 +624,9 @@ def check_projections(data, surface, documents):
     return errors
 
 
-def python_symbols(body, prefix=""):
-    for node in body:
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            yield prefix + node.name
-            if isinstance(node, ast.ClassDef):
-                yield from python_symbols(node.body, prefix + node.name + ".")
-        elif isinstance(node, ast.Assign):
-            yield from (prefix + target.id for target in node.targets if isinstance(target, ast.Name))
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            yield prefix + node.target.id
-
-
-def rust_symbols(source):
-    # Keep line starts while masking comments and literals. Scope named items by rustfmt indentation.
-    code = RUST_NON_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
-    scopes = []
-    for item in RUST_ITEM.finditer(code):
-        indent = len(item["indent"])
-        while scopes and indent <= scopes[-1][0]:
-            scopes.pop()
-        if indent != (scopes[-1][0] + 4 if scopes else 0):
-            continue
-        name = item["module"] or item["owner"] or item["name"]
-        if not item["owner"]:
-            yield "::".join([scope for _, scope in scopes] + [name])
-        if item["module"] or item["owner"]:
-            scopes.append((indent, name))
-
-
 def check_coordinates(document):
     errors, contents, symbols = [], {}, {}
+    index_symbols = run_path(str(Path(__file__).with_name("code_map.py")))["index_symbols"]
     for row, text in enumerate(document.decode("utf-8").splitlines(), 1):
         for label in re.findall(r"`([^`]+)`", text):
             reference = FILE_REFERENCE.fullmatch(label)
@@ -740,12 +654,7 @@ def check_coordinates(document):
                 errors.append(f"MAP.md:{row}: missing line for {label}")
             if symbol:
                 if source not in symbols:
-                    if path.suffix == ".py":
-                        symbols[source] = set(python_symbols(ast.parse(contents[source], filename=path).body))
-                    elif path.suffix == ".rs":
-                        symbols[source] = set(rust_symbols(contents[source]))
-                    else:
-                        symbols[source] = set()
+                    symbols[source] = index_symbols(str(path), contents[source])
                 if symbol["symbol"] not in symbols[source]:
                     errors.append(f"MAP.md:{row}: missing symbol for {label}")
     return errors

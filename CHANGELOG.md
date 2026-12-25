@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.0.48 — 2026-12-25
+
+### What you will notice
+
+- **Long plans run to the end.** A plan waits for the screen to hold still and goes on when it answered, wherever that was. In 0.0.47 a harmless change next to a step stopped it. In the same job in the Godot editor, done by the same strong model, 38 of 42 plans of two or more steps ran whole instead of 1 of 13, and it needed 91 calls instead of 179. It found and repaired six faults of a web shop in 7.8 minutes instead of 14.2. In 60 jobs of a small open model 269 of 312 plans of one round sent all their steps; with 0.0.47 it was 15 of 91 in two rounds. It solved about as many jobs as before in a quarter less time ([Tests](#tests)).
+- **Four screens for one agent.** With `standpoint mcp --batch` one call moves several screens. One conversation with Claude Opus 5.6 tested 278 small web pages an hour on four screens instead of 102 one after the other, found every fault both times, invented none and used 8 % of the tokens. [How to](docs/BOARD_AGENT.md)
+- **A third of the reading by picture.** An agent that works by the picture gets much shorter answers. In the same 19 jobs in Visual Studio Code a small model (Claude Haiku 5.5) got 2,534 letters a reply instead of 7,534, and a job cost it 0.08 dollars instead of 0.27. It solved 19 instead of 18. An answer with the names of the controls is as long as before.
+- **Sessions that stay.** Open a page or a program with a name and `keep`, and it goes on when the connection breaks or the client restarts. `standpoint sessions` lists them. The next connection takes them up again. [How to](docs/RUNBOOK.md#keep-a-session-across-connections)
+- **Any text.** Up to 64 KiB in one step, in pages and in programs, with accents, tabs, line breaks and characters that have no key: 180 of 180 texts arrived byte for byte in Visual Studio Code, gedit, a terminal, LibreOffice Writer and Chrome.
+- **A script instead of many calls.** `standpoint script` runs ordinary Python that opens pages and programs, presses, types, waits and saves pictures, for example a page in two sizes after each change of your code. [How to](docs/RUNBOOK.md#drive-it-from-a-script)
+- **The environment that you choose.** Give a program its working folder, its variables, a home that stays, or your own home and `sudo` if you allow it. [How to](docs/RUNBOOK.md#choose-the-environment-of-a-program)
+- **The picture first.** An agent that works by picture gets the picture and nothing that it did not ask for.
+- **Less code.** About 17,700 lines fewer than 0.0.47, and the same 139 recorded tasks solved. Most of them are three old ways to a virtual machine and tests that now live beside the program.
+
+### Gone
+
+- The three older ways to a virtual machine: the prepared machine, the saved VNC and SPICE consoles, and the serial line. Install Standpoint in the machine and start it there over `ssh`. [A computer of its own for an agent](docs/AGENT_INSTALL.md#a-computer-of-its-own-for-an-agent)
+- With them go `kind: "vm"`, the action `guest_click`, the `endpoint_*` tools, the `standpoint host endpoint-*` commands, the viewer options of `standpoint-host`, the `session` target and the `serial_sessions` of a plan, the `routes` of `standpoint doctor`, and the `--skip-vm` option. Receipts, journals and saved records of those three ways stay on your disk; 0.0.47 reads them.
+
+### For the agent
+
+- **THRU9** (`7adf2b8c`) Every action by picture is a step of a plan, also `double_click`, `drag`, `scroll`, a key with a `count`, and `hold`, for example `{"kind":"hold","keys":["d","space"],"ms":600}` to run and jump. A dialog that opens ends the plan with `dialog_open` and the picture of it. A step whose effect was not proved is named at the end (`unproved_steps`), and nothing is sent twice.
+- **TEXT9** (`ec330701`) `{"kind":"paste","text":"…"}` inserts exactly that. `{"kind":"copy","text":true}` gives back what is selected. `result.delivery.text.by` says how a text went.
+- **SEEN9** (`97f224ad`) A look at the picture alone asks the program for no names.
+- **SCRP9** (`cb3279be`) `standpoint script FILE`, or `-` for the standard input, here or through `ssh`. `standpoint script --help` is the whole reference.
+- **LIFE9** (`3ccd8eba`) `keep` on opening, `standpoint sessions`, `standpoint sessions close NAME`. Ten of ten servers that were killed in the middle of work were taken up again by the next one.
+- **ENV9** (`b425ff1f`) `cwd`, `env`, `home` and `privileges` in `launch`. `standpoint mcp --allow home,sudo` is the person's consent for the last two.
+- **WITN9** (`2c989f69`) `replace` leaves nothing of the old text behind, a text that the page takes back is not called done, a page that works for more than two seconds after a press keeps its session, and a small window that a page opens can be used like the page.
+- **MEND9** (`d3bfb213`) `hold` is a step of a plan, `~/` in `argv` and `cwd` means the home of the account, and every sentence of the documents was held against the code.
+- **GAPS9** (`fba6ea8f`) When a window closes by itself, the rest of a plan does not go into the window below. A paste that nobody took ends the plan. The clipboard goes back to its older text only after the new one was taken.
+- **SCRB9** (`4c82f6fe`) A script never sends an act twice when an answer is late, waits while a person has the control, and closes only what it opened.
+- **RUNR9** (`e4c3eb84`), **LABX9** (`0787e882`) Code that nobody called and private tests are gone from the sources.
+- **BOAR9** (`45bde649`) `standpoint mcp --batch` adds one tool, `standpoint_batch`: one call, one act on each screen. Off unless you ask for it.
+
+### For the person
+
+- **TAKE9** (`d8d43e41`) One press on **Take control** ends a plan of holds, keys or texts. Before, a press between two steps could be lost.
+- **SAFE9** (`1f655b62`) Taking `--allow home,sudo` away also counts for sessions that are already kept. A session that is taken up again has its window. When its keeper dies, everything of a session ends. Nothing that was typed stays on the disk after a close. Names from a page cannot write control codes into your terminal.
+- **CUT9** (`37cb2f40`), **INST9** (`8fec3a53`) A smaller program and a smaller installer.
+
+### Tests
+
+- **What the builds are.** The recorded tasks, the provoked faults and the two jobs of the strong model were run on this version, all but its last repair, which is told below. The jobs of Claude Haiku used build `7adf2b8c`, which had eight of these changes; the four screens were measured on a build of the night before. Jobs, pages and programs are our own: your work will differ.
+- **139 recorded tasks**, repeated without a model on three kinds of machine: 133, 130 and 128 were solved, as many as with 0.0.47 on the same machines. They were recorded on another desktop, and some windows have another size on these.
+- **60 jobs of a small open model** (Muse Glimmer 1.5, 30B, on one GPU), 40 in Visual Studio Code and 20 on a Git forge, by the screen: 48 solved with 0.0.47 and 44 with a build of an hour before this release, a difference that may be chance. Mean minutes a job: 16 and 12 in the editor, 12 and 8 on the forge. It said that a job was done when it was not 5 times and 4 times. In that build a plan no longer brought the names of the controls after one look at the picture alone. That was found in these runs and repaired: on this version ten jobs with names were repeated, and all ten were solved, none of them falsely.
+- **Visual jobs** of the same model, by eye, in Krita, Impress, Blender and other programs, 80 with each build: 34 solved with a build of 0.0.47 and 26 with `7adf2b8c`; it said "done" wrongly 27 and 37 times. This may be chance too, but a model that does more in one plan looks less often: tell a small one to look once more before it says that it is done.
+- **19 jobs of Claude Haiku 5.5** in Visual Studio Code with each version: 18 and 19 solved, 30.9 and 26.7 calls a job.
+- **Two jobs of a strong model** (GPT-6.3 Astra), once with each version. In the Godot editor: 14.0 and 11.2 minutes, 179 and 91 calls, 10.9 and 6.7 million tokens read. Six faults of a web shop, found with Chrome's own tools and repaired: 14.2 and 7.8 minutes, 148 and 57 calls, 8.0 and 3.5 million tokens.
+- **Four screens.** Twelve small web pages with three planted faults each, in blocks that took turns, by Claude Opus 5.6: 36 of 36 faults found one page after another, and 36 of 36 with four screens. Jobs in programs (LibreOffice Calc, a drawing, Godot): 195 seconds on four screens instead of 455 one after another, 12 of 12 right.
+- **Provoked faults.** 1,200 acts on windows made to deceive: 30 times it said that an effect was proved when it was not, as often as 0.0.47. No session was lost; with 0.0.47 two were. Nothing was sent twice, nothing went into another place, and no plan went on after a dialog.
+- **The private tests of the core**: 830 pass, none fails.
+
+### Known limits
+
+- `SETTLED` says that the input went out and that something changed then. A clock, a message elsewhere, a tool tip or a light that comes half a second after the pointer can still be taken for the effect: 30 times in 1,200 acts on windows made to provoke it, half of them on dead places. The reply names the part that changed: look at it.
+- A press still takes 1.0 to 1.5 seconds in most programs. More than a third of the time of a strong model in the Godot editor passes there. The next version works on it.
+- In Visual Studio Code one text with accents in ten was lost on a busy computer, and the marked text with it. The reply was `UNPROVED`: look before you save. In 0.0.47 every one was lost.
+- `UNPROVED` still comes when the screen moves by itself, or when less than a second passed between the look and the press.
+- If the window of a killed server stays open, close it by hand.
+- When the folder of recordings has no room, a start fails with a bare "Internal error"; make room and start the server again.
+- While you have the control, the agent can still ask for a picture. Close its turn first if you type something that it should not see.
+- The agent gets names for what is in view. It has to scroll for the rest, and `outside_view` tells how much there is. Visual Studio Code and other Electron programs name their controls if you add `--force-renderer-accessibility` to `argv`.
+
 ## 0.0.47 — 2026-12-25
 
 ### What you will notice
@@ -488,7 +551,7 @@ The Product integration range is `ce1570a..deeb1ca`. `lab.lock` matches the Lab 
 
 ### Runs
 
-- **BRAKE1** Browser and Program Runs now send a press only as the first step, with later steps still able to wait, assert, scroll, focus an editor, type and use its supported editing keys. A later press that v0.0.40 could send now stops with `STOPPED`, `look_first` and `dispatch_count: 0`, preserving earlier steps (timing not measured, Product `17e7d2f`, Lab `fe267c0` and `290771f`) [CITED]. [Press only in the first step](docs/RUNBOOK.md#presses-in-a-plan)
+- **BRAKE1** Browser and Program Runs now send a press only as the first step, with later steps still able to wait, assert, scroll, focus an editor, type and use its supported editing keys. A later press that v0.0.40 could send now stops with `STOPPED`, `look_first` and `dispatch_count: 0`, preserving earlier steps (timing not measured, Product `17e7d2f`, Lab `fe267c0` and `290771f`) [CITED]. [Press only in the first step](docs/RUNBOOK.md#run-a-bounded-plan)
 
 ### Replies
 

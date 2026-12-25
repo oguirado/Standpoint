@@ -296,6 +296,7 @@ impl Slots<'_> {
                 Action::Type {
                     text: self.text(text, false)?,
                     replace: false,
+                    paste: false,
                 },
                 Some(self.target(target)?),
                 Some(Expect::Value {}),

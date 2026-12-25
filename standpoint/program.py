@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import time
 from contextlib import contextmanager
@@ -152,6 +153,9 @@ _PROGRAM_REFUSALS = {
     "invalid_arguments": "LAUNCH_FAILED",
     "program_not_found": "LAUNCH_NOT_FOUND",
     "program_not_executable": "LAUNCH_FAILED",
+    "cwd_unavailable": "LAUNCH_FAILED",
+    "persistent_home_in_use": "LAUNCH_FAILED",
+    "persistent_home_unsafe": "LAUNCH_FAILED",
     "executable_replaced": "EXECUTABLE_REPLACED",
     "launcher_exited": "LAUNCHER_EXITED",
     "window_unproved": "WINDOW_UNPROVED",
@@ -606,7 +610,17 @@ def _editor_startup_limitation(session, binding, deadline, stopping, progress):
     return _editor_startup_unready(progress.failure)
 
 
-def open_program(allocation, argv):
+def _program_file(argv, environment):
+    """The file that a name starts where the operator's own `PATH`, or that of the person, leads."""
+    path, home = environment["env"].get("PATH"), environment["home"]
+    if path is None and "mine" in home:
+        path = os.pathsep.join([environment["person"].get("PATH", ""),
+                                *(os.path.join(home["mine"], name) for name in (".local/bin", "bin"))])
+    found = path and "/" not in argv[0] and shutil.which(argv[0], path=path)
+    return [found, *argv[1:]] if found and os.path.isabs(found) else argv
+
+
+def open_program(allocation, argv, environment=None):
     from standpoint import cli
 
     # The transport allocator also serves browser and existing test adapters. Its
@@ -616,7 +630,7 @@ def open_program(allocation, argv):
 
     runtime = cli.admit_native_runtime(cli.ROOT, cli._host_binary(), selected_release=allocation.selected_release)
     try:
-        image = json.loads(runtime.module.resolve_program(argv))
+        image = json.loads(runtime.module.resolve_program(_program_file(argv, environment) if environment else argv))
     except runtime.module.HostError as error:
         raise LaunchUnavailable(_PROGRAM_REFUSALS.get(error.code, "LAUNCH_FAILED")) from error
 
@@ -642,6 +656,8 @@ def open_program(allocation, argv):
         "launch": {"kind": "argv", "argv": argv},
         "executable_identity": image,
     }
+    if environment:
+        request["environment"] = environment
     try:
         session = cli._attempt_open(allocation.receipt, client.open_program, request, program=request)
     except runtime.module.HostError as error:

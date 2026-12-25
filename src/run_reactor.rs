@@ -23,7 +23,6 @@ use std::{
 pub struct RunClock {
     ingress: Instant,
     work: Instant,
-    cleanup: Instant,
     response: Instant,
 }
 
@@ -51,16 +50,12 @@ impl RunClock {
         Ok(Self {
             ingress: parent.ingress(),
             work,
-            cleanup,
             response,
         })
     }
 
     pub fn work_end(&self) -> Instant {
         self.work
-    }
-    pub fn cleanup_end(&self) -> Instant {
-        self.cleanup
     }
     pub fn response_end(&self) -> Instant {
         self.response
@@ -481,7 +476,6 @@ pub enum Transport {
     X11,
     Cdp,
     Atspi,
-    Serial,
     Process,
 }
 

@@ -35,8 +35,6 @@ pub struct Frame {
     pub depth: u8,
     pub bpp: u8,
     pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guest: Option<crate::vm::Viewport>,
     /// Where the picture lies on its screen and how large that is, unless it is all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<(i16, i16, u16, u16)>,
@@ -64,15 +62,7 @@ impl Frame {
                 && matches!(self.bpp, 16 | 24 | 32)
                 && self.depth > 0
                 && self.depth <= self.bpp
-                && match &self.guest {
-                    None => self.source == "x11.GetImage",
-                    Some(v) => {
-                        self.source == "remote_viewer"
-                            && v.valid(self.width, self.height)
-                            && self.depth == 24
-                            && self.bpp == 24
-                    }
-                }
+                && self.source == "x11.GetImage"
                 && self.stride == usize::from(self.width) * 3
                 && extent(self.width, self.height)? == size
                 && self.sha256.len() == 64

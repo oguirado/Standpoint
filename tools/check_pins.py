@@ -1,7 +1,6 @@
 """Digest, JSON and containment helpers for the product and its planner contract."""
 import hashlib
 import json
-import math
 from pathlib import Path, PurePosixPath
 import re
 
@@ -69,10 +68,6 @@ def contained_file(root, relative):
 def identity_digest(value):
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("ascii")).hexdigest()
-
-
-def finite_number(value):
-    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def planner_output_schema(root):

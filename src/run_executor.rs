@@ -2,8 +2,6 @@
 //! and executes without holding the service lock. Only the journal can turn
 //! a step into a returned success or a successor into input authority.
 use super::*;
-#[cfg(test)]
-use crate::action::run_journal::{InFlight, overlap::Overlap};
 use crate::{
     action::{
         mono_ns,
@@ -11,7 +9,7 @@ use crate::{
     },
     atspi::run_ax as ax,
     cdp::{
-        RunField, browser_edit_key,
+        RunField,
         page_wait::{Anchor, Progress, Want},
     },
     run_protocol::{
@@ -19,14 +17,14 @@ use crate::{
         PropertyValue, Receipt, Rect, Reply, Request, Route, Step, StepStatus,
     },
     run_reactor::{
-        AppLiveness, Control, Input, Owner, Probe, RunClock, SettlementScheduler, Source,
+        AppLiveness, Control, Input, Owner, Probe, RunClock, SettlementScheduler, Source, Stamp,
         StepExecutor, Transport, Watermark, Writer,
     },
 };
 use StepStatus::{
     CancelledBeforeInput, Deviated, InputUncertain, Passed, Refused, Settled, Unproved,
 };
-use run_grounding::{Grounding, SemanticGuard, VisualGuard};
+use run_grounding::{Grounding, Place, SemanticGuard};
 use run_protocol::skills::{Invocation, Review, Scope as SkillScope};
 
 /// All fields come from the resident's retained observation and lease, never
@@ -87,31 +85,6 @@ pub struct Report {
     pub trace: Vec<StepTrace>,
     pub journal: Vec<JournalTiming>,
     pub shadow: Vec<Shadow>,
-}
-
-impl RasterObservation {
-    pub(super) fn evaluate(&self, step: &StepTrace) -> Option<bool> {
-        let (ack, commit) = (step.ack_ns?, step.commit_ns?);
-        if step.route != Route::Visual
-            || step.input_ns? > ack
-            || ack >= commit
-            || step.frame_id.as_ref() != Some(&self.input)
-            || step.successor_id != self.successor
-        {
-            return None;
-        }
-        match (&self.successor, step.effect_ns) {
-            (Some(_), Some(effect))
-                if ack <= effect
-                    && effect < commit
-                    && step.visible_sha256.as_ref() == Some(&self.digest) => {}
-            // An independent Lab J never becomes a native successor.
-            #[cfg(test)]
-            (None, None) if step.visible_sha256.is_none() => {}
-            _ => return None,
-        }
-        Some(self.changed && self.stable)
-    }
 }
 
 impl Report {
@@ -232,14 +205,7 @@ impl RunJob {
         published: Option<Published<'_>>,
         queued: impl FnOnce(Control),
     ) -> Result<Report> {
-        self.execute_inner(
-            bytes,
-            published,
-            queued,
-            None,
-            #[cfg(test)]
-            None,
-        )
+        self.execute_inner(bytes, published, queued, None)
     }
 
     /// The resident supplies the review and authenticated current scope.
@@ -278,14 +244,7 @@ impl RunJob {
         )?;
         review.qualification(scope)?;
         live.observed.context = &context;
-        self.execute_inner(
-            &body,
-            Some(live),
-            queued,
-            Some((review, scope)),
-            #[cfg(test)]
-            None,
-        )
+        self.execute_inner(&body, Some(live), queued, Some((review, scope)))
     }
 
     fn execute_inner(
@@ -294,7 +253,6 @@ impl RunJob {
         published: Option<Published<'_>>,
         queued: impl FnOnce(Control),
         skill: Option<(&Review, &SkillScope)>,
-        #[cfg(test)] trigger: Option<&standing::Gate<'_>>,
     ) -> Result<Report> {
         // A retry never needs an unspent frame, queue slot, or a live writer.
         match self.lookup(bytes) {
@@ -330,8 +288,6 @@ impl RunJob {
         )?;
         let ticket = owner.queue(clock)?;
         let skill_control = skill.map(|_| ticket.control());
-        #[cfg(test)]
-        let trigger_control = trigger.map(|_| ticket.control());
         queued(ticket.control());
         let mut writer = ticket.acquire()?;
         require(!owner.taking(), "session_busy")?;
@@ -348,11 +304,6 @@ impl RunJob {
             Err(e) if e.code == "invalid_context" => (),
             Err(e) => return Err(e),
         }
-        #[cfg(test)]
-        let _consent = trigger
-            .zip(trigger_control)
-            .map(|(gate, c)| gate.attach(c))
-            .transpose()?;
         let _registration = skill
             .zip(skill_control)
             .map(|((review, scope), control)| review.attach(scope, control))
@@ -382,32 +333,10 @@ impl RunJob {
                 Route::Atspi => b.program_edit.is_some(),
                 Route::Cdp => b.owned_browser.is_some(),
                 Route::Visual => true,
-                Route::Serial => false,
             },
             "unsupported_target",
         )?;
         let first = writer.step(&plan.steps[0], live.observation_end, live.provider_end)?;
-        // The Lab's one-shot opt-in names one admitted body. The reader and
-        // custody for its liveness observer outlive the executor below.
-        #[cfg(test)]
-        let (selected, reader, receiver, custody) = (
-            b.dead.overlap_select.take(),
-            Arc::clone(&b.x),
-            b.w.clone(),
-            b.program.as_ref().map(|p| p.display.clone()),
-        );
-        // H2 is its own one-shot opt-in. Its Lab record holds the open
-        // predecessor and the staged successor: two intents.
-        #[cfg(test)]
-        let (selected, h2) = match b.dead.h2_select.take() {
-            Some(digest) => (Some((digest, H2_DEPTH)), true),
-            None => (selected, false),
-        };
-        // H0 is a one-shot opt-in on the ordinary serial schedule, never
-        // beside the overlap or H2 lane. Its lane and rest tracker end with
-        // this call on every exit.
-        #[cfg(test)]
-        let mut b = H0Scope::enter(&mut b, selected.is_none(), &claim.plan_digest);
         let mut scheduler = SerialScheduler {
             claim: &claim,
             observation_end: live.observation_end,
@@ -418,15 +347,6 @@ impl RunJob {
         let grounding = with_child_deadline(first.deadline(), || {
             Grounding::begin(&mut b, live.frame_id, &first)
         })?;
-        #[cfg(test)]
-        if let Some(gate) = trigger {
-            gate.reserve(&claim)?;
-            if let Some(interrupt) = standing::AFTER_RESERVE.take() {
-                interrupt()?;
-            }
-            first.check()?;
-            gate.check()?;
-        }
         let journal = match self
             .ledger
             .admit_run(self.scope(), bytes, Some(&live.observed))?
@@ -437,8 +357,6 @@ impl RunJob {
         #[cfg(test)]
         RUN_EVIDENCE.with_borrow_mut(|evidence| evidence.clear());
         let mut executor = GuiExecutor {
-            #[cfg(test)]
-            trigger,
             review,
             owner,
             grounding,
@@ -447,80 +365,27 @@ impl RunJob {
             route: live.observed.route,
             slots: Vec::new(),
             trace: Vec::with_capacity(plan.steps.len()),
-            raster: HashMap::new(),
             stop: None,
             failed_barrier: false,
-            #[cfg(test)]
-            lab: None,
         };
-        #[cfg(test)]
-        if let Some((digest, depth)) = selected
-            && digest == claim.plan_digest
-        {
-            let liveness = x11::WmPing::new(&reader, &receiver, move || {
-                let display = custody
-                    .as_deref()
-                    .ok_or_else(|| Fault::refuse("ping_unavailable"))?;
-                deadline_display_lock(display)?.observe_display()
-            });
-            executor.lab = Lab::open(
-                &self.ledger,
-                self.scope(),
-                &plan,
-                &claim.plan_digest,
-                depth,
-                executor.grounding.binding,
-                Box::new(liveness),
-            )?;
-            if let Some(lab) = &mut executor.lab {
-                lab.h2 = h2;
-            }
-        }
-        #[cfg(test)]
-        let mut lane = executor.lab.as_ref().map(|lab| OverlapScheduler {
-            claim: &claim,
-            observation_end: live.observation_end,
-            provider_end: live.provider_end,
-            first_end: scheduler.first_end,
-            max_in_flight: lab.record.max_in_flight(),
-            h2: lab.h2,
-            decisions: Vec::new(),
-        });
-        #[cfg(test)]
-        let outcome = match &mut lane {
-            Some(lane) => lane.run(&mut writer, &plan, &mut executor),
-            None => scheduler.run(&mut writer, &plan, &mut executor),
-        };
-        #[cfg(not(test))]
         let outcome = scheduler.run(&mut writer, &plan, &mut executor);
         if let Err(fault) = outcome
             && !executor.failed_barrier
         {
             // Cancellation/deadline between steps cannot leave a permanent
             // PENDING prefix. Commit an explicit no-send at the next ordinal.
-            #[cfg(not(test))]
-            let (i, stopped) = (executor.trace.len(), false);
-            // Every lane ordinal already sent keeps its own factual terminal.
-            #[cfg(test)]
-            let (i, stopped) = executor
-                .abort_lane(&fault)?
-                .unwrap_or((executor.trace.len(), false));
-            if stopped {
-                // The lane's own stop is already the public one.
-            } else if let Some(step) = plan.steps.get(i) {
+            let i = executor.trace.len();
+            if let Some(step) = plan.steps.get(i) {
                 executor.stop_before(i as u8, step, fault)?;
             } else {
                 return Err(fault);
             }
         }
-        #[cfg(test)]
-        let lab = executor.lab_report(lane.map(|lane| lane.decisions));
         let failed = executor.failed_barrier;
         if failed && let Some(review) = review {
             review.quarantine();
         }
         let trace = std::mem::take(&mut executor.trace);
-        let raster = std::mem::take(&mut executor.raster);
         let journal = executor
             .journal
             .timing()
@@ -532,14 +397,6 @@ impl RunJob {
             })
             .collect();
         drop(executor);
-        #[cfg(test)]
-        b.end();
-        #[cfg(test)]
-        if let Some(mut report) = lab {
-            // Read back what a later rejoin will read: the durable facts.
-            report["journal"] = json!(self.ledger.overlap_evidence(self.scope(), &plan.run_id)?);
-            OVERLAP_REPORT.set(Some(report));
-        }
         let mut reply = self.lookup(bytes)?;
         if failed {
             // Only a sealed unresolved intent can report the failed step.
@@ -565,7 +422,6 @@ impl RunJob {
             (step.route != Route::Visual && step.ack_ns.is_some())
                 .then_some(step.visible_sha256.is_some())
         });
-        report.record_shadow(Profile::G1, |step| raster.get(&step.index)?.evaluate(step));
         Ok(report)
     }
 }
@@ -620,7 +476,8 @@ impl SettlementScheduler for SerialScheduler<'_> {
                     (receipt.status == Passed) == step.is_read()
                         && receipt.proved()
                             != (matches!(step.expect, Some(Expect::Delivery {}))
-                                || observed_key(&receipt))
+                                || observed_key(&receipt)
+                                || receipt.answered())
                         && out.last().is_none_or(|prior| {
                             prior.epoch[1] == receipt.epoch[0]
                                 && prior.sequence[1] <= receipt.sequence[0]
@@ -643,8 +500,6 @@ impl SettlementScheduler for SerialScheduler<'_> {
 }
 
 struct GuiExecutor<'a, 'b> {
-    #[cfg(test)]
-    trigger: Option<&'a standing::Gate<'a>>,
     review: Option<&'a Review>,
     owner: &'a Owner,
     grounding: Grounding<'b>,
@@ -655,11 +510,8 @@ struct GuiExecutor<'a, 'b> {
     // committed targets, the journal names every instruction.
     slots: Vec<u8>,
     trace: Vec<StepTrace>,
-    raster: HashMap<u8, RasterObservation>,
     stop: Option<Fault>,
     failed_barrier: bool,
-    #[cfg(test)]
-    lab: Option<Box<Lab<'a>>>,
 }
 
 impl StepTrace {
@@ -717,7 +569,7 @@ fn reason(fault: &Fault) -> String {
 fn stop(r: &mut Receipt, fault: &Fault, uncertain: bool) {
     r.custody = Custody::Released;
     // An unmet page wait can report its final sample without a match.
-    if fault.code != "wait_unmet" || uncertain {
+    if (fault.code != "wait_unmet" || uncertain) && r.changed().is_none() {
         r.matched = None;
     }
     if r.ack == Some(true) && fault.code == "interrupted" {
@@ -762,10 +614,12 @@ fn stop(r: &mut Receipt, fault: &Fault, uncertain: bool) {
 
 fn fit_select_receipt(r: &mut Receipt) {
     // Measure the whole terminal, including JSON escapes and receipt evidence.
-    while (r.options.is_some() || r.chosen.is_some() || r.value.is_some())
+    while (r.options.is_some() || r.chosen.is_some() || r.value.is_some() || r.changed().is_some())
         && serde_json::to_vec(r).is_ok_and(|bytes| bytes.len() > run_protocol::MAX_RECEIPT_BYTES)
     {
-        if let Some(options) = &mut r.options {
+        if r.changed().is_some() {
+            r.matched = None;
+        } else if let Some(options) = &mut r.options {
             options.pop();
             if options.is_empty() {
                 r.options = None;
@@ -778,62 +632,6 @@ fn fit_select_receipt(r: &mut Receipt) {
             r.value = None;
         }
     }
-}
-
-#[test]
-fn pick9_select_receipt_fits_wire_budget() {
-    let mut r = Receipt {
-        index: 0,
-        proposal_id: Some("proposal".into()),
-        plan_digest: "a".repeat(64),
-        action_digest: "b".repeat(64),
-        expectation_digest: "c".repeat(64),
-        status: Refused,
-        reason: String::new(),
-        epoch: [u64::MAX - 1, u64::MAX],
-        sequence: [u64::MAX - 1, u64::MAX],
-        motion: false,
-        dispatch_count: Some(0),
-        ack: None,
-        evidence_digest: None,
-        stability_policy: None,
-        stability_ms: None,
-        native_outcome: None,
-        wait_outcome: None,
-        custody: Custody::Released,
-        elapsed_ms: u32::MAX,
-        evidence_policy: "v1".into(),
-        matched: None,
-        chosen: None,
-        options: None,
-        popup_closed: Some("select".into()),
-        value: None,
-    };
-    let mut fault = Fault::refuse("browser_option_absent");
-    let long = "\u{1}𐐷".repeat(60);
-    let mut options = vec!["Blue".to_owned()];
-    options.extend(std::iter::repeat_n(long.clone(), 9));
-    fault.detail = serde_json::to_string(&options).unwrap();
-    stop(&mut r, &fault, false);
-    let bytes = r.encode().unwrap();
-    assert!(bytes.len() <= 1024);
-    let decoded = Receipt::decode(&bytes).unwrap();
-    assert_eq!(decoded.options.unwrap(), ["Blue"]);
-    assert_eq!(decoded.popup_closed.as_deref(), Some("select"));
-    assert_eq!(decoded.dispatch_count, Some(0));
-
-    fault.detail = serde_json::to_string(&[&long]).unwrap();
-    stop(&mut r, &fault, false);
-    assert!(r.encode().is_ok() && r.options.is_none());
-
-    r.dispatch_count = Some(1);
-    r.ack = Some(true);
-    r.chosen = Some(long.clone());
-    stop(&mut r, &Fault::refuse("effect_unproved"), false);
-    let bytes = r.encode().unwrap();
-    assert!(bytes.len() <= 1024);
-    let chosen = Receipt::decode(&bytes).unwrap().chosen.unwrap();
-    assert!(!chosen.is_empty() && chosen.len() < long.len() && long.starts_with(&chosen));
 }
 
 fn reserve(r: &Receipt) -> Result<()> {
@@ -859,7 +657,7 @@ fn reserve(r: &Receipt) -> Result<()> {
 }
 
 enum Ready<'s> {
-    Visual(Box<VisualGuard<'s>>, Box<Proposal>, Option<Box<RasterMask>>),
+    Visual(Box<Place>, Box<Proposal>),
     Semantic(Box<SemanticGuard<'s>>),
     Region,
 }
@@ -955,69 +753,21 @@ impl GuiExecutor<'_, '_> {
         if let Some(error) = self.stop.take() {
             return Err(error);
         }
-        if let Some(Expect::InferredRegion { r#box: area }) = step.expect {
-            let previous = self
-                .slots
-                .last()
-                .map(|&i| &self.journal.plan().steps[usize::from(i)]);
-            require(
-                self.grounding.binding.program.is_some()
-                    && !matches!(&step.action, Command::Key { keysym } if !browser_edit_key(keysym))
-                    && previous.is_some_and(|p| {
-                        matches!((&p.action, &p.expect),
-                            (Command::ClickAt {}, Some(Expect::Region { r#box }))
-                            | (_, Some(Expect::InferredRegion { r#box })) if *r#box == area)
-                            && matches!((&p.target, &step.target),
-                            (Some(Locator::Point { x, y }), Some(Locator::Point { x: nx, y: ny }))
-                            if x == nx && y == ny)
-                    }),
-                "look_first",
-            )?;
-        }
         let semantic = matches!(step.action, Command::Click {} | Command::Key { .. })
             && !matches!(
                 step.expect,
                 Some(Expect::Region { .. } | Expect::InferredRegion { .. })
             );
         let run = &mut self.grounding;
-        if let Some(Expect::Region { r#box: area } | Expect::InferredRegion { r#box: area }) =
-            step.expect
-        {
-            // Grounding may retire the publication. Freeze its no-input
-            // history now, then bind it to the actual resolved box at input.
-            let training = run
-                .binding
-                .visual
-                .as_ref()
-                .and_then(|v| v.publication.as_ref())
-                .and_then(|p| run.binding.raster_history.train(p, rect(area).ok()?))
-                .map(Box::new);
-            // The first guard takes its own capture. It inherits the age of the
-            // issued view only when the two pictures agree.
-            let look = run.binding.dead.look.and_then(|at| {
-                let (frame, ..) = run.binding.visual.as_ref()?.publication.as_ref()?;
-                Some((at, frame.sha256.clone()))
-            });
-            let guard = run.visual(step, window)?;
-            if let Some((at, digest)) = look
-                && run.frame()?.sha256 == digest
-            {
-                run.binding.dead.look = Some(at);
-            }
-            let frame = run.frame()?;
-            let visual = run
-                .binding
-                .visual
-                .as_ref()
-                .ok_or_else(|| Fault::refuse("stale_target"))?;
-            let proposal = visual_proposal(
-                step,
-                &guard,
-                frame,
-                &visual.run,
-                proposal.ok_or_else(|| Fault::refuse("invalid_proposal"))?,
-            )?;
-            Ok(Ready::Visual(Box::new(guard), proposal, training))
+        if matches!(
+            step.expect,
+            Some(Expect::Region { .. } | Expect::InferredRegion { .. })
+        ) {
+            let id = proposal.ok_or_else(|| Fault::refuse("invalid_proposal"))?;
+            let place = run.place(step, window)?;
+            let (point, region, shift) = (place.point, place.region, place.shift);
+            let proposal = visual_proposal(step, point, region, shift, run, id)?;
+            Ok(Ready::Visual(Box::new(place), proposal))
         } else if step.is_read()
             && matches!(
                 step.wait_until.as_ref().map(predicate_state),
@@ -1030,13 +780,6 @@ impl GuiExecutor<'_, '_> {
         {
             Ok(Ready::Region)
         } else {
-            // `standpoint_propose` refuses LF on the AT-SPI editable. Refuse it
-            // before the live guards so caret paint cannot change the reason.
-            require(
-                self.route != Route::Atspi
-                    || !matches!(&step.action, Command::Type { text, .. } if text.contains('\n')),
-                "multiline_text_use_one_key_visible_per_call",
-            )?;
             let guard = run.semantic(step, window)?;
             if semantic
                 && let Some(Locator::Relation {
@@ -1100,7 +843,6 @@ impl StepExecutor for GuiExecutor<'_, '_> {
             _ => false,
         };
         let mut replacement = None;
-        let mut raster = None;
         let mut handover = None;
         let mut navigated = false;
         let tail = &self.journal.plan().steps[usize::from(index) + 1..];
@@ -1159,7 +901,6 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                     window,
                     owner: self.owner,
                     subjects: &self.subjects,
-                    raster: &mut raster,
                     document_frame: None,
                     handover: &mut handover,
                     delivery_handover: !last && !page_suffix,
@@ -1169,10 +910,6 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                 let result = with_child_deadline(action.window.deadline(), || {
                     reserve(action.r)?;
                     action.window.check()?;
-                    #[cfg(test)]
-                    if let Some(gate) = self.trigger {
-                        gate.check()?;
-                    }
                     let _send = review.map(Review::handoff).transpose()?;
                     action.perform(run, step, ready?, keep_value)
                 });
@@ -1196,7 +933,9 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                     Ok(value) => {
                         replacement = value;
                         r.custody = Custody::Released;
-                        (r.status, r.reason) = if r.delivered() {
+                        (r.status, r.reason) = if r.answered() {
+                            (Unproved, std::mem::take(&mut r.reason))
+                        } else if r.delivered() {
                             let reason = if observed_key(r) {
                                 &r.reason
                             } else if wait_only && step.wait_until.is_none() {
@@ -1270,21 +1009,6 @@ impl StepExecutor for GuiExecutor<'_, '_> {
         if receipt.status == InputUncertain {
             self.fence();
         }
-        if let Some(evidence) = raster
-            && receipt.dispatch_count == Some(1)
-            && receipt.ack == Some(true)
-            && receipt.custody == Custody::Released
-            && (receipt.status == Settled
-                || cfg!(test)
-                    && receipt.status == Unproved
-                    && matches!(
-                        receipt.reason.as_str(),
-                        "region_change_unproved" | "changed_elsewhere"
-                    )
-                    && step.wait_until.is_none())
-        {
-            self.raster.insert(index, evidence);
-        }
         if (navigated || matches!(step.expect, Some(Expect::Document {})))
             && receipt.status == Settled
         {
@@ -1347,1644 +1071,63 @@ impl StepExecutor for GuiExecutor<'_, '_> {
     }
 }
 
-// ---------------------------------------------------------------------
-// Isolated Lab builds only. S1 stays off in release: the request fields
-// remain `unsupported` there and none of this is compiled. A Lab test opts
-// one admitted plan digest into an overlapped lane of depth 2 to 4.
-// ---------------------------------------------------------------------
-
-/// What a lane ordinal is waiting for. The serial executor never returns one.
-#[cfg(test)]
-pub enum Overlapped {
-    /// Checked press and ACK. `anchored` is a validated F that still stands
-    /// on a step that entered the window with erratum 2 evidence.
-    Pending {
-        anchored: bool,
-        closed: Option<&'static str>,
-        end: Instant,
-    },
-    /// Its own terminal is durable. The public record waits for its turn.
-    Sealed,
-    /// Returned once, in ordinal order. `public` is false beyond a stop.
-    Terminal { receipt: Box<Receipt>, public: bool },
-    /// Nothing was sent: a proved no-send or no input at all. Only the
-    /// ordinary serial route may attempt this ordinal again.
-    Withdrawn,
-    /// H2: this ordinal's one checked motion is recorded and nothing is
-    /// pressed. Its press waits for the predecessor's public terminal,
-    /// inside this original deadline.
-    Staged { end: Instant },
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Admit {
-    Lane,
-    Serial,
-    Wait(&'static str),
-    /// H2: motion only, next to the one open predecessor.
-    Stage,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(super) struct InLane {
-    pub index: usize,
-    /// False for an ordinal whose own terminal is already durable.
-    pub open: bool,
-    pub anchored: bool,
-    pub end: Option<Instant>,
-}
-
-/// An independent raster click on a declared point with a region proof and
-/// no dependency on any other result.
-#[cfg(test)]
-pub(super) fn overlap_shape(step: &Step) -> Option<((u32, u32), Rect)> {
-    match (&step.action, &step.target, &step.expect) {
-        (Command::ClickAt {}, Some(Locator::Point { x, y }), Some(Expect::Region { r#box }))
-            if step.independent == Some(true)
-                && step.precondition.is_none()
-                && step.wait_until.is_none() =>
-        {
-            Some(((*x, *y), *r#box))
-        }
-        _ => None,
-    }
-}
-
-/// Lane admission for the next ordinal, in the order the brief names the
-/// conditions. Reads and dependent steps are barriers: they wait for an
-/// empty lane and then run on the serial route.
-#[cfg(test)]
-pub(super) fn admit(
-    plan: &Plan,
-    next: usize,
-    lane: &[InLane],
-    max_in_flight: u8,
-    serial: bool,
-    closed: Option<&'static str>,
-) -> Admit {
-    let shape = (!serial && closed.is_none())
-        .then(|| overlap_shape(&plan.steps[next]))
-        .flatten();
-    if lane.is_empty() {
-        return if shape.is_some() {
-            Admit::Lane
-        } else {
-            Admit::Serial
-        };
-    }
-    let Some((point, region)) = shape else {
-        return Admit::Wait(if closed.is_some() {
-            "overlap_closed"
-        } else {
-            "overlap_barrier"
-        });
-    };
-    let depth = usize::from(max_in_flight);
-    let open = || lane.iter().filter(|o| o.open);
-    if open().any(|o| !o.anchored) {
-        return Admit::Wait("overlap_unanchored");
-    }
-    if open().count() >= depth {
-        return Admit::Wait("overlap_occupancy");
-    }
-    // A newer completed slot frees capacity, never distance.
-    if open()
-        .next()
-        .is_some_and(|oldest| next - oldest.index >= depth)
-    {
-        return Admit::Wait("overlap_distance");
-    }
-    for other in open() {
-        let Some((at, held)) = overlap_shape(&plan.steps[other.index]) else {
-            return Admit::Wait("overlap_barrier");
-        };
-        if region.x < held.x + held.w
-            && held.x < region.x + region.w
-            && region.y < held.y + held.h
-            && held.y < region.y + region.h
-        {
-            return Admit::Wait("overlap_region");
-        }
-        if point.0.abs_diff(at.0) < overlap::POINT_GAP
-            && point.1.abs_diff(at.1) < overlap::POINT_GAP
-        {
-            return Admit::Wait("overlap_point_gap");
-        }
-    }
-    Admit::Lane
-}
-
-/// The Lab record's depth under H2: the open predecessor and the staged
-/// successor. No second press is ever in flight.
-#[cfg(test)]
-pub(super) const H2_DEPTH: u8 = 2;
-
-/// H2 admission for the next ordinal. With nothing open the head takes the
-/// ordinary guarded dispatch. Next to one open predecessor whose validated F
-/// stands, an independent raster click may take its motion and nothing
-/// else. Everything else waits for the predecessor's public terminal.
-#[cfg(test)]
-pub(super) fn h2_admit(
-    plan: &Plan,
-    next: usize,
-    head: Option<InLane>,
-    serial: bool,
-    closed: Option<&'static str>,
-) -> Admit {
-    let shape = (!serial && closed.is_none())
-        .then(|| overlap_shape(&plan.steps[next]))
-        .flatten();
-    let Some(head) = head else {
-        return if shape.is_some() {
-            Admit::Lane
-        } else {
-            Admit::Serial
-        };
-    };
-    let Some((point, region)) = shape else {
-        return Admit::Wait(if closed.is_some() {
-            "overlap_closed"
-        } else {
-            "overlap_barrier"
-        });
-    };
-    if !head.open || next != head.index + 1 {
-        return Admit::Wait("h2_predecessor");
-    }
-    if !head.anchored {
-        return Admit::Wait("overlap_unanchored");
-    }
-    let Some((at, held)) = overlap_shape(&plan.steps[head.index]) else {
-        return Admit::Wait("overlap_barrier");
-    };
-    if region.x < held.x + held.w
-        && held.x < region.x + region.w
-        && region.y < held.y + held.h
-        && held.y < region.y + region.h
-    {
-        return Admit::Wait("overlap_region");
-    }
-    if point.0.abs_diff(at.0) < overlap::POINT_GAP && point.1.abs_diff(at.1) < overlap::POINT_GAP {
-        return Admit::Wait("overlap_point_gap");
-    }
-    Admit::Stage
-}
-
-#[cfg(test)]
-pub(super) struct OverlapScheduler<'a> {
-    pub claim: &'a run_protocol::Claim,
-    pub observation_end: Instant,
-    pub provider_end: Instant,
-    pub first_end: Instant,
-    pub max_in_flight: u8,
-    /// The H2-only schedule: one press in flight, one staged motion.
-    pub h2: bool,
-    /// Every change of the admission decision, witnessed in order.
-    pub decisions: Vec<Value>,
-}
-
-#[cfg(test)]
-impl OverlapScheduler<'_> {
-    // The window in which an ordinal is dispatched, as the serial schedule
-    // cuts it.
-    fn dispatch_cut(&self, index: usize) -> Instant {
-        if index == 0 {
-            self.first_end.min(self.provider_end)
-        } else {
-            self.provider_end
-        }
-    }
-
-    // A later window for an ordinal already sent. Keep its original deadline
-    // while that is ahead. At or past it the executor still needs one live
-    // window to seal the factual outcome. That window carries a fresh local
-    // timeout, so lane_poll never samples, asks the application or settles
-    // in it: see the ordinal's own deadline there.
-    fn poll_cut(&self, end: Option<Instant>) -> Instant {
-        match end {
-            Some(end) if Instant::now() + Duration::from_millis(20) < end => {
-                self.provider_end.min(end)
-            }
-            _ => self.provider_end,
-        }
-    }
-
-    fn note(&mut self, next: usize, decision: Admit, lane: &[InLane]) {
-        let decision = match decision {
-            Admit::Lane => "lane",
-            Admit::Serial => "serial",
-            Admit::Wait(reason) => reason,
-            Admit::Stage => "stage",
-        };
-        if self
-            .decisions
-            .last()
-            .is_some_and(|last| last["index"] == next && last["decision"] == decision)
-        {
-            return;
-        }
-        let open: Vec<_> = lane.iter().filter(|o| o.open).map(|o| o.index).collect();
-        let sealed: Vec<_> = lane.iter().filter(|o| !o.open).map(|o| o.index).collect();
-        self.decisions
-            .push(json!({"event":"admit","index":next,"decision":decision,
-            "open":open,"sealed":sealed,"max_in_flight":self.max_in_flight,"mono_ns":mono_ns()}));
-    }
-
-    fn accept(
-        &self,
-        plan: &Plan,
-        index: usize,
-        receipt: Receipt,
-        out: &mut Vec<Receipt>,
-    ) -> Result<bool> {
-        let step = &plan.steps[index];
-        receipt.encode()?;
-        require(
-            usize::from(receipt.index) == index
-                && index == out.len()
-                && receipt.plan_digest == self.claim.plan_digest
-                && receipt.action_digest == step.action_digest()?
-                && receipt.expectation_digest == step.expectation_digest()?
-                && receipt.evidence_policy == plan.evidence_policy,
-            "receipt_mismatch",
-        )?;
-        let success = matches!(receipt.status, Settled | Passed);
-        if success {
-            require(
-                (receipt.status == Passed) == step.is_read()
-                    && out.last().is_none_or(|prior| {
-                        prior.epoch[1] == receipt.epoch[0]
-                            && prior.sequence[1] <= receipt.sequence[0]
-                    })
-                    && receipt
-                        .proposal_id
-                        .as_ref()
-                        .is_none_or(|id| !out.iter().any(|r| r.proposal_id.as_ref() == Some(id)))
-                    && (step.wait_until.is_none()
-                        || receipt.wait_outcome.as_deref() == Some("verified")),
-                "receipt_mismatch",
-            )?;
-        }
-        out.push(receipt);
-        Ok(success)
-    }
-}
-
-#[cfg(test)]
-impl SettlementScheduler<Overlapped> for OverlapScheduler<'_> {
-    fn run(
-        &mut self,
-        writer: &mut Writer,
-        plan: &Plan,
-        executor: &mut dyn StepExecutor<Overlapped>,
-    ) -> Result<Vec<Receipt>> {
-        let mut request = serde_json::to_value(plan)?;
-        request["mode"] = json!("execute");
-        run_protocol::admit(
-            &serde_json::to_vec(&request)?,
-            &self.claim.binding,
-            Some(self.claim),
-            None,
-        )?;
-        if self.h2 {
-            return self.run_h2(writer, plan, executor);
-        }
-        let steps = &plan.steps;
-        let mut out: Vec<Receipt> = Vec::with_capacity(steps.len());
-        let mut lane: Vec<InLane> = Vec::new();
-        let mut serial = HashSet::new();
-        let (mut next, mut stopped, mut closed) = (0, false, None);
-        loop {
-            // One pass over the lane in ordinal order. The oldest open
-            // ordinal takes the shared whole-window sample. Only the front
-            // can reach the public record.
-            let mut at = 0;
-            while at < lane.len() {
-                let slot = lane[at];
-                let step = &steps[slot.index];
-                let mut window =
-                    writer.step(step, self.observation_end, self.poll_cut(slot.end))?;
-                match executor.execute(slot.index as u8, step, &mut window)? {
-                    Overlapped::Pending {
-                        anchored,
-                        closed: reason,
-                        end,
-                    } => {
-                        lane[at] = InLane {
-                            anchored,
-                            end: Some(end),
-                            ..slot
-                        };
-                        closed = closed.or(reason);
-                        at += 1;
-                    }
-                    Overlapped::Sealed => {
-                        lane[at].open = false;
-                        at += 1;
-                    }
-                    Overlapped::Terminal { receipt, public } => {
-                        require(at == 0, "event_order")?;
-                        lane.remove(0);
-                        if public {
-                            stopped |= !self.accept(plan, slot.index, *receipt, &mut out)?;
-                        }
-                    }
-                    Overlapped::Withdrawn | Overlapped::Staged { .. } => {
-                        return Err(Fault::refuse("event_order"));
-                    }
-                }
-            }
-            // A stop closes admission at once. What was sent still drains.
-            if stopped || next == steps.len() {
-                if lane.is_empty() {
-                    break;
-                }
-                continue;
-            }
-            let decision = admit(
-                plan,
-                next,
-                &lane,
-                self.max_in_flight,
-                serial.contains(&next),
-                closed,
-            );
-            self.note(next, decision, &lane);
-            if let Admit::Wait(_) = decision {
-                continue;
-            }
-            let step = &steps[next];
-            let mut window = writer.step(step, self.observation_end, self.dispatch_cut(next))?;
-            match executor.execute(next as u8, step, &mut window)? {
-                Overlapped::Pending {
-                    anchored,
-                    closed: reason,
-                    end,
-                } => {
-                    lane.push(InLane {
-                        index: next,
-                        open: true,
-                        anchored,
-                        end: Some(end),
-                    });
-                    closed = closed.or(reason);
-                    next += 1;
-                }
-                Overlapped::Sealed => {
-                    lane.push(InLane {
-                        index: next,
-                        open: false,
-                        anchored: false,
-                        end: None,
-                    });
-                    next += 1;
-                }
-                Overlapped::Terminal { receipt, public } => {
-                    require(public && lane.is_empty(), "event_order")?;
-                    stopped |= !self.accept(plan, next, *receipt, &mut out)?;
-                    next += 1;
-                }
-                Overlapped::Withdrawn => require(serial.insert(next), "event_order")?,
-                Overlapped::Staged { .. } => return Err(Fault::refuse("event_order")),
-            }
-        }
-        Ok(out)
-    }
-}
-
-#[cfg(test)]
-impl OverlapScheduler<'_> {
-    /// H2 only. One ordinal's proof is open at a time. Once its validated F
-    /// stands the next ordinal may take its motion, and that is all it
-    /// takes: the executor presses it only after the predecessor's verified
-    /// terminal is in the public record, or retires the move.
-    fn run_h2(
-        &mut self,
-        writer: &mut Writer,
-        plan: &Plan,
-        executor: &mut dyn StepExecutor<Overlapped>,
-    ) -> Result<Vec<Receipt>> {
-        let steps = &plan.steps;
-        let mut out: Vec<Receipt> = Vec::with_capacity(steps.len());
-        let mut head: Option<InLane> = None;
-        let mut staged: Option<(usize, Instant)> = None;
-        let mut serial = HashSet::new();
-        let (mut next, mut stopped, mut closed) = (0, false, None);
-        loop {
-            if let Some(slot) = head {
-                let step = &steps[slot.index];
-                let mut window =
-                    writer.step(step, self.observation_end, self.poll_cut(slot.end))?;
-                match executor.execute(slot.index as u8, step, &mut window)? {
-                    Overlapped::Pending {
-                        anchored,
-                        closed: reason,
-                        end,
-                    } => {
-                        head = Some(InLane {
-                            anchored,
-                            end: Some(end),
-                            ..slot
-                        });
-                        closed = closed.or(reason);
-                    }
-                    Overlapped::Terminal { receipt, public } => {
-                        head = None;
-                        if public {
-                            stopped |= !self.accept(plan, slot.index, *receipt, &mut out)?;
-                        }
-                    }
-                    _ => return Err(Fault::refuse("event_order")),
-                }
-            }
-            if let Some((index, end)) = staged {
-                // Its original deadline stays the cut of every later window.
-                let step = &steps[index];
-                let mut window =
-                    writer.step(step, self.observation_end, self.poll_cut(Some(end)))?;
-                match executor.execute(index as u8, step, &mut window)? {
-                    Overlapped::Staged { .. } => continue,
-                    Overlapped::Pending {
-                        anchored,
-                        closed: reason,
-                        end,
-                    } => {
-                        require(head.is_none(), "event_order")?;
-                        head = Some(InLane {
-                            index,
-                            open: true,
-                            anchored,
-                            end: Some(end),
-                        });
-                        closed = closed.or(reason);
-                        next = index + 1;
-                    }
-                    Overlapped::Terminal { receipt, public } => {
-                        require(public && head.is_none(), "event_order")?;
-                        stopped |= !self.accept(plan, index, *receipt, &mut out)?;
-                        next = index + 1;
-                    }
-                    // Retired unsent. Only the serial route may attempt it.
-                    Overlapped::Withdrawn => require(serial.insert(index), "event_order")?,
-                    Overlapped::Sealed => return Err(Fault::refuse("event_order")),
-                }
-                staged = None;
-                continue;
-            }
-            if stopped || next == steps.len() {
-                if head.is_none() {
-                    break;
-                }
-                continue;
-            }
-            let decision = h2_admit(plan, next, head, serial.contains(&next), closed);
-            self.note(next, decision, head.as_slice());
-            if let Admit::Wait(_) = decision {
-                continue;
-            }
-            let step = &steps[next];
-            let mut window = writer.step(step, self.observation_end, self.dispatch_cut(next))?;
-            match executor.execute(next as u8, step, &mut window)? {
-                Overlapped::Staged { end } => {
-                    require(decision == Admit::Stage, "event_order")?;
-                    staged = Some((next, end));
-                }
-                Overlapped::Pending {
-                    anchored,
-                    closed: reason,
-                    end,
-                } => {
-                    require(head.is_none(), "event_order")?;
-                    head = Some(InLane {
-                        index: next,
-                        open: true,
-                        anchored,
-                        end: Some(end),
-                    });
-                    closed = closed.or(reason);
-                    next += 1;
-                }
-                Overlapped::Terminal { receipt, public } => {
-                    require(public && head.is_none(), "event_order")?;
-                    stopped |= !self.accept(plan, next, *receipt, &mut out)?;
-                    next += 1;
-                }
-                Overlapped::Withdrawn => require(serial.insert(next), "event_order")?,
-                Overlapped::Sealed => return Err(Fault::refuse("event_order")),
-            }
-        }
-        Ok(out)
-    }
-}
-
-#[cfg(test)]
-struct Sent<'a> {
-    index: u8,
-    proposal: String,
-    region: Rect,
-    receipt: Receipt,
-    trace: StepTrace,
-    start: Instant,
-    // The public record's intent, when this ordinal opened it before input.
-    flight: Option<InFlight<'a>>,
-    sealed: bool,
-}
-
-/// One writer and one Lab record for the whole run. `sent` holds every lane
-/// ordinal that is pressed or sealed, in ordinal order.
-#[cfg(test)]
-struct Lab<'a> {
-    lane: overlap::Lane,
-    record: Overlap<'a>,
-    liveness: Box<dyn AppLiveness + 'a>,
-    session: String,
-    host: String,
-    sent: Vec<Sent<'a>>,
-    serial: HashSet<u8>,
-    // Receipts in the public record, and whether one of them is its stop.
-    public: usize,
-    stopped: bool,
-    outside: Vec<Value>,
-    // A lane input spent the grounding publication.
-    stale: bool,
-    // The H2-only schedule, and its one staged successor.
-    h2: bool,
-    staged: Option<Staged<'a>>,
-}
-
-/// H2: an ordinal whose single checked motion is real and whose press has
-/// not been attempted. `entry` holds its exact issued intent and the
-/// provisional receipt of the Lab record. `held` is spent by one resume.
-#[cfg(test)]
-struct Staged<'a> {
-    entry: Sent<'a>,
-    /// The deadline of the window that authorized the motion.
-    end: Instant,
-    held: Box<h2::Move>,
-}
-
-#[cfg(test)]
-impl<'a> Lab<'a> {
-    #[allow(clippy::too_many_arguments)]
-    fn open(
-        ledger: &'a Ledger,
-        scope: RunScope<'_>,
-        plan: &Plan,
-        plan_digest: &str,
-        depth: u8,
-        b: &mut Binding,
-        liveness: Box<dyn AppLiveness + 'a>,
-    ) -> Result<Option<Box<Self>>> {
-        // None of these refusals is a fault: the plan stays on the serial
-        // schedule, as it does without any opt-in.
-        if !overlap_depths().contains(&depth) {
-            return Ok(None);
-        }
-        let Some(lane) = overlap::Lane::arm(b)? else {
-            return Ok(None);
-        };
-        let Some(record) = ledger.admit_overlap(scope, plan, plan_digest, depth)? else {
-            overlap::Lane::disarm(b);
-            return Ok(None);
-        };
-        Ok(Some(Box::new(Self {
-            lane,
-            record,
-            liveness,
-            session: scope.session.to_owned(),
-            host: scope.incarnation.to_owned(),
-            sent: Vec::new(),
-            serial: HashSet::new(),
-            public: 0,
-            stopped: false,
-            outside: Vec::new(),
-            stale: false,
-            h2: false,
-            staged: None,
-        })))
-    }
-}
-
-#[cfg(test)]
-fn overlap_depths() -> std::ops::RangeInclusive<u8> {
-    crate::action::run_journal::overlap::DEPTHS
-}
-
-#[cfg(test)]
-impl<'a> GuiExecutor<'a, '_> {
-    fn lab(&mut self) -> Result<&mut Lab<'a>> {
-        self.lab
-            .as_deref_mut()
-            .ok_or_else(|| Fault::refuse("unsupported"))
-    }
-
-    fn barrier_failed(&mut self, error: Fault) -> Fault {
-        self.failed_barrier = true;
-        self.fence();
-        error
-    }
-
-    /// Dispatch one lane ordinal: fresh grounding after the previous ACK,
-    /// both intents synced before any motion, the same guards under the
-    /// grab, then the checked ACK. Its proof stays open in the window.
-    fn lane_dispatch(
-        &mut self,
-        index: u8,
-        step: &Step,
-        window: &mut StepWindow<'_>,
-    ) -> Result<Overlapped> {
-        let start = Instant::now();
-        let admitted = self
-            .journal
-            .plan()
-            .steps
-            .get(usize::from(index))
-            .ok_or_else(|| Fault::refuse("invalid_step_index"))?;
-        require(
-            serde_json::to_vec(step)? == serde_json::to_vec(admitted)?,
-            "run_body_changed",
-        )?;
-        overlap_cut("ground", index);
-        if self.lab()?.stale {
-            if self.grounding.reground(window).is_err() {
-                // Nothing was journaled or sent. The serial route grounds
-                // again and reports whatever it then finds.
-                window.check()?;
-                self.lab()?.serial.insert(index);
-                return Ok(Overlapped::Withdrawn);
-            }
-            self.lab()?.stale = false;
-        }
-        let proposal = token()?;
-        let ready = with_child_deadline(window.deadline(), || {
-            self.prepare(step, Some(&proposal), window)
-        });
-        let Ok(Ready::Visual(guard, p, _)) = ready else {
-            // Nothing was journaled or sent. Stale grounding is not a stop.
-            window.check()?;
-            let lab = self.lab()?;
-            lab.stale = true;
-            lab.serial.insert(index);
-            return Ok(Overlapped::Withdrawn);
-        };
-        let Some((_, region)) = overlap_shape(step) else {
-            return Err(Fault::refuse("unsupported_action"));
-        };
-        // With no proof open the lane starts over from this publication,
-        // before anything is journaled. A lane that lost its ordered
-        // evidence takes no input at all: the serial route runs this step.
-        let lab = self
-            .lab
-            .as_deref_mut()
-            .ok_or_else(|| Fault::refuse("unsupported"))?;
-        let rejoined = with_child_deadline(window.deadline(), || {
-            lab.lane.rejoin(self.grounding.binding)
-        });
-        if rejoined.is_err() || lab.lane.closed().is_some() {
-            window.check()?;
-            lab.stale = true;
-            lab.serial.insert(index);
-            return Ok(Overlapped::Withdrawn);
-        }
-        let b = &*self.grounding.binding;
-        let (epoch, sequence) = (b.control, b.sequence);
-        let frame_id = b.grant.as_ref().map(|g| g.0.clone());
-        let head = self.lab()?.sent.is_empty();
-        // The public record stays single-intent: only the head opens it
-        // before input. A later ordinal's durable intent is the Lab's.
-        let flight = if head {
-            match self.journal.begin(index, Some(&proposal), epoch, sequence) {
-                Ok((_, flight)) => Some(flight),
-                Err(error) => return Err(self.barrier_failed(error)),
-            }
-        } else {
-            None
-        };
-        if let Err(error) = self.lab()?.record.intent(index, &proposal, epoch, sequence) {
-            return Err(self.barrier_failed(error));
-        }
-        let lab = self
-            .lab
-            .as_deref_mut()
-            .ok_or_else(|| Fault::refuse("unsupported"))?;
-        let mut r = lab.record.provisional(index)?;
-        r.dispatch_count = Some(0);
-        let run = &mut self.grounding;
-        let mut trace = StepTrace::new(index, Route::Visual);
-        trace.frame_id = frame_id;
-        let strict = !lab.lane.is_empty();
-        let mut record = json!({"dispatch_count":0});
-        lab.lane.mark(
-            "intent",
-            index,
-            json!({"proposal_id":proposal,"strict":strict}),
-        );
-        overlap_cut("intent", index);
-        let sent = with_child_deadline(window.deadline(), || {
-            reserve(&r)?;
-            window.check()?;
-            let (f, rgb) = run.sample()?;
-            lab.lane.ground(f, rgb);
-            if let Some(reason) = lab.lane.closed() {
-                // This very publication shows paint outside the union of
-                // open regions. No motion or press enters a closed window:
-                // the step is withdrawn unsent and runs after the drain.
-                return Err(Fault::refuse(reason));
-            }
-            lab.lane.input();
-            trace.input_ns = Some(mono_ns());
-            let hover = RunHover {
-                motion: Stamp {
-                    generation: epoch,
-                    sequence,
-                },
-                window,
-                // No hover witness shortens this wait in the lane.
-                terminal: &|_, _| Ok(false),
-            };
-            run.dispatch_visual(&guard, &p, &mut record, hover, strict)
-        });
-        let end = window.deadline();
-        let entry = Sent {
-            index,
-            proposal,
-            region,
-            receipt: r,
-            trace,
-            start,
-            flight,
-            sealed: false,
-        };
-        self.lane_outcome(entry, record, &p.frame, epoch, false, sent, end)
-    }
-
-    /// Account for one press attempt. A checked ACK opens this ordinal's
-    /// proof in the lane. Anything else is a proved no-send left to the
-    /// serial route, or this ordinal's own factual terminal. `moved` is a
-    /// real motion this attempt had already made before the call.
-    #[allow(clippy::too_many_arguments)]
-    fn lane_outcome(
-        &mut self,
-        mut entry: Sent<'a>,
-        mut record: Value,
-        frame: &str,
-        epoch: u64,
-        moved: bool,
-        sent: Result<(overlap::Sent, bool)>,
-        end: Instant,
-    ) -> Result<Overlapped> {
-        let lab = self
-            .lab
-            .as_deref_mut()
-            .ok_or_else(|| Fault::refuse("unsupported"))?;
-        let (index, start, head) = (entry.index, entry.start, entry.flight.is_some());
-        lab.stale = true;
-        let r = &mut entry.receipt;
-        r.motion = moved || record["motion"] == true;
-        let b = &mut *self.grounding.binding;
-        if b.uncertain {
-            r.dispatch_count = None;
-        } else if record["dispatch_count"] == 1 {
-            r.dispatch_count = Some(1);
-            let ack = &record["ack"];
-            if ack["frame_id"] == frame
-                && ack["control_epoch"].as_u64() == epoch.checked_add(1)
-                && ack["events"].as_u64().is_some_and(|n| n > 0)
-                && ack["native"] == "checked_xtest"
-            {
-                entry.trace.ack_ns = record["dispatch_end_mono_ns"].as_u64();
-                r.ack = Some(true);
-            } else {
-                b.uncertain = true;
-                r.dispatch_count = None;
-            }
-        }
-        if r.dispatch_count == Some(0) && !r.motion {
-            entry.trace.input_ns = None;
-        }
-        match sent {
-            Ok((sent, clean)) if entry.receipt.ack == Some(true) => {
-                lab.lane.mark(
-                    "ack",
-                    index,
-                    json!({"ack_ns":entry.trace.ack_ns,"input_ns":entry.trace.input_ns,
-                        "hover_clean":clean,"proposal_id":entry.proposal}),
-                );
-                lab.lane
-                    .pressed(b, index, end, clean, sent, record["ack"].take());
-                lab.sent.push(entry);
-                Ok(Overlapped::Pending {
-                    anchored: false,
-                    closed: lab.lane.closed(),
-                    end,
-                })
-            }
-            outcome => {
-                let fault = outcome
-                    .err()
-                    .unwrap_or_else(|| Fault::refuse("delivery_uncertain"));
-                let sent = entry.receipt.dispatch_count != Some(0);
-                if !sent && !head {
-                    // A proved no-send with predecessors open. Record it and
-                    // leave this ordinal to the serial route after the drain.
-                    let withdrawn = lab.record.withdraw(
-                        index,
-                        &entry.proposal,
-                        entry.receipt.motion,
-                        &reason(&fault),
-                    );
-                    // The public trace has one row per public receipt. This
-                    // attempt's own milestones stay with the Lab's.
-                    lab.lane.mark(
-                        "withdrawn",
-                        index,
-                        json!({"reason":reason(&fault),"motion":entry.receipt.motion,
-                            "trace":entry.trace}),
-                    );
-                    lab.serial.insert(index);
-                    return match withdrawn {
-                        Ok(()) => Ok(Overlapped::Withdrawn),
-                        Err(error) => Err(self.barrier_failed(error)),
-                    };
-                }
-                // Its own factual terminal: a known refusal for the head, or
-                // possible delivery under the binding's fence.
-                let uncertain = b.uncertain || entry.receipt.dispatch_count.is_none();
-                stamp(b, &mut entry.receipt);
-                entry.receipt.elapsed_ms = duration_ms(start.elapsed());
-                stop(&mut entry.receipt, &fault, uncertain);
-                if uncertain {
-                    lab.lane.abandon("delivery_uncertain");
-                }
-                lab.sent.push(entry);
-                let at = lab.sent.len() - 1;
-                self.seal_written(at, None)?;
-                if at == 0 {
-                    self.publish()
-                } else {
-                    Ok(Overlapped::Sealed)
-                }
-            }
-        }
-    }
-
-    /// H2: one checked motion for the next ordinal while the validated F of
-    /// its predecessor stands and that proof is still open. It grounds on a
-    /// fresh publication after the predecessor's ACK and syncs the Lab's
-    /// intent first. The same guards run under the grab, and the move is
-    /// then recorded instead of waited on. Nothing is pressed here.
-    fn lane_stage(
-        &mut self,
-        index: u8,
-        step: &Step,
-        window: &mut StepWindow<'_>,
-    ) -> Result<Overlapped> {
-        let start = Instant::now();
-        let admitted = self
-            .journal
-            .plan()
-            .steps
-            .get(usize::from(index))
-            .ok_or_else(|| Fault::refuse("invalid_step_index"))?;
-        require(
-            serde_json::to_vec(step)? == serde_json::to_vec(admitted)?,
-            "run_body_changed",
-        )?;
-        overlap_cut("ground", index);
-        let lab = self.lab()?;
-        // Exactly one open predecessor, anchored now, and room in this
-        // step's own window for the whole hover window from the motion.
-        let eligible = index
-            .checked_sub(1)
-            .is_some_and(|before| lab.lane.oldest() == Some(before) && lab.lane.anchored(before))
-            && lab.sent.len() == 1
-            && lab.staged.is_none()
-            && window.deadline().saturating_duration_since(start) >= RASTER_STABILITY + h2::ROOM;
-        if !eligible {
-            // Nothing was journaled or sent. It runs after the drain.
-            window.check()?;
-            lab.lane.mark("unstaged", index, json!({}));
-            lab.serial.insert(index);
-            return Ok(Overlapped::Withdrawn);
-        }
-        if lab.stale {
-            if self.grounding.reground(window).is_err() {
-                window.check()?;
-                self.lab()?.serial.insert(index);
-                return Ok(Overlapped::Withdrawn);
-            }
-            self.lab()?.stale = false;
-        }
-        let proposal = token()?;
-        let ready = with_child_deadline(window.deadline(), || {
-            self.prepare(step, Some(&proposal), window)
-        });
-        let Ok(Ready::Visual(guard, p, _)) = ready else {
-            window.check()?;
-            let lab = self.lab()?;
-            lab.stale = true;
-            lab.serial.insert(index);
-            return Ok(Overlapped::Withdrawn);
-        };
-        let Some((_, region)) = overlap_shape(step) else {
-            return Err(Fault::refuse("unsupported_action"));
-        };
-        if self.lab()?.lane.closed().is_some() {
-            window.check()?;
-            let lab = self.lab()?;
-            lab.stale = true;
-            lab.serial.insert(index);
-            return Ok(Overlapped::Withdrawn);
-        }
-        let b = &*self.grounding.binding;
-        let (epoch, sequence) = (b.control, b.sequence);
-        let frame_id = b.grant.as_ref().map(|g| g.0.clone());
-        // The durable intent of this ordinal, before its motion. The public
-        // record still holds the predecessor's open intent.
-        if let Err(error) = self.lab()?.record.intent(index, &proposal, epoch, sequence) {
-            return Err(self.barrier_failed(error));
-        }
-        let lab = self
-            .lab
-            .as_deref_mut()
-            .ok_or_else(|| Fault::refuse("unsupported"))?;
-        let mut r = lab.record.provisional(index)?;
-        r.dispatch_count = Some(0);
-        let run = &mut self.grounding;
-        let mut trace = StepTrace::new(index, Route::Visual);
-        trace.frame_id = frame_id;
-        let mut record = json!({"dispatch_count":0});
-        lab.lane.mark(
-            "intent",
-            index,
-            json!({"proposal_id":proposal,"strict":true,"h2":true}),
-        );
-        overlap_cut("intent", index);
-        let sent = with_child_deadline(window.deadline(), || {
-            reserve(&r)?;
-            window.check()?;
-            let (f, rgb) = run.sample()?;
-            lab.lane.ground(f, rgb);
-            if let Some(reason) = lab.lane.closed() {
-                return Err(Fault::refuse(reason));
-            }
-            // From here a reset of the open proof is no longer its own.
-            lab.lane.input();
-            trace.input_ns = Some(mono_ns());
-            run.binding.dead.h2 = Some(h2::Slot::Stage);
-            let hover = RunHover {
-                motion: Stamp {
-                    generation: epoch,
-                    sequence,
-                },
-                window,
-                terminal: &|_, _| Ok(false),
-            };
-            let moved = run.dispatch_visual(&guard, &p, &mut record, hover, true);
-            if matches!(&moved, Err(fault) if fault.code == h2::STAGED) {
-                // The move is staged only in a window that outlived its motion.
-                overlap_cut("staging", index);
-                window.check()?;
-            }
-            moved
-        });
-        let slot = run.binding.dead.h2.take();
-        let end = window.deadline();
-        let mut entry = Sent {
-            index,
-            proposal,
-            region,
-            receipt: r,
-            trace,
-            start,
-            flight: None,
-            sealed: false,
-        };
-        match (sent, slot) {
-            (Err(fault), Some(h2::Slot::Staged(held)))
-                if fault.code == h2::STAGED
-                    && record["motion"] == true
-                    && record["dispatch_count"] == 0
-                    && !run.binding.uncertain =>
-            {
-                lab.stale = true;
-                entry.receipt.motion = true;
-                lab.lane.moved(held.at);
-                lab.lane.mark(
-                    "motion",
-                    index,
-                    json!({"proposal_id":entry.proposal,"at_ns":held.at_ns}),
-                );
-                lab.staged = Some(Staged { entry, end, held });
-                overlap_cut("motion", index);
-                Ok(Overlapped::Staged { end })
-            }
-            // No recorded move: a proved no-send beside the open predecessor.
-            (sent, _) => {
-                if record["motion"] == true {
-                    // The pointer may still have moved before the fault. As
-                    // after a staged move, no application reply from before
-                    // it may close the open proof.
-                    lab.lane.moved(Instant::now());
-                }
-                self.lane_outcome(entry, record, &p.frame, epoch, false, sent, end)
-            }
-        }
-    }
-
-    /// H2: retire the staged move unsent. The Lab record keeps the real
-    /// motion with a known zero dispatch on its own proposal. The move
-    /// itself is dropped here and can ground nothing afterwards.
-    fn retire_staged(&mut self, why: &str) -> Result<Overlapped> {
-        let lab = self.lab()?;
-        let Some(Staged { entry, .. }) = lab.staged.take() else {
-            return Err(Fault::refuse("event_order"));
-        };
-        let withdrawn = lab.record.withdraw(entry.index, &entry.proposal, true, why);
-        lab.lane.mark(
-            "withdrawn",
-            entry.index,
-            json!({"reason":why,"motion":true,"h2":true,"proposal_id":entry.proposal,
-                "trace":entry.trace}),
-        );
-        lab.serial.insert(entry.index);
-        lab.stale = true;
-        match withdrawn {
-            Ok(()) => Ok(Overlapped::Withdrawn),
-            Err(error) => Err(self.barrier_failed(error)),
-        }
-    }
-
-    /// H2: the writer is gone after the predecessor's verified public
-    /// terminal and before any press. The staged ordinal is the next public
-    /// one: seal its own factual no-send, on the proposal its motion had.
-    fn staged_stop(&mut self, fault: &Fault) -> Result<()> {
-        let lab = self.lab()?;
-        require(lab.sent.is_empty() && !lab.stopped, "event_order")?;
-        let Some(Staged { mut entry, .. }) = lab.staged.take() else {
-            return Err(Fault::refuse("event_order"));
-        };
-        let (epoch, sequence) = (entry.receipt.epoch[0], entry.receipt.sequence[0]);
-        match self
-            .journal
-            .begin(entry.index, Some(&entry.proposal), epoch, sequence)
-        {
-            Ok((_, flight)) => entry.flight = Some(flight),
-            Err(error) => return Err(self.barrier_failed(error)),
-        }
-        stamp(self.grounding.binding, &mut entry.receipt);
-        entry.receipt.elapsed_ms = duration_ms(entry.start.elapsed());
-        stop(&mut entry.receipt, fault, false);
-        let lab = self.lab()?;
-        lab.lane.mark(
-            "unpressed",
-            entry.index,
-            json!({"reason":entry.receipt.reason,"proposal_id":entry.proposal}),
-        );
-        lab.sent.push(entry);
-        self.seal_written(0, None)?;
-        self.publish().map(drop)
-    }
-
-    /// H2: the press half of a staged ordinal. While its predecessor is in
-    /// the lane it only waits, or retires the move. After the predecessor's
-    /// verified public terminal it grounds again on a fresh publication,
-    /// checks erratum 2 against the baseline bound before the motion, opens
-    /// its own public intent and re-enters the ordinary wait and final
-    /// guard with the recorded move. That move is spent by this one call.
-    fn lane_press(
-        &mut self,
-        index: u8,
-        step: &Step,
-        window: &mut StepWindow<'_>,
-    ) -> Result<Overlapped> {
-        let lab = self.lab()?;
-        let Some(staged) = lab.staged.as_ref() else {
-            return Err(Fault::refuse("invalid_step_index"));
-        };
-        let end = staged.end;
-        let (proposal, epoch, sequence) = (
-            staged.entry.proposal.clone(),
-            staged.entry.receipt.epoch[0],
-            staged.entry.receipt.sequence[0],
-        );
-        // Its original deadline, never a later window's.
-        let expired = Instant::now() >= end || window.deadline() > end;
-        let waiting = !lab.sent.is_empty();
-        let retire = if let Some(reason) = lab.lane.closed() {
-            Some(reason)
-        } else if expired {
-            Some("deadline")
-        } else if !waiting && lab.stopped {
-            Some("predecessor_unproved")
-        } else {
-            None
-        };
-        if let Some(reason) = retire {
-            return self.retire_staged(reason);
-        }
-        if waiting {
-            return Ok(Overlapped::Staged { end });
-        }
-        let admitted = self
-            .journal
-            .plan()
-            .steps
-            .get(usize::from(index))
-            .ok_or_else(|| Fault::refuse("invalid_step_index"))?;
-        require(
-            serde_json::to_vec(step)? == serde_json::to_vec(admitted)?,
-            "run_body_changed",
-        )?;
-        overlap_cut("resume", index);
-        // A fresh observation and grant after the predecessor's terminal.
-        // A cancelled or expired run leaves the move to abort_lane.
-        if self.grounding.reground(window).is_err() {
-            window.check()?;
-            return self.retire_staged("stale_frame");
-        }
-        self.lab()?.stale = false;
-        let ready = with_child_deadline(window.deadline(), || {
-            self.prepare(step, Some(&proposal), window)
-        });
-        let (guard, p) = match ready {
-            Ok(Ready::Visual(guard, p, _)) => (guard, p),
-            Ok(_) => return self.retire_staged("unsupported_action"),
-            Err(fault) => {
-                window.check()?;
-                return self.retire_staged(&reason(&fault));
-            }
-        };
-        let lab = self
-            .lab
-            .as_deref_mut()
-            .ok_or_else(|| Fault::refuse("unsupported"))?;
-        let run = &mut self.grounding;
-        // Everything checked before the public record names this proposal
-        // can still be retired to the serial route.
-        let checked = with_child_deadline(window.deadline(), || {
-            lab.lane.rejoin(run.binding)?;
-            if let Some(reason) = lab.lane.closed() {
-                return Err(Fault::refuse(reason));
-            }
-            let held = &lab
-                .staged
-                .as_ref()
-                .ok_or_else(|| Fault::refuse("event_order"))?
-                .held;
-            let b = &*run.binding;
-            require(
-                b.control == epoch && (b.geometry, b.control) == held.issued,
-                "stale_frame",
-            )?;
-            // The pointer still rests where the recorded move left it.
-            let pointer = b.x.query_pointer(x11::root(&b.x))?.reply()?;
-            require(
-                pointer.same_screen && (pointer.root_x, pointer.root_y) == held.point,
-                "input_state_changed",
-            )?;
-            let (f, rgb) = run.sample()?;
-            require(
-                RasterProof::crop(f, rgb, held.region)? == held.baseline,
-                overlap::UNQUALIFIED,
-            )?;
-            lab.lane.ground(f, rgb);
-            match lab.lane.closed() {
-                Some(reason) => Err(Fault::refuse(reason)),
-                None => window.check(),
-            }
-        });
-        if let Err(fault) = checked {
-            window.check()?;
-            return self.retire_staged(&reason(&fault));
-        }
-        let frame_id = run.binding.grant.as_ref().map(|g| g.0.clone());
-        // The public record's own intent, on the stamps the Lab intent named.
-        let flight = match self.journal.begin(index, Some(&proposal), epoch, sequence) {
-            Ok((_, flight)) => flight,
-            Err(error) => return Err(self.barrier_failed(error)),
-        };
-        let lab = self
-            .lab
-            .as_deref_mut()
-            .ok_or_else(|| Fault::refuse("unsupported"))?;
-        let Some(Staged {
-            mut entry, held, ..
-        }) = lab.staged.take()
-        else {
-            return Err(Fault::refuse("event_order"));
-        };
-        entry.flight = Some(flight);
-        entry.trace.frame_id = frame_id;
-        lab.lane
-            .mark("resume", index, json!({"proposal_id":entry.proposal}));
-        overlap_cut("press", index);
-        let run = &mut self.grounding;
-        let mut record = json!({"dispatch_count":0});
-        let motion = held.motion;
-        let mut held = Some(held);
-        let sent = with_child_deadline(window.deadline(), || {
-            window.check()?;
-            run.binding.dead.h2 = held.take().map(h2::Slot::Resume);
-            let hover = RunHover {
-                motion,
-                window,
-                // No hover witness shortens the window from the real motion.
-                terminal: &|_, _| Ok(false),
-            };
-            run.dispatch_visual(&guard, &p, &mut record, hover, true)
-        });
-        // The recorded move is spent, whatever the final guard found.
-        run.binding.dead.h2 = None;
-        self.lane_outcome(entry, record, &p.frame, epoch, true, sent, end)
-    }
-
-    // The Lab terminal for a receipt that is already complete.
-    fn seal_written(&mut self, at: usize, taint: Option<&'static str>) -> Result<()> {
-        let lab = self.lab()?;
-        let entry = &mut lab.sent[at];
-        overlap_cut("terminal", entry.index);
-        let written = lab.record.terminal(&entry.receipt, taint);
-        entry.trace.commit_ns = Some(mono_ns());
-        entry.sealed = true;
-        lab.lane.mark(
-            "terminal",
-            entry.index,
-            json!({"status":entry.receipt.status,"reason":entry.receipt.reason,"taint":taint,
-                "proposal_id":entry.proposal,"dispatch_count":entry.receipt.dispatch_count}),
-        );
-        written.map_err(|error| self.barrier_failed(error))
-    }
-
-    /// This ordinal's own factual outcome, after its ACK, proof and custody.
-    fn seal(&mut self, at: usize, verdict: overlap::Verdict) -> Result<()> {
-        let lab = self
-            .lab
-            .as_deref_mut()
-            .ok_or_else(|| Fault::refuse("unsupported"))?;
-        let b = &mut *self.grounding.binding;
-        let index = lab.sent[at].index;
-        let ordinal = lab.lane.retire(b, index);
-        // An overlapped receipt closes at its successor's input publication
-        // when one was sent, which is the frame the next intent names.
-        let successor = lab
-            .sent
-            .get(at + 1)
-            .map(|next| &next.receipt)
-            .or(lab.staged.as_ref().map(|staged| &staged.entry.receipt))
-            .filter(|next| next.index == index + 1)
-            .map(|next| next.sequence[0]);
-        let entry = &mut lab.sent[at];
-        let r = &mut entry.receipt;
-        r.elapsed_ms = duration_ms(entry.start.elapsed());
-        let mut taint = ordinal.as_ref().and_then(|o| o.taint);
-        match verdict {
-            overlap::Verdict::Settled(proof) if !b.uncertain => {
-                let proof = *proof;
-                r.epoch[1] = r.epoch[0].saturating_add(1);
-                r.sequence[1] = successor.unwrap_or(proof.sequence);
-                r.status = Settled;
-                r.custody = Custody::Released;
-                r.reason = "verified".into();
-                r.native_outcome = Some("verified".into());
-                r.stability_policy = Some("full-region".into());
-                r.stability_ms = Some(joined_stability_ms(proof.proved_ns).min(r.elapsed_ms));
-                r.evidence_digest = Some(frame::digest(&serde_json::to_vec(&(
-                    &r.proposal_id,
-                    &r.action_digest,
-                    &r.expectation_digest,
-                    &proof.frame,
-                    &proof.frame_sha256,
-                    &proof.effect,
-                ))?));
-                entry.trace.effect_ns = Some(proof.proved_ns);
-                entry.trace.visible_sha256 = Some(proof.visible);
-                entry.trace.successor_id = Some(proof.frame);
-                RUN_EVIDENCE.with_borrow_mut(|evidence| {
-                    evidence.insert(
-                        index,
-                        Evidence {
-                            frame_sha256: proof.frame_sha256,
-                            proof: proof.effect,
-                            wait: None,
-                        },
-                    );
-                });
-                taint = None;
-            }
-            overlap::Verdict::Settled(_) => {
-                stamp(b, r);
-                stop(r, &Fault::refuse("delivery_uncertain"), true);
-            }
-            overlap::Verdict::Unproved(why) => {
-                stamp(b, r);
-                stop(r, &Fault::refuse(why), b.uncertain);
-            }
-            overlap::Verdict::Open => return Err(Fault::refuse("event_order")),
-        }
-        if let Some(ordinal) = &ordinal {
-            lab.lane
-                .mark("proof", index, json!({"marks":ordinal.marks,"taint":taint}));
-        }
-        self.seal_written(at, taint)
-    }
-
-    /// Move the front lane ordinal into the public record, in ordinal order.
-    /// Beyond a stop the public reply cannot carry it: the Lab record does.
-    fn publish(&mut self) -> Result<Overlapped> {
-        let lab = self
-            .lab
-            .as_deref_mut()
-            .ok_or_else(|| Fault::refuse("unsupported"))?;
-        require(lab.sent.first().is_some_and(|s| s.sealed), "event_order")?;
-        let entry = lab.sent.remove(0);
-        let receipt = Receipt::decode(&entry.receipt.encode()?)?;
-        let success = receipt.status == Settled;
-        let public = !lab.stopped;
-        overlap_cut("publish", entry.index);
-        if public {
-            // Reserve the next lane ordinal's exact proposal in the same
-            // barrier, when it was grounded on this receipt's closing stamps.
-            let next = lab
-                .sent
-                .first()
-                .filter(|next| {
-                    success
-                        && next.index == entry.index + 1
-                        && (next.receipt.epoch[0], next.receipt.sequence[0])
-                            == (receipt.epoch[1], receipt.sequence[1])
-                })
-                .map(|next| next.proposal.clone());
-            let flight = match entry.flight {
-                Some(flight) => Ok(flight),
-                None => self
-                    .journal
-                    .begin(
-                        entry.index,
-                        Some(&entry.proposal),
-                        receipt.epoch[0],
-                        receipt.sequence[0],
-                    )
-                    .map(|(_, flight)| flight),
-            };
-            let finished = flight.and_then(|flight| {
-                self.journal
-                    .finish(entry.receipt, next.as_deref(), flight)
-                    .map(drop)
-            });
-            if let Err(error) = finished {
-                return Err(self.barrier_failed(error));
-            }
-            lab.public += 1;
-            lab.stopped = !success;
-            self.trace.push(entry.trace);
-            if success {
-                self.slots.push(entry.index);
-                self.grounding.overlapped_commit(entry.region)?;
-            }
-        } else {
-            lab.outside
-                .push(json!({"index":entry.index,"proposal_id":entry.proposal,
-                "status":receipt.status,"reason":receipt.reason,"custody":receipt.custody,
-                "dispatch_count":receipt.dispatch_count,"ack":receipt.ack,
-                "receipt_sha256":frame::digest(&receipt.encode()?),"trace":entry.trace}));
-        }
-        lab.lane
-            .mark("published", entry.index, json!({"public":public}));
-        if receipt.status == InputUncertain {
-            self.fence();
-        }
-        Ok(Overlapped::Terminal {
-            receipt: Box::new(receipt),
-            public,
-        })
-    }
-
-    fn lane_poll(&mut self, index: u8, window: &mut StepWindow<'_>) -> Result<Overlapped> {
-        let lab = self
-            .lab
-            .as_deref_mut()
-            .ok_or_else(|| Fault::refuse("unsupported"))?;
-        let at = lab
-            .sent
-            .iter()
-            .position(|s| s.index == index)
-            .ok_or_else(|| Fault::refuse("invalid_step_index"))?;
-        if !lab.sent[at].sealed {
-            let b = &mut *self.grounding.binding;
-            // The shared sample, its pause and the application reply run
-            // only in a window cut at this ordinal's original deadline. The
-            // window minted to seal an expiring ordinal is later than that
-            // and never advances F, G or J.
-            let end = lab.lane.end(index);
-            let own = end.is_some_and(|end| Instant::now() < end && window.deadline() <= end);
-            let oldest = lab.lane.oldest() == Some(index);
-            if oldest && own && !b.uncertain {
-                let sampled: Result<()> = with_child_deadline(window.deadline(), || {
-                    lab.lane.pause(window)?;
-                    // A joined reply asks for one more sample at once: J.
-                    // Anything still open after it waits for the next pass.
-                    for _ in 0..2 {
-                        if !lab.lane.probe(
-                            b,
-                            &lab.session,
-                            &lab.host,
-                            lab.liveness.as_mut(),
-                            window,
-                        )? {
-                            break;
-                        }
-                    }
-                    Ok(())
-                });
-                match sampled {
-                    Err(error) if error.code == CHILD_DEADLINE => (),
-                    // The ordinal's own original deadline. Its verdict below
-                    // is the factual one. The run's clock is checked again
-                    // by the next window.
-                    Err(error)
-                        if error.code == "deadline"
-                            && lab.lane.end(index).is_some_and(|end| Instant::now() >= end) => {}
-                    other => other?,
-                }
-            }
-            if b.uncertain {
-                lab.lane.abandon("delivery_uncertain");
-            }
-            match lab.lane.verdict(index) {
-                overlap::Verdict::Open => {
-                    if let Some(end) = end.filter(|_| oldest && !own) {
-                        // Wait out the last instants of its deadline unsampled.
-                        std::thread::sleep(
-                            end.saturating_duration_since(Instant::now())
-                                .min(Duration::from_millis(5)),
-                        );
-                    }
-                    return Ok(Overlapped::Pending {
-                        anchored: lab.lane.anchored(index),
-                        closed: lab.lane.closed(),
-                        end: end.unwrap_or_else(Instant::now),
-                    });
-                }
-                verdict => self.seal(at, verdict)?,
-            }
-        }
-        if at == 0 {
-            self.publish()
-        } else {
-            Ok(Overlapped::Sealed)
-        }
-    }
-
-    /// A barrier, a withdrawn ordinal or a closed lane: the ordinary guarded
-    /// serial route, on fresh grounding after a complete drain.
-    fn lane_serial(
-        &mut self,
-        index: u8,
-        step: &Step,
-        window: &mut StepWindow<'_>,
-    ) -> Result<Overlapped> {
-        require(self.lab()?.sent.is_empty(), "overlap_barrier")?;
-        if self.lab()?.stale {
-            match self.grounding.reground(window) {
-                Ok(()) => self.lab()?.stale = false,
-                Err(error) => {
-                    self.stop.get_or_insert(error);
-                }
-            }
-        }
-        self.lab()?.lane.mark("serial", index, json!({}));
-        let receipt = StepExecutor::<Receipt>::execute(self, index, step, window)?;
-        let lab = self.lab()?;
-        lab.public += 1;
-        lab.stopped = !matches!(receipt.status, Settled | Passed);
-        Ok(Overlapped::Terminal {
-            receipt: Box::new(receipt),
-            public: true,
-        })
-    }
-
-    /// The scheduler lost its writer. Every lane ordinal already sent still
-    /// gets its own terminal. Returns the next public ordinal and whether
-    /// the public record already has its stop.
-    fn abort_lane(&mut self, fault: &Fault) -> Result<Option<(usize, bool)>> {
-        if self.lab.is_none() {
-            return Ok(None);
-        }
-        let why = match fault.code.as_str() {
-            "cancelled" => "cancelled",
-            "disconnected" => "disconnected",
-            "deadline" => "deadline",
-            "takeover" => "takeover",
-            "closed" => "closed",
-            "input_uncertain" => "input_uncertain",
-            _ => "run_stopped",
-        };
-        self.lab()?.lane.abandon(why);
-        for at in 0..self.lab()?.sent.len() {
-            if !self.lab()?.sent[at].sealed {
-                let index = self.lab()?.sent[at].index;
-                let verdict = self.lab()?.lane.verdict(index);
-                self.seal(at, verdict)?;
-            }
-        }
-        while !self.lab()?.sent.is_empty() {
-            self.publish()?;
-        }
-        // H2: the staged move never pressed. Beyond a public stop the Lab
-        // record carries it. Otherwise it is the next public ordinal.
-        if self.lab()?.staged.is_some() {
-            if self.lab()?.stopped {
-                self.retire_staged(why)?;
-            } else {
-                self.staged_stop(fault)?;
-            }
-        }
-        let lab = self.lab()?;
-        Ok(Some((lab.public, lab.stopped)))
-    }
-
-    fn lab_report(&mut self, decisions: Option<Vec<Value>>) -> Option<Value> {
-        let lab = self.lab.as_deref_mut()?;
-        overlap::Lane::disarm(self.grounding.binding);
-        let mut serial: Vec<_> = lab.serial.iter().copied().collect();
-        serial.sort_unstable();
-        Some(
-            json!({"max_in_flight":lab.record.max_in_flight(),"h2":lab.h2,
-            "boundaries":std::mem::take(&mut lab.lane.log),
-            "decisions":decisions,"measure":lab.lane.measure,"syncs":lab.record.syncs,
-            "outside_prefix":std::mem::take(&mut lab.outside),"serial_route":serial,
-            "public_receipts":lab.public,"public_stop":lab.stopped}),
-        )
-    }
-}
-
-#[cfg(test)]
-impl StepExecutor<Overlapped> for GuiExecutor<'_, '_> {
-    fn execute(
-        &mut self,
-        index: u8,
-        step: &Step,
-        window: &mut StepWindow<'_>,
-    ) -> Result<Overlapped> {
-        let lab = self.lab()?;
-        let staged = lab.staged.as_ref().is_some_and(|s| s.entry.index == index);
-        let stage = lab.h2 && !lab.sent.is_empty();
-        if lab.sent.iter().any(|s| s.index == index) {
-            self.lane_poll(index, window)
-        } else if staged {
-            self.lane_press(index, step, window)
-        } else if lab.serial.contains(&index)
-            || lab.lane.closed().is_some()
-            || overlap_shape(step).is_none()
-            || self.stop.is_some()
-        {
-            self.lane_serial(index, step, window)
-        } else if stage {
-            self.lane_stage(index, step, window)
-        } else {
-            self.lane_dispatch(index, step, window)
-        }
-    }
-}
-
-#[cfg(test)]
-impl RunJob {
-    /// The Lab record's durable facts for one run, as a rejoin reads them.
-    pub fn overlap_evidence(&self, run_id: &str) -> Result<Option<Value>> {
-        self.ledger.overlap_evidence(self.scope(), run_id)
-    }
-}
-
+/// A step by picture as a proposal on the current picture, which can lie `shift` pixels away
+/// from the one that the plan was made for.
 fn visual_proposal(
     step: &Step,
-    guard: &VisualGuard<'_>,
-    f: &Frame,
-    run: &str,
+    (x, y): (u16, u16),
+    region: Rect,
+    shift: (i32, i32),
+    run: &Grounding<'_>,
     proposal: &str,
 ) -> Result<Box<Proposal>> {
-    let (x, y) = guard.point;
+    let f = run.frame()?;
+    let visual = run.binding.visual.as_ref();
+    let run = &visual.ok_or_else(|| Fault::refuse("stale_target"))?.run;
+    let moved = |x: u32, y: u32| {
+        let at = |v: u32, by: i32| u16::try_from(i64::from(v) + i64::from(by));
+        match (at(x, shift.0), at(y, shift.1)) {
+            (Ok(x), Ok(y)) => Ok(json!({"x":x,"y":y})),
+            _ => Err(Fault::refuse("stale_region")),
+        }
+    };
     let mut action = json!({"x":null,"y":null,"keysym":null,"text":null,"ms":null,"element_id":null,"mark_id":null});
     let (kind, point) = match &step.action {
         Command::ClickAt {} => ("click_at", true),
         Command::RightClick {} => ("right_click", true),
+        Command::DoubleClick {} => ("double_click", true),
+        Command::Drag { to } => {
+            action["from"] = json!({"x":x,"y":y});
+            action["to"] = moved(to.x, to.y)?;
+            ("drag", false)
+        }
         Command::Scroll { dx, dy } => {
             action["dx"] = json!(dx);
             action["dy"] = json!(dy);
             ("scroll", true)
         }
-        Command::Hold(hold) => {
+        Command::Hold(hold) | Command::HoldHere(hold) => {
             action["hold"] = json!(hold);
-            ("hold", true)
+            if shift != (0, 0) && !hold.path.is_empty() {
+                let path = hold.path.iter().map(|p| moved(p.x.into(), p.y.into()));
+                action["hold"]["path"] = json!(path.collect::<Result<Vec<_>>>()?);
+            }
+            ("hold", matches!(step.action, Command::Hold(..)))
         }
-        Command::Type { text, .. } => {
+        Command::Type { text, paste, .. } => {
             action["text"] = json!(text);
+            if *paste {
+                action["paste"] = json!(true);
+            }
             ("type_visible", false)
         }
         Command::Key { keysym } => {
             action["keysym"] = json!(keysym);
+            ("key_visible", false)
+        }
+        Command::Keys { keysym, count } => {
+            action["keysym"] = json!(keysym);
+            action["count"] = json!(count);
             ("key_visible", false)
         }
         _ => return Err(Fault::refuse("unsupported_action")),
@@ -2996,7 +1139,7 @@ fn visual_proposal(
     }
     let body = json!({"run":run,"host":f.host,"session":f.session,"frame":f.frame_id,"target":f.frame_id,
         "proposal_id":proposal,"decision":{"schema":"cu.action/v1","observation":f.frame_id,"action":action,
-        "expectation":{"kind":"changed_region","region":guard.region},"confidence":1.0,"need_reasoning":null}});
+        "expectation":{"kind":"changed_region","region":region},"confidence":1.0,"need_reasoning":null}});
     let mut proposal = Proposal::decode(&body.to_string())?;
     proposal.normalize_visual()?;
     Ok(proposal)
@@ -3008,7 +1151,6 @@ struct Attempt<'a, 'w> {
     window: &'a mut StepWindow<'w>,
     owner: &'a Owner,
     subjects: &'a HashMap<String, Subject>,
-    raster: &'a mut Option<RasterObservation>,
     document_frame: Option<String>,
     /// Why the next step cannot start from the page a delivery left.
     handover: &'a mut Option<Fault>,
@@ -3028,6 +1170,9 @@ impl Attempt<'_, '_> {
         let ready = match ready {
             Ready::Semantic(guard) if matches!(step.expect, Some(Expect::Delivery {})) => {
                 return self.deliver(run, step, *guard).map(|()| None);
+            }
+            Ready::Visual(place, proposal) => {
+                return self.act(run, step, *place, &proposal).map(|()| None);
             }
             ready => ready,
         };
@@ -3055,6 +1200,7 @@ impl Attempt<'_, '_> {
                         matched: result.as_ref().ok().cloned(),
                         quiet_ms,
                         page_busy,
+                        changed: None,
                     });
                     if result.as_ref().is_err_and(|e| e.code == "wait_unmet") {
                         r.wait_outcome = Some("unmet".into());
@@ -3073,136 +1219,7 @@ impl Attempt<'_, '_> {
                 r.wait_outcome = Some("verified".into());
                 proof
             }
-            Ready::Visual(guard, proposal, training) => {
-                precondition(run.binding, step, None, self.subjects, window)?;
-                run.binding.dead.run_region = RegionCheck::from_step(step);
-                let mut record = json!({"dispatch_count":0});
-                let hover = RunHover {
-                    motion: Stamp {
-                        generation: r.epoch[0],
-                        sequence: r.sequence[0],
-                    },
-                    window,
-                    // A hint does not certify the end of hover painting.
-                    terminal: &|_, _| Ok(false),
-                };
-                run.binding.dead.raster_trial =
-                    training.and_then(|m| RasterTrial::arm(*m, run.binding, &proposal));
-                trace.input_ns = Some(mono_ns());
-                #[cfg(test)]
-                if let Some(lane) = run.binding.dead.h0.as_mut() {
-                    lane.step = Some(r.index);
-                }
-                // What the grant of this proposal was issued for, before input.
-                #[cfg(test)]
-                let issued = (run.binding.geometry, r.epoch[0], run.binding.w.xid);
-                #[cfg(test)]
-                let result = if run
-                    .binding
-                    .dead
-                    .canvas_step
-                    .as_ref()
-                    .is_some_and(|(digest, index)| *digest == r.plan_digest && *index == r.index)
-                    && matches!(step.action, Command::ClickAt {})
-                    && matches!(step.target, Some(Locator::Point { .. }))
-                {
-                    run.binding.dead.canvas_step = None;
-                    canvas::execute(run, *guard, &proposal, &mut record, hover)
-                } else {
-                    run.execute_visual(*guard, &proposal, &mut record, hover)
-                };
-                #[cfg(not(test))]
-                let result = run.execute_visual(*guard, &proposal, &mut record, hover);
-                let trial = run.binding.dead.raster_trial.take();
-                #[cfg(test)]
-                let extra = run.binding.dead.raster_extra.take();
-                run.binding.dead.run_region = None;
-                r.motion = record["motion"] == true;
-                #[cfg(test)]
-                if let Some(rewrite) = REWRITE_VISUAL_ACK.take() {
-                    rewrite(&mut record["ack"]);
-                }
-                // H0: a click with two native events, or any ACK that names
-                // a rest witness, is a known delivery only when that witness
-                // joins this proposal on a plan that opted in. The count
-                // alone never proves the absence of a motion.
-                #[cfg(test)]
-                if !run.binding.uncertain && record["dispatch_count"] == 1 {
-                    let ack = &record["ack"];
-                    let two = matches!(step.action, Command::ClickAt {})
-                        && ack["events"].as_u64() == Some(2);
-                    if (two || !ack["rest"].is_null())
-                        && !(run.binding.dead.h0.is_some()
-                            && matches!(step.action, Command::ClickAt {})
-                            && record["motion"] == false
-                            && rest_ack(&proposal, ack, issued))
-                    {
-                        run.binding.uncertain = true;
-                        r.dispatch_count = None;
-                        return Err(Fault::refuse("delivery_uncertain"));
-                    }
-                }
-                if run.binding.uncertain {
-                    r.dispatch_count = None;
-                } else if record["dispatch_count"] == 1 {
-                    r.dispatch_count = Some(1);
-                    let ack = &record["ack"];
-                    if ack["frame_id"] == proposal.frame
-                        && ack["control_epoch"].as_u64() == r.epoch[0].checked_add(1)
-                        && (ack["events"].as_u64().is_some_and(|n| n > 0)
-                            || ack["hold"]["stopped"].is_string())
-                        && matches!(
-                            ack["native"].as_str(),
-                            Some("checked_xtest" | "checked_cdp")
-                        )
-                    {
-                        trace.ack_ns = record["dispatch_end_mono_ns"].as_u64();
-                        r.ack = Some(true);
-                        if let Some(lines) = ack["typed_lines"].as_u64() {
-                            r.chosen = Some(lines.to_string());
-                            r.native_outcome = Some("delivered".into());
-                        }
-                    } else {
-                        run.binding.uncertain = true;
-                        return Err(Fault::refuse("delivery_uncertain"));
-                    }
-                }
-                if r.ack == Some(true) && result.is_ok() {
-                    *self.raster = trial.and_then(|t| t.successor(run.binding));
-                }
-                #[cfg(test)]
-                if record["status"] == "unproved"
-                    && matches!(
-                        record["reason"].as_str(),
-                        Some("region_change_unproved" | "changed_elsewhere")
-                    )
-                {
-                    *self.raster = extra;
-                }
-                result?;
-                let effect = record["effect"].take();
-                require(
-                    r.ack == Some(true) && effect["region_changed"] == true,
-                    "unjoined_effect",
-                )?;
-                let proved_ns = record["settle_end_mono_ns"]
-                    .as_u64()
-                    .ok_or_else(|| Fault::refuse("unjoined_effect"))?;
-                let screen = effect["kind"] == "screen_answered";
-                r.stability_policy = Some(
-                    if screen {
-                        "screen_answered"
-                    } else {
-                        "full-region"
-                    }
-                    .into(),
-                );
-                r.stability_ms = Some(joined_stability_ms(proved_ns));
-                trace.visible_sha256 = effect["recapture_region_sha256"]
-                    .as_str()
-                    .map(str::to_owned);
-                effect
-            }
+            Ready::Visual(..) => return Err(Fault::refuse("unsupported_action")),
             Ready::Semantic(guard) => {
                 let owner = self.owner;
                 let id = guard.id().to_owned();
@@ -3233,17 +1250,19 @@ impl Attempt<'_, '_> {
                         if let Some(selected) = subject.as_mut() {
                             selected.arm_value_wait(b, step, keep_value)?;
                         }
-                        let mut delivery = Delivery {
-                            b,
-                            window: w,
-                            r,
-                            trace,
-                        };
-                        let (proof, local) = if delivery.b.owned_browser.is_some() {
-                            delivery.browser(step, current)?
-                        } else {
-                            delivery.program(step, current, owner)?
-                        };
+                        let (proof, local) = b.lending(|b| {
+                            let mut delivery = Delivery {
+                                b,
+                                window: w,
+                                r,
+                                trace,
+                            };
+                            if delivery.b.owned_browser.is_some() {
+                                delivery.browser(step, current)
+                            } else {
+                                delivery.program(step, current, owner)
+                            }
+                        })?;
                         feedback = Some(local);
                         Ok(proof)
                     });
@@ -3450,6 +1469,166 @@ impl Attempt<'_, '_> {
 }
 
 impl Attempt<'_, '_> {
+    /// One step by picture. It gets the word that a proposal gets. The plan goes on when the
+    /// screen answered, and also when it did not after a key, a press into the field that has the
+    /// keyboard, and a text that stands there. It ends when nobody took what it pasted, unless a
+    /// dialog came first, which the next step names.
+    fn act(
+        &mut self,
+        run: &mut Grounding<'_>,
+        step: &Step,
+        place: Place,
+        proposal: &Proposal,
+    ) -> Result<()> {
+        precondition(run.binding, step, None, self.subjects, self.window)?;
+        run.binding.dead.run_region = RegionCheck::from_step(step);
+        let mut record = json!({"dispatch_count":0});
+        self.trace.input_ns = Some(mono_ns());
+        let key = match &step.action {
+            Command::Key { .. } | Command::Keys { .. } => true,
+            Command::Hold(hold) | Command::HoldHere(hold) => hold.button.is_none(),
+            _ => false,
+        };
+        let proved = |record: &Value| record["status"] == "settled";
+        let result = run.act(
+            place,
+            proposal,
+            &mut record,
+            self.window,
+            |record, answer| {
+                let ack = &record["ack"];
+                let cut = ack["text_stopped"].is_string() || ack["hold"]["stopped"].is_string();
+                let untaken = ack["selection_taken"] == false && !answer.dialog;
+                !cut && !untaken && (key || answer.answered || answer.there || proved(record))
+            },
+        );
+        run.binding.dead.run_region = None;
+        self.acknowledge(run.binding, &mut record, proposal)?;
+        let answer = result?;
+        self.trace.successor_id = Some(run.frame()?.frame_id.clone());
+        if proved(&record) {
+            let effect = record["effect"].take();
+            let still = record["settle_end_mono_ns"]
+                .as_u64()
+                .unwrap_or_else(mono_ns);
+            let screen = effect["kind"] == "screen_answered";
+            let policy = if screen {
+                "screen_answered"
+            } else {
+                "full-region"
+            };
+            self.verified(run, policy, still, effect)?;
+        } else {
+            let reason = match record["reason"].as_str() {
+                _ if record["ack"]["selection_taken"] == false => "clipboard_transfer_unproved",
+                reason => reason.unwrap_or("region_change_unproved"),
+            };
+            let reason = Fault::refuse(reason);
+            if !answer.boxes.is_empty() {
+                self.r.matched = Some(run_protocol::WaitEvidence {
+                    changed: Some(answer.boxes),
+                    ..Default::default()
+                });
+            }
+            if !run.goes_on() {
+                return Err(reason);
+            }
+            let outcome = if answer.answered {
+                "answered"
+            } else {
+                "unchanged"
+            };
+            self.r.native_outcome = Some(outcome.into());
+            self.r.reason = self::reason(&reason);
+        }
+        if let Some(predicate) = &step.wait_until {
+            let selected = predicate_target(step, predicate, None, self.subjects)?;
+            let met = wait(
+                run.binding,
+                predicate,
+                selected,
+                self.owner,
+                self.window,
+                false,
+            );
+            self.r.wait_outcome = Some(if met.is_ok() { "verified" } else { "unmet" }.into());
+            met?;
+        }
+        self.window.check()
+    }
+
+    /// Seal the proof of a step by picture with the frame that shows it.
+    fn verified(
+        &mut self,
+        run: &Grounding<'_>,
+        policy: &str,
+        proved_ns: u64,
+        effect: Value,
+    ) -> Result<()> {
+        let frame = run.frame()?;
+        let r = &mut *self.r;
+        r.stability_policy = Some(policy.into());
+        r.stability_ms = Some(joined_stability_ms(proved_ns));
+        r.native_outcome = Some("verified".into());
+        r.evidence_digest = Some(frame::digest(&serde_json::to_vec(&(
+            &r.proposal_id,
+            &r.action_digest,
+            &r.expectation_digest,
+            &frame.frame_id,
+            &frame.sha256,
+            &effect,
+        ))?));
+        self.trace.effect_ns = Some(mono_ns());
+        self.trace.visible_sha256 = effect["recapture_region_sha256"]
+            .as_str()
+            .map(str::to_owned);
+        #[cfg(test)]
+        RUN_EVIDENCE.with_borrow_mut(|evidence| {
+            let proof = Evidence {
+                frame_sha256: frame.sha256.clone(),
+                proof: effect,
+                wait: None,
+            };
+            evidence.insert(r.index, proof);
+        });
+        Ok(())
+    }
+
+    /// What the wire knows of an input by picture.
+    fn acknowledge(&mut self, b: &mut Binding, record: &mut Value, p: &Proposal) -> Result<()> {
+        let r = &mut *self.r;
+        r.motion = record["motion"] == true;
+        #[cfg(test)]
+        if let Some(rewrite) = REWRITE_VISUAL_ACK.take() {
+            rewrite(&mut record["ack"]);
+        }
+        if b.uncertain {
+            r.dispatch_count = None;
+        } else if record["dispatch_count"] == 1 {
+            r.dispatch_count = Some(1);
+            let ack = &record["ack"];
+            if ack["frame_id"] != p.frame
+                || ack["control_epoch"].as_u64() != r.epoch[0].checked_add(1)
+                || ack["events"].as_u64().is_none_or(|n| n == 0)
+                    && !ack["hold"]["stopped"].is_string()
+                || !matches!(
+                    ack["native"].as_str(),
+                    Some("checked_xtest" | "checked_cdp")
+                )
+            {
+                b.uncertain = true;
+                return Err(Fault::refuse("delivery_uncertain"));
+            }
+            self.trace.ack_ns = record["dispatch_end_mono_ns"].as_u64();
+            r.ack = Some(true);
+            if let Some(lines) = ack["typed_lines"].as_u64() {
+                r.chosen = Some(lines.to_string());
+                r.native_outcome = Some("delivered".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Press a control whose effect nothing proves, because the caller asked
     /// for it. A delivered click stays UNPROVED. Its own condition retains
     /// its existing behavior. A bare click can leave a read-only wait suffix.
@@ -3526,8 +1705,7 @@ impl Attempt<'_, '_> {
                 })?
                 .map(|matched| run_protocol::WaitEvidence {
                     matched: Some(matched),
-                    quiet_ms: None,
-                    page_busy: None,
+                    ..Default::default()
                 });
             r.wait_outcome = Some("verified".into());
         } else if page.is_some() {
@@ -3917,17 +2095,6 @@ thread_local! {
     // Test readback for the latest fresh run on this thread. Replay leaves it intact.
     pub(super) static RUN_EVIDENCE: RefCell<std::collections::BTreeMap<u8, Evidence>> = const { RefCell::new(std::collections::BTreeMap::new()) };
     pub(super) static AFTER_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-    // The Lab lane's ordered boundaries, measurements and durable facts for
-    // the latest fresh overlapped run on this thread.
-    pub(super) static OVERLAP_REPORT: RefCell<Option<Value>> = const { RefCell::new(None) };
-    // The H0 lane's decisions and tracker audit for the latest fresh run
-    // on this thread that opted in.
-    pub(super) static H0_REPORT: RefCell<Option<Value>> = const { RefCell::new(None) };
-    // Named cuts of the lane, for the Lab to interrupt: "intent" after both
-    // intents and before any motion, "terminal" before an ordinal's own
-    // terminal and "publish" between it and the public record. H2 adds
-    // "staging" between a checked motion and its record as a staged move.
-    pub(super) static OVERLAP_CUT: RefCell<Option<CutHook>> = const { RefCell::new(None) };
     pub(super) static AFTER_BROWSER_EDIT_PROOF: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     pub(super) static AFTER_BROWSER_TRANSITION_ACK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     pub(super) static BEFORE_HANDOFF: RefCell<Option<PredicateHook>> = const { RefCell::new(None) };
@@ -3940,123 +2107,7 @@ thread_local! {
 #[cfg(test)]
 type AckHook = Box<dyn FnOnce(&mut Value)>;
 #[cfg(test)]
-type CutHook = Box<dyn FnMut(&str, u8)>;
-
-#[cfg(test)]
-fn overlap_cut(point: &str, index: u8) {
-    // Run it outside the borrow: a cut may unwind.
-    if let Some(mut hook) = OVERLAP_CUT.take() {
-        hook(point, index);
-        OVERLAP_CUT.with_borrow_mut(|slot| {
-            slot.get_or_insert(hook);
-        });
-    }
-}
-#[cfg(test)]
 type StepHook = Box<dyn FnOnce(&mut Step)>;
-
-/// H0 (Lab only): one run's lane and rest tracker on the binding. Leaving
-/// the run by any path, a refusal or an unwind included, takes the lane,
-/// retires the tracker on its reader and publishes the lane's report.
-#[cfg(test)]
-struct H0Scope<'a>(&'a mut Binding);
-
-#[cfg(test)]
-impl<'a> H0Scope<'a> {
-    /// `exclusive` is false when the overlap or H2 lane was selected: the
-    /// one-shot opt-in is spent and no H0 lane opens beside it.
-    fn enter(b: &'a mut Binding, exclusive: bool, plan_digest: &str) -> Self {
-        let chosen = b.dead.h0_select.take().as_deref() == Some(plan_digest);
-        let mut scope = Self(b);
-        // Nothing an earlier run left behind is credited to this one.
-        scope.0.dead.h0 = None;
-        scope.end();
-        scope.0.dead.h0 = (chosen && exclusive).then(Default::default);
-        scope
-    }
-
-    /// Every decision of the lane and what its last tracker saw.
-    fn end(&mut self) {
-        let b = &mut *self.0;
-        let audit = b.dead.rest.take().map(|mut rest| rest.retire(&b.x));
-        if let Some(lane) = b.dead.h0.take() {
-            H0_REPORT.set(Some(json!({"decisions":lane.log,"audit":audit})));
-        }
-    }
-}
-
-#[cfg(test)]
-impl std::ops::Deref for H0Scope<'_> {
-    type Target = Binding;
-
-    fn deref(&self) -> &Binding {
-        self.0
-    }
-}
-
-#[cfg(test)]
-impl std::ops::DerefMut for H0Scope<'_> {
-    fn deref_mut(&mut self) -> &mut Binding {
-        self.0
-    }
-}
-
-#[cfg(test)]
-impl Drop for H0Scope<'_> {
-    fn drop(&mut self) {
-        self.end();
-    }
-}
-
-/// H0 (Lab only): whether a visual ACK attests the no-motion path for this
-/// proposal. It needs a `click_at`, the frame, both epochs of the grant and
-/// the drawable they were issued for, the action's own point and region, a
-/// live tracker generation and receiver, the full rest interval in order, a
-/// released button and the server's record of exactly one press and one
-/// release between its markers.
-#[cfg(test)]
-pub(super) fn rest_ack(
-    proposal: &Proposal,
-    ack: &Value,
-    (geometry, control, drawable): (u64, u64, u32),
-) -> bool {
-    let rest = &ack["rest"];
-    let certificate = &rest["certificate"];
-    let action = &proposal.decision.action;
-    let (Some(point), Ok(region)) = (action.point(), proposal.raster_region()) else {
-        return false;
-    };
-    let rested = x11::rest::REST.as_nanos() as u64;
-    let nonzero = |value: &Value| value.as_u64().is_some_and(|id| id != 0);
-    let ns = |name: &str| certificate[name].as_u64();
-    action.kind == "click_at"
-        && ack["native"] == "checked_xtest"
-        && ack["events"].as_u64() == Some(2)
-        && ack["frame_id"] == proposal.frame
-        && ack["control_epoch"].as_u64() == control.checked_add(1)
-        && rest["frame_id"] == proposal.frame
-        && rest["issued"][0].as_u64() == Some(geometry)
-        && rest["issued"][1].as_u64() == Some(control)
-        && rest["motion"] == false
-        && rest["released"] == true
-        && rest["record"]["requests"].as_u64() == Some(2)
-        && rest["record"]["enclosed"].as_u64() == Some(5)
-        && rest["record"]["delivered"].as_u64() == Some(2)
-        && certificate["button"] == 1
-        && certificate["geometry_epoch"].as_u64() == Some(geometry)
-        && certificate["drawable"].as_u64() == Some(u64::from(drawable))
-        && nonzero(&certificate["generation"])
-        && nonzero(&certificate["receiver"])
-        && certificate["pixel"] == json!(point)
-        && certificate["region"] == json!(region)
-        && ns("rested_ns").is_some_and(|ns| ns >= rested)
-        && ns("armed_ns")
-            .zip(ns("since_ns"))
-            .is_some_and(|(armed, since)| armed <= since)
-        && ns("since_ns")
-            .zip(ns("sealed_ns"))
-            .is_some_and(|(since, sealed)| since < sealed)
-}
 
 fn sample(
     b: &mut Binding,
@@ -4826,7 +2877,7 @@ impl Delivery<'_, '_> {
             Command::Click {} => BrowserInput::Click {
                 target: id.to_owned(),
             },
-            Command::Type { text, replace } => BrowserInput::Type {
+            Command::Type { text, replace, .. } => BrowserInput::Type {
                 target: id.to_owned(),
                 text: text.clone(),
                 replace: *replace,
@@ -4872,6 +2923,7 @@ impl Delivery<'_, '_> {
         let epoch = (b.geometry, b.control);
         require(b.control < u64::MAX, "invalid_epoch")?;
         let browser_view = b.browser_view();
+        b.arm_typed(&input)?;
         let browser = b
             .owned_browser
             .as_mut()
@@ -5066,7 +3118,7 @@ impl Delivery<'_, '_> {
             let target = ProgramTarget::Editable(&before);
             let gesture = match &step.action {
                 Command::Type { text, .. }
-                    if before.insertable() && crate::action::valid_text(text, false) =>
+                    if before.insertable() && crate::action::valid_visual_text(text) =>
                 {
                     Gesture::VisualText(text.clone())
                 }
@@ -5923,484 +3975,5 @@ impl Source for ControlProbe<'_, '_> {
             Probe::Silent => Probe::Silent,
             Probe::At(end) => Probe::At(end),
         })
-    }
-}
-
-/// Private Lab issuer. A resident owns the operator and its live grants. The
-/// durable book contains only scoped digests and ordinals. Losing a grant or
-/// restarting the reviewer cannot reconstruct authority from the book.
-#[cfg(test)]
-pub mod standing {
-    use super::*;
-    use run_protocol::standing::Consent;
-    use serde::Deserialize;
-    use std::{
-        collections::BTreeMap,
-        fs::{File, OpenOptions},
-        io::{Read, Seek, Write},
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
-        sync::{Condvar, Mutex},
-    };
-
-    thread_local! {
-        /// One-shot Lab interruption between the two independent syncs.
-        pub static AFTER_RESERVE: std::cell::Cell<Option<fn() -> Result<()>>> = const {std::cell::Cell::new(None)};
-    }
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Use {
-        consent: String,
-        plan: String,
-        ordinal: u32,
-    }
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Book {
-        issuer: String,
-        uses: BTreeMap<String, Use>,
-    }
-
-    impl Book {
-        fn count(&self, consent: &Consent) -> Result<u32> {
-            let count = self
-                .uses
-                .values()
-                .filter(|u| u.consent == consent.id)
-                .count();
-            require(count <= consent.limit as usize, "consent_storage")?;
-            Ok(count as u32)
-        }
-
-        // A torn in-place update invalidates the entire book. Never repair it
-        // from the ordinary journal: reservation can precede journal creation.
-        fn save(&self, file: &mut File) -> Result<()> {
-            let seal = frame::digest(&serde_json::to_vec(self)?);
-            let bytes = serde_json::to_vec(&(self, seal))?;
-            file.rewind()?;
-            file.write_all(&bytes)?;
-            file.set_len(bytes.len() as u64)?;
-            file.sync_all()?;
-            Ok(())
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    pub struct Audit {
-        pub decision: String,
-        pub ordinal: Option<u32>,
-        pub plan: Option<String>,
-        pub consent: Option<String>,
-        pub qualification: Option<String>,
-        pub claim: Option<String>,
-        pub outcome: Option<String>,
-        pub admission_ns: Option<u128>,
-    }
-
-    pub struct Issuer {
-        path: PathBuf,
-        id: String,
-        inode: (u64, u64),
-        log: Mutex<Vec<Audit>>,
-    }
-
-    fn storage() -> Fault {
-        Fault::refuse("consent_storage")
-    }
-
-    impl Issuer {
-        pub fn create(service: &Service) -> Result<Self> {
-            let path = service.work.join("pk1-uses.json");
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .mode(0o600)
-                .write(true)
-                .open(path)?;
-            Book {
-                issuer: token()?,
-                uses: BTreeMap::new(),
-            }
-            .save(&mut file)?;
-            File::open(&service.work)?.sync_all()?;
-            Self::open(service)
-        }
-
-        pub fn open(service: &Service) -> Result<Self> {
-            let path = service.work.join("pk1-uses.json");
-            let (file, book) = Self::load(&path).map_err(|_| storage())?;
-            let m = file.metadata()?;
-            Ok(Self {
-                path,
-                id: book.issuer,
-                inode: (m.dev(), m.ino()),
-                log: Mutex::default(),
-            })
-        }
-
-        fn load(path: &Path) -> Result<(File, Book)> {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                .open(path)?;
-            let m = file.metadata()?;
-            require(
-                m.is_file()
-                    && m.nlink() == 1
-                    && m.mode() & 0o777 == 0o600
-                    && m.uid() == rustix::process::getuid().as_raw(),
-                "consent_storage",
-            )?;
-            file.lock()?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            let (book, seal): (Book, String) = serde_json::from_slice(&bytes)?;
-            require(
-                frame::digest(&serde_json::to_vec(&book)?) == seal,
-                "consent_storage",
-            )?;
-            Ok((file, book))
-        }
-
-        fn locked(&self) -> Result<(File, Book)> {
-            let (file, book) = Self::load(&self.path).map_err(|_| storage())?;
-            self.verify(&file)?;
-            require(book.issuer == self.id, "consent_storage")?;
-            Ok((file, book))
-        }
-
-        fn verify(&self, file: &File) -> Result<()> {
-            let m = file.metadata().map_err(|_| storage())?;
-            let p = self.path.symlink_metadata().map_err(|_| storage())?;
-            require(
-                self.inode == (m.dev(), m.ino()) && self.inode == (p.dev(), p.ino()),
-                "consent_storage",
-            )
-        }
-
-        pub fn issue(
-            &self,
-            job: &RunJob,
-            identity: &str,
-            review: &Review,
-            scope: &SkillScope,
-            limit: u32,
-            ttl: Duration,
-        ) -> Result<Grant> {
-            self.locked()?;
-            let consent = Consent::issue(
-                &self.id,
-                &binding(job)?,
-                identity,
-                review,
-                scope,
-                limit,
-                ttl,
-            )?;
-            Ok(Grant {
-                consent,
-                state: Mutex::default(),
-                drained: Condvar::new(),
-            })
-        }
-
-        pub fn used(&self, grant: &Grant) -> Result<u32> {
-            self.locked()?.1.count(&grant.consent)
-        }
-
-        pub fn audit(&self) -> Vec<Audit> {
-            self.log.lock().unwrap().clone()
-        }
-
-        pub fn trigger(
-            &self,
-            job: &RunJob,
-            call: Trigger<'_>,
-            bytes: &[u8],
-            published: Option<Published<'_>>,
-            queued: impl FnOnce(Control),
-        ) -> Result<Report> {
-            let start = Instant::now();
-            let mut audit = Audit {
-                decision: String::new(),
-                ordinal: None,
-                plan: None,
-                claim: None,
-                consent: call.grant.map(|g| g.consent.id.clone()),
-                qualification: call.grant.map(|g| g.consent.qualification.clone()),
-                outcome: None,
-                admission_ns: None,
-            };
-            let result = (|| {
-                let grant = call
-                    .grant
-                    .ok_or_else(|| Fault::refuse("consent_required"))?;
-                let key = binding(job)?;
-                grant.consent.authenticate(&self.id, &key, call.identity)?;
-                let invocation = Invocation::decode(bytes)?;
-                let query = invocation.rejoin()?;
-                let prior = match job.lookup(&query) {
-                    Ok(reply) => Some(reply),
-                    Err(e) if e.code == "unknown_run" => None,
-                    Err(e) => return Err(e),
-                };
-                let original = invocation.context().to_owned();
-                // Only R19 can interpret slots. Re-encode with Run's own
-                // normalization before joining the two durable identities.
-                let (body, context) = call.review.expand(invocation).map_err(|e| {
-                    if prior.is_some() {
-                        Fault::refuse("run_body_changed")
-                    } else {
-                        e
-                    }
-                })?;
-                let request = Request::decode(&body)?;
-                let Request::Execute(plan) = &request else {
-                    return Err(Fault::refuse("invalid_request"));
-                };
-                let canonical = request.encode()?;
-                // This is the exact key of Ledger::admit_run, including the
-                // authenticated principal, incarnation and session.
-                audit.claim = Some(frame::digest(&serde_json::to_vec(&(&key, &plan.run_id))?));
-                audit.plan = Some(frame::digest(&canonical));
-                let gate = Gate {
-                    issuer: self,
-                    grant,
-                    review: call.review,
-                    scope: call.scope,
-                    claim: audit.claim.as_deref().unwrap(),
-                    plan: audit.plan.as_deref().unwrap(),
-                    reservation: std::cell::Cell::new(None),
-                    start,
-                };
-                let run = (|| {
-                    if prior.is_some() {
-                        return job.lookup(&canonical).map(Report::replay);
-                    }
-                    // If the journal appeared between the two reads, use its
-                    // factual replay. Never turn a reservation into a retry.
-                    // Read the ID and count under the same file lock so a
-                    // racing duplicate cannot look like an exhausted new ID.
-                    let (existing, count) = gate.usage()?;
-                    if existing.is_some() {
-                        return job.lookup(&canonical).map(Report::replay).map_err(|e| {
-                            if e.code == "invalid_context" {
-                                Fault::refuse("consent_unresolved")
-                            } else {
-                                e
-                            }
-                        });
-                    }
-                    gate.check()?;
-                    require(count < grant.consent.limit, "consent_exhausted")?;
-                    let mut live = published.ok_or_else(|| Fault::refuse("invalid_context"))?;
-                    require(
-                        original == live.frame_id && original == live.observed.context,
-                        "invalid_context",
-                    )?;
-                    live.observed.context = &context;
-                    // RunClock carries the consent cutoff into every window,
-                    // including the checks before motion and after dwell.
-                    // Review::attach and Grant::revoke interrupt that same
-                    // ticket when qualification or standing consent changes.
-                    live.lease_end = live.lease_end.min(grant.consent.expires);
-                    job.execute_inner(
-                        &canonical,
-                        Some(live),
-                        queued,
-                        Some((call.review, call.scope)),
-                        Some(&gate),
-                    )
-                })();
-                if let Some((ordinal, ns)) = gate.reservation.get() {
-                    audit.ordinal = Some(ordinal);
-                    audit.admission_ns = Some(ns);
-                }
-                let report = run?;
-                if audit.ordinal.is_none() {
-                    require(gate.usage()?.0.is_some(), "consent_unbound")?;
-                    audit.decision = "replay".into();
-                } else {
-                    audit.decision = if grant.revoked() {
-                        "consent_revoked"
-                    } else if Instant::now() >= grant.consent.expires
-                        && report.reply.status != run_protocol::RunStatus::Completed
-                    {
-                        "consent_expired"
-                    } else {
-                        "permit"
-                    }
-                    .into();
-                }
-                if report
-                    .reply
-                    .receipts
-                    .iter()
-                    .any(|r| matches!(r.status, Unproved | Deviated | InputUncertain))
-                {
-                    call.review.quarantine();
-                }
-                audit.outcome = Some(frame::digest(&serde_json::to_vec(&(
-                    report.reply.status,
-                    &report.reply.receipts,
-                ))?));
-                Ok(report)
-            })();
-            if let Err(e) = &result {
-                audit.decision = e.code.clone();
-            }
-            self.log.lock().unwrap().push(audit);
-            result
-        }
-    }
-
-    fn binding(job: &RunJob) -> Result<String> {
-        Ok(frame::digest(&serde_json::to_vec(&[
-            &job.principal,
-            &job.incarnation,
-            &job.session,
-        ])?))
-    }
-
-    #[derive(Clone, Copy)]
-    pub struct Trigger<'a> {
-        pub grant: Option<&'a Grant>,
-        pub identity: &'a str,
-        pub review: &'a Review,
-        pub scope: &'a SkillScope,
-    }
-
-    #[derive(Default)]
-    struct State {
-        revoked: bool,
-        active: Option<Control>,
-        spent: u32,
-    }
-
-    pub struct Grant {
-        consent: Consent,
-        state: Mutex<State>,
-        drained: Condvar,
-    }
-
-    impl Grant {
-        // Cancellation shares the reactor's send lock. A native call which
-        // already won the handoff must drain before revocation is acknowledged.
-        pub fn revoke(&self) {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.revoked = true;
-            if let Some(control) = &state.active {
-                control.cancel();
-            }
-        }
-
-        fn revoked(&self) -> bool {
-            self.state.lock().is_ok_and(|s| s.revoked)
-        }
-
-        pub fn wait_fenced(&self) {
-            let state = self.state.lock().unwrap();
-            assert!(state.revoked);
-            drop(
-                self.drained
-                    .wait_while(state, |s| s.active.is_some())
-                    .unwrap(),
-            );
-        }
-    }
-
-    pub(super) struct Active<'a>(&'a Grant);
-    impl Drop for Active<'_> {
-        fn drop(&mut self) {
-            self.0
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active = None;
-            self.0.drained.notify_all();
-        }
-    }
-
-    pub(super) struct Gate<'a> {
-        issuer: &'a Issuer,
-        grant: &'a Grant,
-        review: &'a Review,
-        scope: &'a SkillScope,
-        claim: &'a str,
-        plan: &'a str,
-        reservation: std::cell::Cell<Option<(u32, u128)>>,
-        start: Instant,
-    }
-
-    impl Gate<'_> {
-        pub(super) fn check(&self) -> Result<()> {
-            if let Some((ordinal, _)) = self.reservation.get() {
-                require(self.usage()?.0 == Some(ordinal), "consent_storage")?;
-            }
-            let state = self.grant.state.lock().map_err(|_| storage())?;
-            require(!state.revoked, "consent_revoked")?;
-            self.grant.consent.check(self.review, self.scope)
-        }
-
-        pub(super) fn attach(&self, control: Control) -> Result<Active<'_>> {
-            self.check()?;
-            require(
-                self.issuer.used(self.grant)? < self.grant.consent.limit,
-                "consent_exhausted",
-            )?;
-            let mut state = self.grant.state.lock().map_err(|_| storage())?;
-            require(!state.revoked, "consent_revoked")?;
-            require(state.active.is_none(), "consent_busy")?;
-            state.active = Some(control);
-            Ok(Active(self.grant))
-        }
-
-        fn usage(&self) -> Result<(Option<u32>, u32)> {
-            let (_file, book) = self.issuer.locked()?;
-            let count = book.count(&self.grant.consent)?;
-            let state = self.grant.state.lock().map_err(|_| storage())?;
-            require(count >= state.spent, "consent_storage")?;
-            if let Some(row) = book.uses.get(self.claim) {
-                require(row.plan == self.plan, "run_body_changed")?;
-                require(row.consent == self.grant.consent.id, "consent_unbound")?;
-                return Ok((Some(row.ordinal), count));
-            }
-            Ok((None, count))
-        }
-
-        pub(super) fn reserve(&self, claim: &run_protocol::Claim) -> Result<()> {
-            require(
-                self.plan == claim.plan_digest
-                    && self.claim
-                        == frame::digest(&serde_json::to_vec(&(&claim.binding, &claim.run_id))?),
-                "run_body_changed",
-            )?;
-            let (mut file, mut book) = self.issuer.locked()?;
-            let mut state = self.grant.state.lock().map_err(|_| storage())?;
-            require(!state.revoked, "consent_revoked")?;
-            let consent = &self.grant.consent;
-            consent.check(self.review, self.scope)?;
-            require(!book.uses.contains_key(self.claim), "consent_unresolved")?;
-            let count = book.count(consent)?;
-            require(count >= state.spent, "consent_storage")?;
-            require(count < consent.limit, "consent_exhausted")?;
-            let ordinal = count + 1;
-            book.uses.insert(
-                self.claim.into(),
-                Use {
-                    consent: consent.id.clone(),
-                    plan: self.plan.into(),
-                    ordinal,
-                },
-            );
-            // Never refund, including a sync error or a crash before claim.
-            state.spent = ordinal;
-            book.save(&mut file).map_err(|_| storage())?;
-            self.issuer.verify(&file)?;
-            self.reservation
-                .set(Some((ordinal, self.start.elapsed().as_nanos())));
-            Ok(())
-        }
     }
 }

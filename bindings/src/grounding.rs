@@ -31,8 +31,7 @@ impl Publication {
     fn for_capture(session: &Session, frame: &Frame) -> Result<Self> {
         require(
             frame.capture_socket.as_ref() == Some(&session.socket)
-                && frame.descriptor.session == session.id
-                && frame.descriptor.guest.is_none(),
+                && frame.descriptor.session == session.id,
             "foreign_ground_frame",
         )?;
         let credit = frame

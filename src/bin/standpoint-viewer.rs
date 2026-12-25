@@ -9,13 +9,11 @@ use standpoint_engine::{
     authority::{Operation, custody::Input},
     frame::{self, Frame},
     ipc::{self, Control},
-    require, token,
-    vm::endpoint,
+    require,
     x11::{self, X},
 };
 use std::{
-    cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env, fs,
     io::{BufRead, BufReader, Write},
     os::{
@@ -44,8 +42,6 @@ const BAR: u32 = 32;
 const FOOTER: u16 = 60;
 /// X11 budget of one paint observation, and of releasing the server after it.
 const OBSERVE: Duration = Duration::from_secs(3);
-/// Receipt lines that may wait behind a stalled stdout reader.
-const RECEIPT_QUEUE: usize = 1024;
 const FORWARDED: Duration = Duration::from_millis(100);
 const POLL: Duration = Duration::from_millis(80);
 /// Pace of a desktop window that is hidden, or whose picture stopped changing.
@@ -57,7 +53,7 @@ const RETURN_HINT: &str = "Ctrl+Shift+Pause";
 const BACKGROUND: [u8; 3] = [20; 3];
 const HUMAN_ICON: [u8; 3] = [255, 150, 60];
 const EVENT_BATCH: usize = 128;
-type PendingPaint = (serde_json::Value, u16, u16, bool);
+type PendingPaint = (serde_json::Value, u16, u16);
 
 struct Viewer {
     peer: ipc::PeerPin,
@@ -102,17 +98,12 @@ struct Viewer {
     picture_dirty: bool,
     try_early: bool,
     invalidated: Option<&'static str>,
-    paints: u64,
-    coalesced: u64,
     /// Samples since the picture last changed.
     still: u32,
-    steals: u64,
-    /// Last submitted presentation awaiting observation: its paint event, content size and
-    /// whether the window could still be showing its content from an earlier presentation.
+    /// Last submitted presentation awaiting observation: its paint event and content size.
     pending: Option<PendingPaint>,
-    shown: Shown,
-    trace: bool,
-    measurement: Option<ipc::events::Sink>,
+    /// A private window has shown one paint. Nobody reads a later receipt.
+    proved: bool,
     stop: Arc<AtomicBool>,
     poll: Instant,
 }
@@ -126,13 +117,10 @@ struct Seat {
 }
 /// What a window is for.
 enum Place {
-    Endpoints,
-    /// The picture at its own size on a private seat, where every paint is witnessed.
-    Fixed((i16, i16)),
+    /// The picture at its own size on a private seat, witnessed until one paint is proved.
+    Fixed,
     /// A window of the user's desktop with this title. It asks for no focus when `quiet`.
-    Desktop {
-        quiet: bool,
-    },
+    Desktop { quiet: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -606,91 +594,9 @@ fn footer_masks_and_button_feedback() {
     }
 }
 
-/// Digests presented since the last proven paint: the window could still show any of them. A fixed
-/// Bloom filter bounds the memory; a false hit only withholds a receipt, a presented digest always hits.
-struct Shown(Box<[u64]>);
-impl Shown {
-    fn new() -> Self {
-        Self(vec![0; 1 << 16].into_boxed_slice())
-    }
-    /// Four positions taken from a hex SHA-256; any other string has none and always hits.
-    fn bits(sha: &str) -> Option<[usize; 4]> {
-        let mut bits = [0; 4];
-        for (i, bit) in bits.iter_mut().enumerate() {
-            let hex = sha
-                .get(6 * i..6 * i + 6)
-                .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))?;
-            *bit = usize::from_str_radix(hex, 16).ok()? % (64 << 16);
-        }
-        Some(bits)
-    }
-    fn contains(&self, sha: &str) -> bool {
-        Self::bits(sha)
-            .is_none_or(|bits| bits.iter().all(|&i| self.0[i / 64] & (1 << (i % 64)) != 0))
-    }
-    fn insert(&mut self, sha: &str) {
-        for i in Self::bits(sha).into_iter().flatten() {
-            self.0[i / 64] |= 1 << (i % 64);
-        }
-    }
-}
-/// Receipt lines leave through one writer thread, so a stalled reader costs evidence, never input
-/// or cleanup. Lines stay whole and in order; once `RECEIPT_QUEUE` wait, later ones are dropped.
-struct Receipts {
-    queue: mpsc::SyncSender<String>,
-    writer: thread::JoinHandle<()>,
-    dropped: Cell<u64>,
-}
-thread_local! { static RECEIPTS: RefCell<Option<Receipts>> = const { RefCell::new(None) }; }
-impl Receipts {
-    fn open(mut out: impl Write + Send + 'static) {
-        let (queue, lines) = mpsc::sync_channel::<String>(RECEIPT_QUEUE);
-        let writer = thread::spawn(move || {
-            for line in lines {
-                // A closed stdout loses evidence, never the viewer.
-                if out
-                    .write_all(line.as_bytes())
-                    .and_then(|()| out.flush())
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
-        RECEIPTS.set(Some(Self {
-            queue,
-            writer,
-            dropped: Cell::new(0),
-        }));
-    }
-    /// End the queue and give the writer up to `wait` to deliver it: the lines dropped, and whether
-    /// every other line left.
-    fn close(wait: Duration) -> (u64, bool) {
-        let Some(Self {
-            queue,
-            writer,
-            dropped,
-        }) = RECEIPTS.take()
-        else {
-            return (0, true);
-        };
-        drop(queue);
-        let end = Instant::now() + wait;
-        while !writer.is_finished() && Instant::now() < end {
-            thread::sleep(Duration::from_millis(2));
-        }
-        (dropped.get(), writer.is_finished())
-    }
-}
-/// One receipt event per stdout line, queued without waiting for the reader.
+/// One receipt event per stdout line. A closed stdout loses evidence, never the viewer.
 fn emit(event: serde_json::Value) {
-    RECEIPTS.with_borrow(|receipts| {
-        if let Some(r) = receipts
-            && r.queue.try_send(format!("{event}\n")).is_err()
-        {
-            r.dropped.set(r.dropped.get() + 1);
-        }
-    });
+    let _ = writeln!(std::io::stdout(), "{event}");
 }
 /// RGB of the `width`×`height` rectangle at `at` in `drawable`, with the image's depth and visual.
 fn read_rgb(
@@ -777,25 +683,18 @@ fn observe(x: &X, xid: u32, sha: &str, width: u16, height: u16) -> Result<()> {
         Ok(seen)
     })?
 }
-/// Close a paint with its observation, which runs only when no earlier presentation the window
-/// could still show has the same pixels. A runtime fault once `end`, the X11 deadline armed for
-/// it, has passed is a timeout. A proof leaves this digest the only one the window can show; any
-/// other outcome adds it to them. On redraw, a failed early probe leaves the submission pending
-/// for the normal poll, which may see pixels that had not reached the root yet.
+/// Close a paint with its observation. A runtime fault once `end`, the X11 deadline armed for it,
+/// has passed is a timeout. On redraw, a failed early probe leaves the submission pending for the
+/// normal poll, which may see pixels that had not reached the root yet.
 fn settle(
     pending: &mut Option<PendingPaint>,
     end: Instant,
-    shown: &mut Shown,
     early: bool,
     observe: impl FnOnce(&str, u16, u16) -> Result<()>,
 ) -> Option<serde_json::Value> {
-    let (paint, width, height, repeated) = pending.as_ref()?;
+    let (paint, width, height) = pending.as_ref()?;
     let sha = paint["sha256"].as_str().unwrap_or_default();
-    let seen = if *repeated {
-        Err(Fault::refuse("repeated_pixels"))
-    } else {
-        observe(sha, *width, *height)
-    };
+    let seen = observe(sha, *width, *height);
     if early && (seen.is_err() || Instant::now() >= end) {
         return None;
     }
@@ -808,10 +707,6 @@ fn settle(
                 e.code
             }
         });
-    if seen.is_ok() {
-        shown.0.fill(0);
-    }
-    shown.insert(sha);
     let mut paint = pending.take()?.0;
     paint["observed_ns"] = mono_ns().into();
     paint["visible"] = seen.is_ok().into();
@@ -967,27 +862,19 @@ impl Surface {
         let layout = ImageLayout::new(*format, *visual, x.setup().image_byte_order)?;
         let xid = x.generate_id().map_err(Fault::runtime)?;
         let gc = x.generate_id().map_err(Fault::runtime)?;
-        let font = x.generate_id().map_err(Fault::runtime)?;
-        let form = matches!(place, Place::Endpoints);
-        let origin = match place {
-            Place::Fixed(origin) => Some(*origin),
-            _ => None,
-        };
-        let (left, top) = origin.or(position).unwrap_or_default();
-        let mut events = EventMask::EXPOSURE
+        let (left, top) = position.unwrap_or_default();
+        let events = EventMask::EXPOSURE
             | EventMask::STRUCTURE_NOTIFY
             | EventMask::KEY_PRESS
-            | EventMask::KEY_RELEASE;
-        if !form {
-            events |= EventMask::VISIBILITY_CHANGE
-                | EventMask::FOCUS_CHANGE
-                | EventMask::BUTTON_PRESS
-                | EventMask::BUTTON_RELEASE
-                | EventMask::ENTER_WINDOW
-                | EventMask::LEAVE_WINDOW
-                | EventMask::POINTER_MOTION;
-        }
-        let background = layout.pixel(if form { FORM_BG } else { BACKGROUND });
+            | EventMask::KEY_RELEASE
+            | EventMask::VISIBILITY_CHANGE
+            | EventMask::FOCUS_CHANGE
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::ENTER_WINDOW
+            | EventMask::LEAVE_WINDOW
+            | EventMask::POINTER_MOTION;
+        let background = layout.pixel(BACKGROUND);
         x.create_window(
             depth,
             xid,
@@ -1000,22 +887,17 @@ impl Surface {
             WindowClass::INPUT_OUTPUT,
             screen.root_visual,
             &CreateWindowAux::new()
-                .override_redirect(u32::from(origin.is_some()))
+                .override_redirect(u32::from(matches!(place, Place::Fixed)))
                 .background_pixel(background)
                 .event_mask(events),
         )?
         .check()?;
-        let title = if form {
-            "Standpoint endpoints"
-        } else {
-            "Standpoint"
-        };
         x.change_property8(
             PropMode::REPLACE,
             xid,
             AtomEnum::WM_NAME,
             AtomEnum::STRING,
-            title.as_bytes(),
+            b"Standpoint",
         )?
         .check()?;
         x.change_property8(
@@ -1030,22 +912,16 @@ impl Surface {
         let delete = x.intern_atom(false, b"WM_DELETE_WINDOW")?.reply()?.atom;
         x.change_property32(PropMode::REPLACE, xid, protocols, AtomEnum::ATOM, &[delete])?
             .check()?;
-        if origin.is_none() {
+        if !matches!(place, Place::Fixed) {
             let (w, h) = (u32::from(width), u32::from(height));
             let mut hints = [0; 18];
-            if form {
-                // Fixed size, with the same minimum and maximum size hints as the original form.
-                hints[0] = (1 << 4) | (1 << 5);
-                hints[5..9].copy_from_slice(&[w, h, w, h]);
-            } else {
-                hints[0] = (1 << 4) | (1 << 7);
-                hints[5..7].copy_from_slice(&[w.min(300), h.min(u32::from(FOOTER))]);
-                hints[11..15].copy_from_slice(&[w, h, w, h]);
-                if position.is_some() {
-                    hints[0] |= (1 << 2) | (1 << 9); // PPosition | PWinGravity
-                    hints[1..3].copy_from_slice(&[left as u32, top as u32]);
-                    hints[17] = Gravity::STATIC.into(); // Position the client area.
-                }
+            hints[0] = (1 << 4) | (1 << 7);
+            hints[5..7].copy_from_slice(&[w.min(300), h.min(u32::from(FOOTER))]);
+            hints[11..15].copy_from_slice(&[w, h, w, h]);
+            if position.is_some() {
+                hints[0] |= (1 << 2) | (1 << 9); // PPosition | PWinGravity
+                hints[1..3].copy_from_slice(&[left as u32, top as u32]);
+                hints[17] = Gravity::STATIC.into(); // Position the client area.
             }
             if matches!(place, Place::Desktop { quiet: true, .. }) {
                 let time = x.intern_atom(false, b"_NET_WM_USER_TIME")?.reply()?.atom;
@@ -1061,24 +937,13 @@ impl Surface {
             )?
             .check()?;
         }
-        let mut options = CreateGCAux::new()
+        let options = CreateGCAux::new()
             .background(background)
             .foreground(layout.pixel([244, 247, 250]))
             .cap_style(CapStyle::ROUND)
             .join_style(JoinStyle::ROUND)
             .graphics_exposures(0);
-        let fixed = match x.open_font(font, b"fixed")?.check() {
-            Ok(()) => true,
-            Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Name => false,
-            Err(error) => return Err(error.into()),
-        };
-        if fixed {
-            options = options.font(font);
-        }
         x.create_gc(gc, xid, &options)?.check()?;
-        if fixed {
-            x.close_font(font)?.check()?;
-        }
         Ok(Self {
             xid,
             gc,
@@ -1519,8 +1384,10 @@ impl Viewer {
                 self.returning &= self.control.is_some();
             } else if self
                 .owner
-                .is_some_and(|(epoch, _)| epoch != f.control_epoch)
+                .is_some_and(|(epoch, owner)| epoch != f.control_epoch && owner != Bar::Ai)
             {
+                // Each input of a plan moves the epoch on, and the next one can keep the session
+                // from saying who has control. The AI had it. The button stays, and a press asks.
                 self.owner = None;
             }
         }
@@ -1529,14 +1396,6 @@ impl Viewer {
             self.dirty = true;
         }
         self.dirty |= self.bar != self.state();
-        if self.trace {
-            eprintln!(
-                "view_received frame={} sha256={} ns={}",
-                f.frame_id,
-                f.sha256,
-                mono_ns()
-            );
-        }
         // The session refuses all input of a turn once its window has moved, so the turn is over.
         if self
             .control
@@ -1562,10 +1421,6 @@ impl Viewer {
         }
         let repaired = std::mem::take(&mut self.repaired);
         if !self.dirty && !repaired && self.still > 0 {
-            self.coalesced += 1;
-            if let Some(sink) = &mut self.measurement {
-                sink.view("viewer.coalesced", self.coalesced, &f);
-            }
             self.frame = Some(f);
             return Ok(());
         }
@@ -1774,17 +1629,8 @@ impl Viewer {
             self.repaired = !self.desktop();
             return Ok(());
         };
-        self.paints += 1;
-        if let Some(sink) = &mut self.measurement {
-            sink.view("viewer.paint_frame", self.paints, f);
-        }
-        if !self.desktop() {
-            self.pending = Some((
-                paint_event(f, sampled_ns, submitted_ns),
-                f.width,
-                f.height,
-                self.shown.contains(&f.sha256),
-            ));
+        if !self.desktop() && !self.proved {
+            self.pending = Some((paint_event(f, sampled_ns, submitted_ns), f.width, f.height));
             self.invalidated = None;
             self.try_early = true;
         }
@@ -1800,22 +1646,17 @@ impl Viewer {
         let xid = surface.xid;
         let (observer, seat) = (&mut self.observer, &self.seat);
         let invalidated = self.invalidated;
-        if let Some(paint) = settle(
-            &mut self.pending,
-            end,
-            &mut self.shown,
-            early,
-            |sha, width, height| {
-                if let Some(reason) = invalidated {
-                    return Err(Fault::refuse(reason));
-                }
-                on_observer(
-                    observer,
-                    || seat.connect(),
-                    |x| observe(x, xid, sha, width, height),
-                )
-            },
-        ) {
+        if let Some(paint) = settle(&mut self.pending, end, early, |sha, width, height| {
+            if let Some(reason) = invalidated {
+                return Err(Fault::refuse(reason));
+            }
+            on_observer(
+                observer,
+                || seat.connect(),
+                |x| observe(x, xid, sha, width, height),
+            )
+        }) {
+            self.proved = paint["visible"] == true;
             emit(paint);
         }
     }
@@ -1999,16 +1840,6 @@ impl Viewer {
                 } else {
                     self.invalidate("drawable_obscured");
                 }
-            }
-            Event::FocusIn(e)
-                if e.event == xid
-                    && !desktop
-                    && self.control.is_none()
-                    && e.detail != NotifyDetail::POINTER
-                    && matches!(e.mode, NotifyMode::NORMAL | NotifyMode::WHILE_GRABBED) =>
-            {
-                self.steals += 1;
-                emit(json!({"event": "steal", "ns": mono_ns()}));
             }
             // No release arrives for a key that goes up elsewhere. Control stays with the human.
             Event::FocusOut(e) if e.event == xid && e.detail != NotifyDetail::POINTER => {
@@ -2194,6 +2025,15 @@ impl Viewer {
                             self.last_live = Instant::now();
                         }
                     }
+                    // A loaded host can miss one picture while its controller
+                    // disconnects. Retry only the read against the pinned peer.
+                    // Never refresh last_live or repeat an input on a missed reply.
+                    Err(e)
+                        if self.frame.is_some()
+                            && self.last_live.elapsed() < OBSERVE
+                            && (matches!(e.code.as_str(), "deadline" | "truncated_message")
+                                || (e.code == "runtime" && e.detail == "timed out"))
+                            && !over(self.peer, &e) => {}
                     Err(e) if !busy(&e) => return Err(e),
                     Err(_) => {}
                 }
@@ -2239,22 +2079,8 @@ impl Viewer {
         {
             let _ = hold.channel.get_mut().write_all(WINDOW_CLOSED.as_bytes());
         }
-        eprintln!(
-            "standpoint.viewer paints={} coalesced={}",
-            self.paints, self.coalesced
-        );
         x11::deadline(Instant::now() + OBSERVE);
-        let cleanup = self.teardown();
-        let end = Instant::now() + OBSERVE;
-        x11::deadline(end);
-        self.witness(end, false);
-        emit(json!({
-            "event": "exit",
-            "paints": self.paints,
-            "coalesced": self.coalesced,
-            "steals": self.steals,
-        }));
-        cleanup
+        self.teardown()
     }
 }
 
@@ -2602,336 +2428,6 @@ fn reserved(display: u16) -> Result<bool> {
         .any(|line| line.ends_with(&name)))
 }
 
-const FORM_WIDTH: u16 = 720;
-const FORM_HEIGHT: u16 = 394;
-const FORM_BG: [u8; 3] = [0x15, 0x1c, 0x22];
-
-struct EndpointForm {
-    socket: PathBuf,
-    pin: ipc::PeerPin,
-    host: String,
-    x: X,
-    surface: Surface,
-    records: Vec<endpoint::Record>,
-    choice: usize,
-    target_field: bool,
-    label: String,
-    target: String,
-    key: Option<String>,
-    message: String,
-}
-
-impl EndpointForm {
-    fn request(&self, command: endpoint::Operation) -> Result<serde_json::Value> {
-        Ok(ipc::endpoint_call(
-            &self.socket,
-            self.pin,
-            &endpoint::Request {
-                host: self.host.clone(),
-                command,
-            },
-        )?
-        .result)
-    }
-
-    fn refresh(&mut self) -> Result<()> {
-        self.records =
-            serde_json::from_value(self.request(endpoint::Operation::List)?["records"].take())?;
-        self.choice = self.choice.min(self.records.len().saturating_sub(1));
-        Ok(())
-    }
-
-    fn key(&mut self, symbol: u32, text: Option<char>) -> Result<bool> {
-        use endpoint::Operation::*;
-        let input = if self.target_field {
-            &mut self.target
-        } else {
-            &mut self.label
-        };
-        match symbol {
-            0xff09 | 0xfe20 => self.target_field = !self.target_field,
-            0xff08 => {
-                if input.pop().is_some() {
-                    self.key = None;
-                }
-            }
-            0xff52 | 0xff97 => self.choice = self.choice.saturating_sub(1),
-            0xff54 | 0xff99 => {
-                self.choice = (self.choice + 1).min(self.records.len().saturating_sub(1))
-            }
-            0xffc2 => self.refresh()?,
-            0xff0d | 0xff8d => {
-                let key = match &self.key {
-                    Some(key) => key.clone(),
-                    None => {
-                        let key = token()?;
-                        self.key = Some(key.clone());
-                        key
-                    }
-                };
-                let saved = self.request(Add {
-                    key,
-                    label: self.label.clone(),
-                    target: self.target.clone(),
-                })?;
-                let record: endpoint::Record = serde_json::from_value(saved["record"].clone())?;
-                self.key = None;
-                self.label.clear();
-                self.target.clear();
-                self.refresh()?;
-                if let Some(position) = self
-                    .records
-                    .iter()
-                    .position(|row| row.handle == record.handle)
-                {
-                    self.choice = position;
-                }
-                self.message = format!("Saved {}", record.label);
-                emit(saved);
-            }
-            0xffbf | 0xffc0 => {
-                let record = self
-                    .records
-                    .get(self.choice)
-                    .ok_or_else(|| Fault::refuse("select_endpoint"))?;
-                let selector = endpoint::Selector {
-                    handle: record.handle.clone(),
-                    revision: record.revision,
-                };
-                if symbol == 0xffbf {
-                    x11::deadline(Instant::now() + OBSERVE);
-                    self.x.unmap_window(self.surface.xid)?.check()?;
-                    let opened = self.request(Open { selector });
-                    if opened.is_err() {
-                        x11::deadline(Instant::now() + OBSERVE);
-                        self.x.map_window(self.surface.xid)?.check()?;
-                    }
-                    emit(opened?);
-                    return Ok(true);
-                } else {
-                    emit(self.request(Retire { selector })?);
-                    self.refresh()?;
-                    self.message = "Endpoint retired".into();
-                }
-            }
-            _ => {
-                let limit = if self.target_field {
-                    endpoint::TARGET_LIMIT
-                } else {
-                    endpoint::LABEL_LIMIT
-                };
-                if let Some(c) = text
-                    && input.len() < limit
-                {
-                    input.push(c);
-                    self.key = None;
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    fn paint(&self) -> Result<()> {
-        let Surface { xid, gc, .. } = self.surface;
-        x11::deadline(Instant::now() + OBSERVE);
-        self.x.clear_area(false, xid, 0, 0, 0, 0)?;
-        let text = |y, label: &str| -> Result<()> {
-            let bytes = label.as_bytes();
-            self.x
-                .image_text8(xid, gc, 18, y, &bytes[..bytes.len().min(110)])?;
-            Ok(())
-        };
-        let cursor = |target| {
-            if self.target_field == target {
-                ">"
-            } else {
-                " "
-            }
-        };
-        text(25, "Saved VNC and SPICE endpoints")?;
-        text(57, &format!("{} Label: {}", cursor(false), self.label))?;
-        let suffix = &self.target[self.target.len().saturating_sub(96)..];
-        text(77, &format!("{} Target: {suffix}", cursor(true)))?;
-        text(105, "Tab: change field    Enter: save    F5: refresh")?;
-        text(130, "Up/Down: select    F2: open console    F3: retire")?;
-        let from = self.choice.saturating_sub(8);
-        for (i, record) in self.records.iter().enumerate().skip(from).take(9) {
-            text(
-                162 + (i - from) as i16 * 22,
-                &format!(
-                    "{} {}  {}",
-                    if i == self.choice { ">" } else { " " },
-                    record.label,
-                    record.target
-                ),
-            )?;
-        }
-        text(374, &self.message)?;
-        self.x.flush()?;
-        Ok(())
-    }
-}
-
-// Core key events carry the XKB group in bits 13–14. The core map has the first
-// two levels of groups one and two first, then the remaining levels and groups.
-fn form_key(x: &X, event: KeyPressEvent) -> Result<(u32, Option<char>)> {
-    let keys = x.get_keyboard_mapping(event.detail, 1)?.reply()?.keysyms;
-    let state = u16::from(event.state);
-    let group = usize::from((state >> 13) & 3);
-    let pair = |i| keys.get(i).copied().unwrap_or(0);
-    let base = group * 2;
-    let first = pair(base);
-    let (first, second) = if first != 0 {
-        (first, pair(base + 1))
-    } else {
-        (pair(0), pair(1))
-    };
-    let ascii = |symbol| char::from_u32(symbol).filter(char::is_ascii);
-    let shift = event.state.contains(KeyButMask::SHIFT);
-    let caps = event.state.contains(KeyButMask::LOCK);
-    let alpha = ascii(first).is_some_and(|c| c.is_ascii_alphabetic());
-    let mut symbol = if shift ^ (caps && alpha) && second != 0 {
-        second
-    } else {
-        first
-    };
-    let mut text = ascii(symbol);
-    if (0xffb0..=0xffb9).contains(&second) || matches!(second, 0xffae | 0xffac) {
-        let modifiers = x.get_modifier_mapping()?.reply()?;
-        let width = modifiers.keycodes.len() / 8;
-        if width != 0 {
-            for (i, codes) in modifiers.keycodes.chunks_exact(width).enumerate() {
-                if state & (1 << i) == 0 {
-                    continue;
-                }
-                for &code in codes.iter().filter(|&&c| c != 0) {
-                    if x.get_keyboard_mapping(code, 1)?
-                        .reply()?
-                        .keysyms
-                        .contains(&0xff7f)
-                    {
-                        symbol = if shift { first } else { second };
-                    }
-                }
-            }
-        }
-        text = match symbol {
-            0xffb0..=0xffb9 => char::from_u32(symbol - 0xffb0 + u32::from(b'0')),
-            0xffae => Some('.'),
-            0xffac => Some(','),
-            _ => None,
-        };
-    } else if let Some(c) = text
-        && alpha
-        && second == 0
-        && shift ^ caps
-    {
-        text = Some(c.to_ascii_uppercase());
-    } else {
-        text = text.or(match symbol {
-            0xff80 => Some(' '),
-            0xffaa => Some('*'),
-            0xffab => Some('+'),
-            0xffad => Some('-'),
-            0xffaf => Some('/'),
-            0xffbd => Some('='),
-            _ => None,
-        });
-    }
-    Ok((
-        symbol,
-        text.filter(|c| !event.state.contains(KeyButMask::CONTROL) && matches!(c, ' '..='~')),
-    ))
-}
-
-fn run_endpoints(x: X, socket: PathBuf, stop: &AtomicBool) -> Result<()> {
-    let pin = ipc::pin_peer(&socket)?;
-    let host = ipc::identify(&socket, Some(pin))?;
-    x11::deadline(Instant::now() + OBSERVE);
-    let surface = Surface::new(&x, FORM_WIDTH, FORM_HEIGHT, &Place::Endpoints, None)?;
-    x.change_window_attributes(
-        surface.xid,
-        &ChangeWindowAttributesAux::new().event_mask(
-            EventMask::EXPOSURE
-                | EventMask::STRUCTURE_NOTIFY
-                | EventMask::KEY_PRESS
-                | EventMask::KEY_RELEASE
-                | EventMask::FOCUS_CHANGE,
-        ),
-    )?
-    .check()?;
-    let xid = surface.xid;
-    let mut form = EndpointForm {
-        socket,
-        pin,
-        host,
-        x,
-        surface,
-        records: vec![],
-        choice: 0,
-        target_field: false,
-        label: String::new(),
-        target: String::new(),
-        key: None,
-        message: String::new(),
-    };
-    form.refresh()?;
-    x11::deadline(Instant::now() + OBSERVE);
-    form.x.map_window(xid)?.check()?;
-    let mut pressed = BTreeSet::new();
-    while !stop.load(Ordering::Acquire) {
-        x11::deadline(Instant::now() + OBSERVE);
-        let Some(event) = form.x.poll_for_event()? else {
-            wait_events(&form.x, Instant::now() + POLL)?;
-            continue;
-        };
-        if form.surface.closes(&event) {
-            break;
-        }
-        match event {
-            Event::Error(e) => return Err(Fault::runtime(format!("{e:?}"))),
-            Event::Expose(e) if e.window == xid && e.count == 0 => form.paint()?,
-            Event::ConfigureNotify(e) if e.window == xid => form.paint()?,
-            Event::FocusOut(e) if e.event == xid => pressed.clear(),
-            Event::KeyRelease(e) if e.event == xid && e.response_type & 0x80 == 0 => {
-                pressed.remove(&e.detail);
-            }
-            Event::KeyPress(e)
-                if e.event == xid && e.response_type & 0x80 == 0 && pressed.insert(e.detail) =>
-            {
-                let (symbol, text) = form_key(&form.x, e)?;
-                match form.key(symbol, text) {
-                    Ok(true) => break,
-                    Ok(false) => (),
-                    Err(error) => {
-                        form.message = error.code.clone();
-                        eprintln!("{error}");
-                    }
-                }
-                form.paint()?;
-            }
-            _ => (),
-        }
-    }
-    Ok(())
-}
-
-/// Root coordinates `X,Y` of the passive window, each in 0..=32767.
-fn origin(v: &str) -> Result<(i16, i16)> {
-    let coordinate = |s: &str| {
-        s.parse::<i16>()
-            .ok()
-            .filter(|_| s.bytes().all(|b| b.is_ascii_digit()))
-    };
-    match v
-        .split_once(',')
-        .map(|(x, y)| (coordinate(x), coordinate(y)))
-    {
-        Some((Some(x), Some(y))) => Ok((x, y)),
-        _ => Err(Fault::refuse("invalid_origin")),
-    }
-}
-
 fn local_display(display: &str) -> Result<u16> {
     let display = display.strip_prefix("unix").unwrap_or(display);
     let display = display.strip_suffix(".0").unwrap_or(display);
@@ -2943,17 +2439,21 @@ fn local_display(display: &str) -> Result<u16> {
 }
 
 fn run() -> Result<()> {
-    let mut args = env::args().skip(1).peekable();
-    let endpoints = args.next_if(|argument| argument == "--endpoints").is_some();
+    let mut args = env::args().skip(1);
 
     let mut opts = BTreeMap::new();
     while let Some(k) = args.next() {
         require(
             matches!(
                 k.as_str(),
-                "--socket" | "--session" | "--display" | "--xauthority"
-            ) || (!endpoints
-                && matches!(k.as_str(), "--origin" | "--window" | "--target" | "--hold")),
+                "--socket"
+                    | "--session"
+                    | "--display"
+                    | "--xauthority"
+                    | "--window"
+                    | "--target"
+                    | "--hold"
+            ),
             "invalid_option",
         )?;
         require(
@@ -2969,14 +2469,14 @@ fn run() -> Result<()> {
         opts.contains_key("--socket")
             && opts.contains_key("--display")
             && opts.contains_key("--xauthority")
-            && (opts.contains_key("--session") != endpoints),
+            && opts.contains_key("--session"),
         "missing_option",
     )?;
     let place = match opts.get("--window") {
         Some(focus) => Place::Desktop {
             quiet: focus == "quiet",
         },
-        None => Place::Fixed(opts.get("--origin").map_or(Ok((0, 0)), |v| origin(v))?),
+        None => Place::Fixed,
     };
     let seat = Seat::new(
         &opts["--display"],
@@ -2997,7 +2497,7 @@ fn run() -> Result<()> {
         return run_keeper(socket, opts["--session"].clone(), keyboard);
     }
     require(
-        matches!(place, Place::Fixed(_)) || seat.forwarded || !reserved(seat.number)?,
+        matches!(place, Place::Fixed) || seat.forwarded || !reserved(seat.number)?,
         "standpoint_display",
     )?;
     let x = seat.connect()?;
@@ -3005,20 +2505,10 @@ fn run() -> Result<()> {
     signal_hook::flag::register(SIGTERM, stop.clone())?;
     signal_hook::flag::register(SIGINT, stop.clone())?;
     detectable_repeat(&x)?;
-    Receipts::open(std::io::stdout());
-    let result = if endpoints {
-        run_endpoints(x, socket, &stop)
-    } else {
-        let session = opts["--session"].clone();
-        let peer = ipc::pin_peer(&socket)?;
-        let reader = Reader::start(socket, peer, session.clone(), target);
-        run_viewer(x, peer, session, place, seat, stop, reader)
-    };
-    let (dropped, delivered) = Receipts::close(Duration::from_secs(1));
-    if dropped > 0 || !delivered {
-        eprintln!("standpoint.viewer receipts_dropped={dropped} receipts_delivered={delivered}");
-    }
-    result
+    let session = opts["--session"].clone();
+    let peer = ipc::pin_peer(&socket)?;
+    let reader = Reader::start(socket, peer, session.clone(), target);
+    run_viewer(x, peer, session, place, seat, stop, reader)
 }
 
 fn run_viewer(
@@ -3047,24 +2537,9 @@ fn run_viewer(
         picture_dirty: true,
         try_early: false,
         invalidated: None,
-        paints: 0,
-        coalesced: 0,
         still: 0,
-        steals: 0,
         pending: None,
-        shown: Shown::new(),
-        measurement: env::var_os("STANDPOINT_MEAS_GRANTS").and_then(|grant| {
-            let run = env::var("VP_MEAS_RUN").ok()?;
-            ipc::events::Sink::enroll(
-                &PathBuf::from(grant),
-                &run,
-                "standpoint.viewer",
-                &session,
-                None,
-            )
-            .ok()
-        }),
-        trace: env::var_os("STANDPOINT_VIEWER_TRACE").is_some(),
+        proved: false,
         peer,
         asked: None,
         control: None,
@@ -3099,14 +2574,7 @@ fn run_viewer(
     let cleanup = viewer
         .finish()
         .inspect_err(|e| eprintln!("focus cleanup {e}"));
-    let result = cleanup.and(result);
-    if let Some(sink) = viewer.measurement.take() {
-        let outcome = sink.finish(result.is_ok());
-        if outcome != "sealed" {
-            eprintln!("standpoint.viewer measurement_close={outcome}");
-        }
-    }
-    result
+    cleanup.and(result)
 }
 fn main() {
     if let Err(e) = run() {
@@ -3118,20 +2586,18 @@ fn main() {
 #[test]
 fn redraw_witness_keeps_pending_until_pixels_match() {
     let paint = json!({"sequence": 1, "sha256": frame::digest(b"saved"), "submitted_ns": 10});
-    let mut pending = Some((paint.clone(), 32, 24, false));
-    let mut shown = Shown::new();
+    let mut pending = Some((paint.clone(), 32, 24));
     let end = Instant::now() + OBSERVE;
     for reason in ["digest_mismatch", "root_mismatch", "drawable_obscured"] {
         assert!(
-            settle(&mut pending, end, &mut shown, true, |_, _, _| {
+            settle(&mut pending, end, true, |_, _, _| {
                 Err(Fault::refuse(reason))
             })
             .is_none()
         );
         assert_eq!(pending.as_ref().unwrap().0, paint);
-        assert!(!shown.contains(paint["sha256"].as_str().unwrap()));
     }
-    let witnessed = settle(&mut pending, end, &mut shown, true, |sha, width, height| {
+    let witnessed = settle(&mut pending, end, true, |sha, width, height| {
         assert_eq!(
             (sha, width, height),
             (paint["sha256"].as_str().unwrap(), 32, 24)
@@ -3141,45 +2607,11 @@ fn redraw_witness_keeps_pending_until_pixels_match() {
     .unwrap();
     assert_eq!(witnessed["visible"], true);
     assert_eq!(witnessed["submitted_ns"], paint["submitted_ns"]);
-    assert!(
-        settle(
-            &mut pending,
-            end,
-            &mut shown,
-            false,
-            |_, _, _| unreachable!()
-        )
-        .is_none()
-    );
-
-    pending = Some((paint, 32, 24, true));
-    assert!(
-        settle(
-            &mut pending,
-            end,
-            &mut shown,
-            true,
-            |_, _, _| unreachable!()
-        )
-        .is_none()
-    );
-    let repeat = settle(
-        &mut pending,
-        end,
-        &mut shown,
-        false,
-        |_, _, _| unreachable!(),
-    )
-    .unwrap();
-    assert_eq!(repeat["reason"], "repeated_pixels");
+    assert!(settle(&mut pending, end, false, |_, _, _| unreachable!()).is_none());
 }
 
 #[test]
-fn origin_accepts_only_screen_coordinates() {
-    assert_eq!(origin("245,20").unwrap(), (245, 20));
-    for bad in ["-1,0", "1,", "x,y", "40000,0"] {
-        assert_eq!(origin(bad).unwrap_err().code, "invalid_origin");
-    }
+fn local_display_accepts_only_a_local_number() {
     for (local, number) in [
         (":0", 0),
         (":0.0", 0),

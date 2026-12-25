@@ -362,7 +362,7 @@ class RequestStore:
         # Check the durable spend in the same transaction as the original reply.
         # The receipt stays intact even after another request consumes its view.
         view = reply.get("result", {}).get("observation")
-        if (isinstance(view, dict) and reply.get("op") in {SESSION_OPEN, PROPOSE}
+        if (isinstance(view, dict) and reply.get("op") in {SESSION_OPEN, SESSION_RESUME, PROPOSE}
                 and db.execute("SELECT 1 FROM observation_claims WHERE namespace=? AND session=? AND observation=?",
                                (self.namespace, view["session_id"], view["observation_id"])).fetchone() is not None):
             return _without_view(reply)
@@ -461,7 +461,6 @@ class ActionContext:
     identity: LaneIdentity
     binding: dict
     targets: frozenset
-    guest_extent: tuple[int, int] | None
     expires_ns: int | None
     spent: bool = False
     offers: tuple = ()
@@ -517,15 +516,6 @@ class Dispatcher:
         if action["kind"] == "click" and action["target"] not in context.targets:
             raise InvalidRequest(-32602, "/action/target", "unknown_target", "click target from this observation",
                                  "observe_again")
-        if action["kind"] == "guest_click":
-            if context.guest_extent is None:
-                raise InvalidRequest(-32602, "/action/kind", "unavailable", "action offered by this observation")
-            region = action["region"]
-            for axis, side, limit in zip(("x", "y"), ("w", "h"), context.guest_extent, strict=True):
-                if action[axis] >= limit:
-                    raise InvalidRequest(-32602, f"/action/{axis}", "out_of_bounds", "coordinate inside the frame")
-                if region[axis] + region[side] > limit:
-                    raise InvalidRequest(-32602, "/action/region", "out_of_bounds", "region inside the frame")
 
     def correct(self, tool, data, arguments, identity, *, tried=None):
         """Add the complete call that can follow a refused proposal or run. Nothing is claimed, spent or sent."""
@@ -653,10 +643,9 @@ class Dispatcher:
                 return reply
             targets = frozenset(target["id"] for target in result["targets"] if "click" in target["actions"])
             capabilities = result["capabilities"]
-            extent = (result["frame"]["width"], result["frame"]["height"]) if "guest_click" in capabilities["actions"] else None
-            context = ActionContext(token_urlsafe(32), identity, binding, targets, extent, expires_ns,
+            context = ActionContext(token_urlsafe(32), identity, binding, targets, expires_ns,
                                     offers=capabilities["actions"])
-            if publish and (capabilities["input"] or extent is not None) and self._facade_live(context, False) is True:
+            if publish and capabilities["input"] and self._facade_live(context, False) is True:
                 remaining = observation_remaining_ns(expires_ns)
                 if remaining <= 0:
                     return reply
@@ -1885,6 +1874,7 @@ def project_reply_remedy(reply):
 def serve_cli(control, source, sink, *, identity=None, cancelled=None):
     """Read one verb and control envelope per line on the provisioned CLI lane."""
     identity = control.identity if identity is None else identity
+    notice = getattr(control, "runs_notice", None)
     for line in stdio_lines(source, cancelled):
         try:
             if line is None:
@@ -1897,6 +1887,9 @@ def serve_cli(control, source, sink, *, identity=None, cancelled=None):
                     or not isinstance(message["verb"], str) or not isinstance(message["request"], dict)):
                 raise InvalidRequest(-32602)
             reply = control.dispatcher.dispatch_cli(message["verb"], message["request"], identity)
+            if isinstance(notice, str):
+                reply = reply | {"result": reply["result"] | {"runs_notice": notice}}
+                notice = None
             encoded = json_bytes(project_reply_remedy(reply))
         except InvalidRequest as error:
             code = error.code if type(error.code) is int else -32602

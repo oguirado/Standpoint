@@ -12,19 +12,21 @@ use rustix::{
 };
 use serde::Serialize;
 use std::{
+    collections::HashSet,
+    io,
+    os::fd::{AsFd, OwnedFd},
+};
+use std::{
     fs,
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
-use std::{
-    io,
-    os::fd::{AsFd, OwnedFd},
-};
-#[cfg(test)]
-use x11rb::protocol::xinput;
 use x11rb::{
     connection::{Connection, DiscardMode, RequestConnection, RequestKind, SequenceNumber},
     cookie::{Cookie, VoidCookie},
@@ -1485,9 +1487,70 @@ pub fn strokes(x: &X, text: Option<&str>) -> Result<Vec<Stroke>> {
         }]),
     }
 }
-/// Visual input: type `text` at the caret, leaving caret and selection where the guest has them.
-pub fn text(x: &X, text: &str) -> Result<Vec<Stroke>> {
-    typed(&keycode(x)?, text, false)
+/// A key that gets the symbol of a letter which the keymap lacks.
+pub(crate) type SpareKey = (u8, u32);
+/// Visual input: type `text` at the caret, leaving caret and selection where the program has them.
+/// A line break is Return and a tab is Tab. On a display of our own a letter without a key gets a
+/// `spare` one, which `assign` has to write before the strokes go. Nothing is written here.
+pub(crate) fn text(x: &X, text: &str, spare: bool) -> Result<(Vec<Stroke>, Vec<SpareKey>)> {
+    let find = keycode(x)?;
+    if !spare {
+        return Ok((typed(&find, text, false)?, vec![]));
+    }
+    let keys = x.setup().min_keycode..=x.setup().max_keycode;
+    let map = x
+        .get_keyboard_mapping(*keys.start(), keys.len() as u8)?
+        .reply()?;
+    let modifiers = x.get_modifier_mapping()?.reply()?.keycodes;
+    let rows = map
+        .keysyms
+        .chunks_exact(usize::from(map.keysyms_per_keycode));
+    let free: Vec<_> = keys
+        .zip(rows.clone())
+        .rev()
+        .filter(|(key, row)| !modifiers.contains(key) && row.iter().all(|&sym| sym == 0))
+        .map(|(key, _)| key)
+        .collect();
+    let mut symbols: HashSet<_> = rows.flat_map(|row| row.iter().take(2).copied()).collect();
+    let missing: Vec<_> = text
+        .chars()
+        .filter(|ch| !ch.is_ascii())
+        .map(keysym)
+        .filter(|&sym| symbols.insert(sym))
+        .collect();
+    if missing.len() > free.len() {
+        return Err(Fault {
+            detail: format!(
+                "Only {} more distinct characters fit in this display's keymap; use paste for this table.",
+                free.len()
+            ),
+            ..Fault::refuse("unicode_keymap_full")
+        });
+    }
+    let given: Vec<_> = free.into_iter().zip(missing).collect();
+    let find = |sym| match given.iter().find(|key| key.1 == sym) {
+        Some(&(key, _)) => Ok((key, 0)),
+        None => find(sym),
+    };
+    Ok((typed(&find, text, false)?, given))
+}
+/// Give the spare keys their letters. They keep them, because a program can translate queued key
+/// events after the server acknowledges them.
+pub(crate) fn assign(x: &X, spare: &[SpareKey]) -> Result<()> {
+    for &(key, sym) in spare {
+        let row = x.get_keyboard_mapping(key, 1)?.reply()?.keysyms;
+        require(row.iter().all(|&old| old == 0), "keymap_changed")?;
+        x.change_keyboard_mapping(1, key, 1, &[sym])?.check()?;
+    }
+    Ok(())
+}
+fn keysym(c: char) -> u32 {
+    match c {
+        '\n' => 0xff0d,
+        '\t' => 0xff09,
+        c if u32::from(c) <= 0xff => u32::from(c),
+        c => 0x01000000 | u32::from(c),
+    }
 }
 /// Preflight the strokes for the entire string before sending input.
 fn typed(
@@ -1497,20 +1560,18 @@ fn typed(
 ) -> Result<Vec<Stroke>> {
     let ctrl = find(0xffe3)?.0;
     let mut result = Vec::new();
-    require(!text.is_empty() && text.len() <= 1024, "invalid_text")?;
-    require(crate::action::valid_text(text, true), "unsupported_key")?;
+    require(
+        !text.is_empty() && text.len() <= crate::action::KEYED_BYTES,
+        "invalid_text",
+    )?;
+    require(crate::action::valid_visual_text(text), "unsupported_key")?;
     if append {
         result.push(Stroke {
             codes: vec![ctrl, find(0xff57)?.0],
         });
     }
     for c in text.chars() {
-        let sym = match c {
-            '\n' => 0xff0d,
-            c if u32::from(c) <= 0xff => u32::from(c),
-            c => 0x01000000 | u32::from(c),
-        };
-        let (key, level) = find(sym)?;
+        let (key, level) = find(keysym(c))?;
         let mut codes = held(find, level)?;
         require(codes.len() < 2, "unsupported_key")?;
         codes.push(key);
@@ -1915,8 +1976,6 @@ pub struct HoverQualification<'a> {
     motion: Option<(Stamp, Instant)>,
     #[cfg(test)]
     sample: Option<Duration>,
-    #[cfg(test)]
-    canvas: Option<canvas::Calibration>,
 }
 
 impl<'a> HoverQualification<'a> {
@@ -1952,8 +2011,6 @@ impl<'a> HoverQualification<'a> {
             motion: None,
             #[cfg(test)]
             sample: None,
-            #[cfg(test)]
-            canvas: None,
         }))
     }
 
@@ -2054,13 +2111,6 @@ impl<'a> HoverQualifier for HoverQualification<'a> {
         require(stamp == motion, "stale_probe")?;
         let cutoff = moved + HOVER_DWELL;
         let _deadline = XDeadline::cap(window.deadline());
-        #[cfg(test)]
-        if let Some(calibration) = self.canvas.take() {
-            return Ok(matches!(calibration, canvas::Calibration::Armed)
-                && canvas::approach(self, window)?
-                && terminal(motion, window)?
-                && Instant::now() < cutoff);
-        }
         let until = cutoff.min(window.deadline());
         if !self
             .damage
@@ -2101,1475 +2151,6 @@ impl<'a> HoverQualifier for HoverQualification<'a> {
         }
         window.check()?;
         Ok(Instant::now() < cutoff)
-    }
-}
-
-/// Evidence for the isolated Lab canvas. A subscription belongs to a single
-/// binding and spans calibration, the actual hover, the button and J. It never
-/// survives a gap in coverage or transfers to another publication.
-#[cfg(test)]
-pub(crate) mod canvas {
-    use super::*;
-    use crate::action::mono_ns;
-
-    thread_local! {
-        pub(crate) static DROP_DAMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        pub(crate) static DROP_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    type Point = (i16, i16);
-    pub(crate) const PAIRS: usize = 4;
-    pub(crate) const OBSERVE: Duration = HOVER_DWELL;
-
-    pub(super) enum Calibration {
-        Armed,
-        Revoked,
-    }
-
-    pub(crate) fn root_mask() -> EventMask {
-        EventMask::SUBSTRUCTURE_NOTIFY | EventMask::POINTER_MOTION
-    }
-
-    pub(crate) fn mask() -> EventMask {
-        EventMask::ENTER_WINDOW
-            | EventMask::LEAVE_WINDOW
-            | EventMask::POINTER_MOTION
-            | EventMask::SUBSTRUCTURE_NOTIFY
-            | EventMask::STRUCTURE_NOTIFY
-            | EventMask::FOCUS_CHANGE
-            | EventMask::VISIBILITY_CHANGE
-    }
-
-    #[derive(Debug, Serialize)]
-    pub(crate) struct Leg {
-        pub enter: bool,
-        pub point: Point,
-        pub wire: SequenceNumber,
-        pub motion_ns: u64,
-        pub start_ns: Option<u64>,
-        pub end_ns: Option<u64>,
-    }
-
-    #[derive(Default, Debug, Serialize)]
-    pub(crate) struct Audit {
-        // The DAMAGE id is scoped to this reader and run, never a global id.
-        pub generation: u32,
-        pub drawable: u32,
-        pub geometry_epoch: u64,
-        pub control_epoch: u64,
-        pub frame_sequence: u64,
-        pub legs: Vec<Leg>,
-        pub armed_ns: Option<u64>,
-        pub motion_ns: Option<u64>,
-        pub qualified_ns: Option<u64>,
-        pub button_ns: Option<u64>,
-        pub early: bool,
-        pub revoked: Option<&'static str>,
-        pub revoked_ns: Option<u64>,
-        pub taint: Option<&'static str>,
-        pub taint_ns: Option<u64>,
-        pub events: usize,
-        pub samples: usize,
-    }
-
-    // One expected server crossing, then one checked motion. A pointer
-    // snapshot at the endpoint cannot distinguish leaving and coming back.
-    struct Edge {
-        wire: u16,
-        point: Point,
-        enter: bool,
-        crossed: bool,
-        landed: bool,
-    }
-
-    impl Edge {
-        fn new(wire: SequenceNumber, point: Point, enter: bool) -> Self {
-            Self {
-                wire: wire as u16,
-                point,
-                enter,
-                crossed: false,
-                landed: false,
-            }
-        }
-
-        fn accept(&mut self, e: &Event, xid: u32, root: u32) -> bool {
-            match e {
-                Event::EnterNotify(c) | Event::LeaveNotify(c)
-                    if !self.crossed
-                        && matches!(e, Event::EnterNotify(_)) == self.enter
-                        && c.event == xid
-                        && c.root == root
-                        && c.mode == NotifyMode::NORMAL
-                        && c.sequence == self.wire
-                        && (c.root_x, c.root_y) == self.point =>
-                {
-                    self.crossed = true;
-                    true
-                }
-                Event::MotionNotify(m)
-                    if self.crossed
-                        && !self.landed
-                        && m.sequence == self.wire
-                        && (m.root_x, m.root_y) == self.point
-                        && m.event == if self.enter { xid } else { root }
-                        && m.root == root
-                        && m.same_screen
-                        && m.child == 0
-                        && u16::from(m.state) == 0 =>
-                {
-                    self.landed = true;
-                    true
-                }
-                _ => false,
-            }
-        }
-    }
-
-    pub(crate) struct Canvas {
-        pub audit: Audit,
-        reader: std::sync::Weak<X>,
-        witness: Witness,
-        root: u32,
-        geometry: u64,
-        map: Vec<u8>,
-        baseline: HoverBaseline,
-        damage: u8,
-        auxiliary: Option<u32>,
-        opcode: u8,
-        initialized: bool,
-        stamp: Stamp,
-        edge: Option<Edge>,
-        region: (u16, u16, u16, u16),
-        click: Point,
-        pub moved: bool,
-        // F is the first changed capture after the button and its queue is joined.
-        pub anchored: bool,
-    }
-
-    impl Canvas {
-        pub(crate) fn new(
-            reader: &std::sync::Arc<X>,
-            watch: &HoverDamage<'_>,
-            w: &Witness,
-            geometry: u64,
-            stamp: Stamp,
-            region: (u16, u16, u16, u16),
-            click: Point,
-        ) -> Result<Self> {
-            let x = watch.x;
-            require(watch.drawable == w.xid, "stale_hover_receiver")?;
-            let mut canvas = Self {
-                audit: Audit {
-                    generation: watch.id,
-                    drawable: w.xid,
-                    geometry_epoch: geometry,
-                    control_epoch: stamp.generation,
-                    frame_sequence: stamp.sequence,
-                    ..Audit::default()
-                },
-                reader: std::sync::Arc::downgrade(reader),
-                witness: w.clone(),
-                root: root(x),
-                geometry,
-                map: x.get_pointer_mapping()?.reply()?.map,
-                baseline: HoverBaseline::capture(x, w)?,
-                damage: watch.event_type,
-                auxiliary: None,
-                opcode: watch.opcode,
-                stamp,
-                initialized: false,
-                edge: None,
-                region,
-                click,
-                moved: false,
-                anchored: false,
-            };
-            canvas.identity(x, w, geometry)?;
-            Ok(canvas)
-        }
-
-        pub(crate) fn identity(&mut self, x: &X, w: &Witness, geometry: u64) -> Result<()> {
-            require(
-                std::ptr::eq(self.reader.as_ptr(), x),
-                "display_peer_mismatch",
-            )?;
-            require(
-                self.witness == *w && self.geometry == geometry,
-                "stale_geometry",
-            )?;
-            live_identity(x, w)?;
-            require(
-                root(x) == self.root
-                    && w.parent == self.root
-                    && focus(x, w.xid)? == w.xid
-                    && x.query_tree(self.root)?.reply()?.children == [w.xid]
-                    && x.query_tree(w.xid)?.reply()?.children.is_empty(),
-                "stale_hover_receiver",
-            )?;
-            require(
-                self.map.first() == Some(&1) && x.get_pointer_mapping()?.reply()?.map == self.map,
-                "unsupported_button",
-            )?;
-            if DROP_DAMAGE.take() {
-                ext_void(x, &ext_words::<8>(self.opcode, 2, &[self.audit.generation]))?.check()?;
-            }
-            // A checked DamageSubtract on our RawRectangles object proves
-            // the subscription is still live. It cannot certify inertness.
-            match ext_void(
-                x,
-                &ext_words::<16>(self.opcode, 3, &[self.audit.generation]),
-            )?
-            .check()
-            {
-                Ok(()) => (),
-                Err(ReplyError::X11Error(_)) => return Err(self.lost_coverage("lost_damage")),
-                Err(error) => return Err(error.into()),
-            }
-            if x.get_window_attributes(w.xid)?.reply()?.your_event_mask & mask() != mask()
-                || x.get_window_attributes(self.root)?.reply()?.your_event_mask & root_mask()
-                    != root_mask()
-            {
-                return Err(self.lost_coverage("lost_mask"));
-            }
-            Ok(())
-        }
-
-        fn lost_coverage(&mut self, reason: &'static str) -> Fault {
-            if self.audit.armed_ns.is_some() {
-                self.invalidate(reason);
-            } else {
-                self.revoke(reason);
-            }
-            Fault::refuse("canvas_coverage")
-        }
-
-        pub(crate) fn revoke(&mut self, why: &'static str) {
-            self.audit.revoked.get_or_insert(why);
-            self.audit.revoked_ns.get_or_insert_with(mono_ns);
-        }
-
-        pub(crate) fn invalidate(&mut self, why: &'static str) {
-            self.revoke(why);
-            self.audit.taint.get_or_insert(why);
-            self.audit.taint_ns.get_or_insert_with(mono_ns);
-        }
-
-        pub(crate) fn sample(&mut self, x: &X) -> Result<()> {
-            if !self.baseline.matches(x, &self.witness)? {
-                self.revoke("pixels");
-            }
-            self.audit.samples += 1;
-            Ok(())
-        }
-
-        pub(crate) fn note(&mut self, e: &Event) {
-            self.audit.events += 1;
-            if e.raw_response_type() & 0x80 != 0 {
-                self.invalidate("synthetic");
-                return;
-            }
-            match e {
-                Event::Unknown(raw) if raw.first() == Some(&self.damage) => {
-                    if raw.len() != 32
-                        || raw[1] & 0x7f != 0
-                        || wire_u32(raw, 4) != self.witness.xid
-                        || wire_u32(raw, 8) == 0
-                        || (wire_u16(raw, 28), wire_u16(raw, 30))
-                            != (self.witness.width, self.witness.height)
-                    {
-                        self.invalidate("damage_extent");
-                        return;
-                    }
-                    let (x, y, w, h) = (
-                        wire_u16(raw, 16),
-                        wire_u16(raw, 18),
-                        wire_u16(raw, 20),
-                        wire_u16(raw, 22),
-                    );
-                    if w == 0
-                        || h == 0
-                        || x.checked_add(w)
-                            .is_none_or(|right| right > self.witness.width)
-                        || y.checked_add(h)
-                            .is_none_or(|bottom| bottom > self.witness.height)
-                    {
-                        self.invalidate("damage_extent");
-                        return;
-                    }
-                    // Only the staged probe or its checked-in replacement may
-                    // share the reader with the uninterrupted canvas watcher.
-                    if wire_u32(raw, 8) != self.audit.generation {
-                        if self.auxiliary != Some(wire_u32(raw, 8)) {
-                            self.invalidate("foreign_damage");
-                        }
-                        return;
-                    }
-                    if !self.initialized
-                        && !self.moved
-                        && (x, y, w, h) == (0, 0, self.witness.width, self.witness.height)
-                    {
-                        self.initialized = true;
-                        return;
-                    }
-                    // Before the button every paint ends the calibration. After
-                    // an accelerated press the first paint inside R_j is the
-                    // click's own effect establishing F. Later paint, and any
-                    // paint reaching past R_j, cannot belong to that proof.
-                    if self.audit.button_ns.is_none() {
-                        self.revoke("damage");
-                    } else if self.audit.early {
-                        let (rx, ry, rw, rh) = self.region;
-                        if self.anchored
-                            || x < rx
-                            || y < ry
-                            || x + w > rx.saturating_add(rw)
-                            || y + h > ry.saturating_add(rh)
-                        {
-                            self.invalidate("late_or_neighbour_paint");
-                        }
-                    }
-                }
-                Event::MotionNotify(_) | Event::EnterNotify(_) | Event::LeaveNotify(_) => {
-                    if !self
-                        .edge
-                        .as_mut()
-                        .is_some_and(|edge| edge.accept(e, self.witness.xid, self.root))
-                    {
-                        self.invalidate("crossing");
-                    }
-                }
-                Event::MappingNotify(_) => self.invalidate("mapping"),
-                Event::Error(_)
-                | Event::Unknown(_)
-                | Event::VisibilityNotify(_)
-                | Event::CirculateNotify(_)
-                | Event::ConfigureNotify(_)
-                | Event::CreateNotify(_)
-                | Event::DestroyNotify(_)
-                | Event::GravityNotify(_)
-                | Event::MapNotify(_)
-                | Event::ReparentNotify(_)
-                | Event::UnmapNotify(_)
-                | Event::FocusIn(_)
-                | Event::FocusOut(_)
-                | Event::PropertyNotify(_) => self.invalidate("interference"),
-                _ => {}
-            }
-        }
-
-        pub(crate) fn available(&self) -> bool {
-            self.initialized && self.audit.revoked.is_none()
-        }
-
-        // All coordinates are derived from the live, isolated surface. Exit
-        // only onto bare root pixels. Never probe a sibling or a descendant.
-        pub(crate) fn points(&self, x: &X) -> Result<Option<[(Point, Point); PAIRS]>> {
-            let w = &self.witness;
-            let p = x.query_pointer(self.root)?.reply()?;
-            if !self.available() || !p.same_screen || p.child != 0 || w.width < 4 || w.height < 4 {
-                return Ok(None);
-            }
-            let screen = &x.setup().roots[0];
-            let mut out = [((0, 0), (0, 0)); PAIRS];
-            let (left, top) = (w.width / 4, w.height / 4);
-            let (right, bottom) = (w.width - 1 - left, w.height - 1 - top);
-            let click = (
-                i32::from(self.click.0) - i32::from(w.x),
-                i32::from(self.click.1) - i32::from(w.y),
-            );
-            let mut quadrants = [(left, top), (right, top), (left, bottom), (right, bottom)]
-                .into_iter()
-                .filter(|&(px, py)| (i32::from(px), i32::from(py)) != click);
-            for (i, pair) in out.iter_mut().enumerate() {
-                let landing = if i == 0 {
-                    self.click
-                } else {
-                    let Some((px, py)) = quadrants.next() else {
-                        return Ok(None);
-                    };
-                    let hit = program_hit(x, w, px, py, |pid| pid == w.pid)?;
-                    require(hit.windows == [w.xid], "stale_hover_receiver")?;
-                    hit.point
-                };
-                let away = (
-                    if i & 1 == 0 {
-                        0
-                    } else {
-                        i16::try_from(screen.width_in_pixels - 1).map_err(Fault::runtime)?
-                    },
-                    if i & 2 == 0 {
-                        0
-                    } else {
-                        i16::try_from(screen.height_in_pixels - 1).map_err(Fault::runtime)?
-                    },
-                );
-                if x.translate_coordinates(self.root, self.root, away.0, away.1)?
-                    .reply()?
-                    .child
-                    != 0
-                {
-                    return Ok(None);
-                }
-                *pair = (landing, away);
-            }
-            Ok(Some(out))
-        }
-
-        pub(crate) fn probe(
-            &mut self,
-            watch: &mut HoverDamage<'_>,
-            point: Point,
-            enter: bool,
-            window: &StepWindow<'_>,
-        ) -> Result<()> {
-            let _deadline = XDeadline::cap(window.deadline());
-            require(
-                self.available()
-                    && self.edge.is_none()
-                    && self.audit.armed_ns.is_none()
-                    && self.audit.legs.len() < PAIRS * 2
-                    && std::ptr::eq(self.reader.as_ptr(), watch.x)
-                    && watch.id == self.audit.generation,
-                "canvas_coverage",
-            )?;
-            window.check()?;
-            let motion_ns = mono_ns();
-            self.moved = true;
-            watch.move_pointer(point)?;
-            self.edge = Some(Edge::new(watch.motion, point, enter));
-            self.audit.legs.push(Leg {
-                enter,
-                point,
-                wire: watch.motion,
-                motion_ns,
-                start_ns: None,
-                end_ns: None,
-            });
-            Ok(())
-        }
-
-        pub(crate) fn landed(&self, x: &X) -> Result<()> {
-            let p = x.query_pointer(self.root)?.reply()?;
-            require(
-                self.edge.as_ref().is_some_and(|edge| {
-                    edge.landed
-                        && edge.point == (p.root_x, p.root_y)
-                        && p.same_screen
-                        && u16::from(p.mask) == 0
-                        && p.child == if edge.enter { self.witness.xid } else { 0 }
-                }),
-                "canvas_crossing",
-            )
-        }
-
-        pub(crate) fn start_leg(&mut self, x: &X) -> Result<()> {
-            self.landed(x)?;
-            self.sample(x)?;
-            let leg = self
-                .audit
-                .legs
-                .last_mut()
-                .ok_or_else(|| Fault::refuse("stale_probe"))?;
-            require(leg.start_ns.is_none(), "stale_probe")?;
-            leg.start_ns = Some(mono_ns());
-            Ok(())
-        }
-
-        pub(crate) fn end_leg(&mut self, x: &X) -> Result<()> {
-            self.landed(x)?;
-            self.edge = None;
-            let leg = self
-                .audit
-                .legs
-                .last_mut()
-                .ok_or_else(|| Fault::refuse("stale_probe"))?;
-            require(leg.start_ns.is_some(), "stale_probe")?;
-            leg.end_ns = Some(mono_ns());
-            Ok(())
-        }
-
-        pub(crate) fn seal(&mut self) -> bool {
-            let legs = &self.audit.legs;
-            if !self.available()
-                || self.edge.is_some()
-                || self.audit.armed_ns.is_some()
-                || legs.len() != PAIRS * 2
-                || !legs.iter().any(|leg| leg.enter && leg.point == self.click)
-                || legs.iter().enumerate().any(|(i, l)| {
-                    let (Some(start), Some(end)) = (l.start_ns, l.end_ns) else {
-                        return true;
-                    };
-                    l.enter != (i % 2 == 0)
-                        || start < l.motion_ns
-                        || end.saturating_sub(start) < OBSERVE.as_nanos() as u64
-                        || legs[..i].iter().any(|prior| {
-                            prior.point == l.point
-                                || prior.wire >= l.wire
-                                || prior.end_ns.is_none_or(|t| t > l.motion_ns)
-                        })
-                })
-            {
-                return false;
-            }
-            self.audit.armed_ns = Some(mono_ns());
-            true
-        }
-
-        pub(crate) fn bind(
-            &mut self,
-            probe: &mut HoverQualification<'_>,
-            stamp: Stamp,
-            geometry: u64,
-        ) -> Result<()> {
-            self.identity(probe.damage.x, probe.witness, geometry)?;
-            require(
-                self.audit.armed_ns.is_some()
-                    && self.audit.motion_ns.is_none()
-                    && self.stamp == stamp
-                    && probe.hit.point == self.click
-                    && probe.hit.windows == [self.witness.xid]
-                    && probe.damage.drawable == self.witness.xid,
-                "stale_probe",
-            )?;
-            if !self.baseline.same_rgb(&probe.baseline) {
-                self.revoke("pixels");
-            }
-            require(self.audit.taint.is_none(), "canvas_coverage")?;
-            self.auxiliary = Some(probe.damage.id);
-            probe.canvas = Some(if self.available() {
-                Calibration::Armed
-            } else {
-                Calibration::Revoked
-            });
-            Ok(())
-        }
-
-        pub(crate) fn replace_probe(&mut self, wake: Option<&HoverDamage<'_>>) {
-            self.auxiliary = wake.map(|watch| watch.id);
-        }
-
-        pub(crate) fn actual(&mut self, probe: &HoverQualification<'_>) {
-            self.audit.motion_ns = Some(mono_ns());
-            self.edge = Some(Edge::new(probe.damage.motion, probe.hit.point, true));
-        }
-
-        pub(crate) fn qualified(&mut self) {
-            // This records a provisional decision. Replay and the final grab
-            // can still require the remainder of the dwell or refuse input.
-            self.audit.qualified_ns = Some(mono_ns());
-        }
-
-        pub(crate) fn final_check(&mut self, x: &X, w: &Witness, geometry: u64) -> Result<bool> {
-            self.identity(x, w, geometry)?;
-            self.landed(x)?;
-            require(self.audit.taint.is_none(), "canvas_coverage")?;
-            self.sample(x)?;
-            Ok(self.available())
-        }
-
-        pub(crate) fn press(&mut self, early: bool) -> Result<()> {
-            require(
-                self.audit.taint.is_none() && (!early || self.available()),
-                "canvas_coverage",
-            )?;
-            self.edge = None;
-            self.audit.early = early;
-            self.audit.button_ns = Some(mono_ns());
-            Ok(())
-        }
-    }
-
-    // The usual wake path consumes a matching DAMAGE. Preserve the event
-    // itself for the independent, ordered departure guard.
-    pub(crate) fn wait(x: &X, until: Instant, pending: &mut Vec<Event>) -> Result<bool> {
-        if DROP_WAIT.take() {
-            return Ok(false);
-        }
-        let Some((event, _)) = wait_x_event(x, until, None)? else {
-            return Ok(false);
-        };
-        pending.push(event);
-        Ok(true)
-    }
-
-    pub(super) fn approach(
-        probe: &mut HoverQualification<'_>,
-        window: &StepWindow<'_>,
-    ) -> Result<bool> {
-        let x = probe.damage.x;
-        probe.validate_hit()?;
-        let mut edge = Edge::new(probe.damage.motion, probe.hit.point, true);
-        let mut clean = true;
-        for _ in 0..MAX_PENDING_X_EVENTS {
-            window.check()?;
-            require(probe.pending.len() < MAX_PENDING_X_EVENTS, "event_overflow")?;
-            let Some((event, sequence)) = x.poll_for_event_with_sequence()? else {
-                return Ok(clean && edge.landed && probe.baseline_matches(window)?);
-            };
-            // Synthetic input and interference already queued behind the motion
-            // owe this hover the full dwell. Only the initial DamageCreate
-            // notification may precede the checked wire sequence.
-            if event.raw_response_type() & 0x80 != 0 {
-                clean = false;
-            } else if probe.damage.own_damage(&event).is_some() {
-                clean &= sequence < probe.damage.motion;
-            } else {
-                match &event {
-                    Event::EnterNotify(_) | Event::LeaveNotify(_) | Event::MotionNotify(_) => {
-                        clean &= sequence == probe.damage.motion
-                            && edge.accept(&event, probe.witness.xid, root(x));
-                    }
-                    Event::Error(_)
-                    | Event::Unknown(_)
-                    | Event::MappingNotify(_)
-                    | Event::VisibilityNotify(_)
-                    | Event::CirculateNotify(_)
-                    | Event::ConfigureNotify(_)
-                    | Event::CreateNotify(_)
-                    | Event::DestroyNotify(_)
-                    | Event::GravityNotify(_)
-                    | Event::MapNotify(_)
-                    | Event::ReparentNotify(_)
-                    | Event::UnmapNotify(_)
-                    | Event::FocusIn(_)
-                    | Event::FocusOut(_)
-                    | Event::PropertyNotify(_) => clean = false,
-                    _ => {}
-                }
-            }
-            probe.pending.push(event);
-        }
-        Err(Fault::refuse("event_overflow"))
-    }
-}
-
-/// Isolated Lab builds only: H0 stays off in release. One bounded, ordered
-/// tracker on the authority reader follows a pointer that already rests on an
-/// owned hit after a checked press. It is armed under the grab of that press,
-/// before any baseline, and lives until the first unaccounted event. A sealed
-/// certificate lets one later click at the same point skip its motion and
-/// hover wait. It never presses, settles or stands in for F, G or J.
-#[cfg(test)]
-pub(crate) mod rest {
-    use super::*;
-    use crate::action::mono_ns;
-    use std::cell::Cell;
-
-    /// Immobility, idle input and an unchanged R before the press.
-    pub(crate) const REST: Duration = HOVER_DWELL;
-    /// No baseline older than this is credited.
-    pub(crate) const EXPIRY: Duration = Duration::from_secs(10);
-    /// Ordered events one tracker accounts for before it gives up.
-    pub(crate) const MAX_EVENTS: usize = 4096;
-    /// A motion was requested, delivered or reported inside the bracket.
-    pub(crate) const MOTION: &str = "rest_motion_observed";
-    /// The bracket did not hold exactly the checked press and release.
-    pub(crate) const REQUESTS: &str = "rest_request_count";
-
-    thread_local! {
-        /// End part of the observer's lifetime before the next coverage check.
-        pub(crate) static LOSE: Cell<Option<&'static str>> = const { Cell::new(None) };
-        /// Change what the next no-motion delivery really sends.
-        pub(crate) static MUTANT: Cell<Option<&'static str>> = const { Cell::new(None) };
-    }
-
-    /// On every window of the hit path. The deepest reports each motion
-    /// inside it and every path window reports the pointer leaving.
-    pub(crate) fn mask() -> EventMask {
-        EventMask::ENTER_WINDOW
-            | EventMask::LEAVE_WINDOW
-            | EventMask::POINTER_MOTION
-            | EventMask::STRUCTURE_NOTIFY
-            | EventMask::FOCUS_CHANGE
-    }
-
-    pub(crate) fn root_mask() -> EventMask {
-        EventMask::SUBSTRUCTURE_NOTIFY
-    }
-
-    fn raw_masks() -> [xinput::EventMask; 2] {
-        use xinput::XIEventMask as M;
-        [
-            xinput::EventMask {
-                deviceid: xinput::Device::ALL.into(),
-                mask: vec![M::HIERARCHY],
-            },
-            xinput::EventMask {
-                deviceid: xinput::Device::ALL_MASTER.into(),
-                mask: vec![
-                    M::DEVICE_CHANGED
-                        | M::RAW_KEY_PRESS
-                        | M::RAW_KEY_RELEASE
-                        | M::RAW_BUTTON_PRESS
-                        | M::RAW_BUTTON_RELEASE
-                        | M::RAW_MOTION,
-                ],
-            },
-        ]
-    }
-
-    type Region = (u16, u16, u16, u16);
-
-    /// What one sealed interval attests. The ACK of the no-motion press
-    /// carries it unchanged.
-    #[derive(Clone, Debug, Serialize)]
-    pub(crate) struct Certificate {
-        /// The DAMAGE object of this tracker, scoped to its reader.
-        pub generation: u32,
-        pub drawable: u32,
-        pub receiver: u32,
-        pub point: (i16, i16),
-        pub pixel: (u16, u16),
-        pub region: Region,
-        pub geometry_epoch: u64,
-        pub armed_ns: u64,
-        /// The later of the baseline capture and the last accounted input.
-        pub since_ns: u64,
-        pub sealed_ns: u64,
-        pub rested_ns: u64,
-        pub events: usize,
-        pub repaints: u32,
-        pub button: u8,
-    }
-
-    #[derive(Clone, Default, Debug, Serialize)]
-    pub(crate) struct Audit {
-        pub generation: u32,
-        pub drawable: u32,
-        pub armed_ns: u64,
-        pub events: usize,
-        /// Own paint of known extent that stayed outside R.
-        pub repaints: u32,
-        /// Own paint inside R that ended a baseline.
-        pub resets: u32,
-        pub anchors: u32,
-        pub presses: u32,
-        pub credits: u32,
-        pub invalid: Option<&'static str>,
-        pub invalid_ns: Option<u64>,
-        pub lost: Option<&'static str>,
-        pub note_ns: u64,
-        pub anchor_ns: u64,
-        pub check_ns: u64,
-        pub retired: Option<bool>,
-    }
-
-    struct Anchor {
-        /// A request sent before the capture. Own paint the server reports at
-        /// or after it is later than these pixels, or indistinguishable.
-        mark: SequenceNumber,
-        at: Instant,
-        at_ns: u64,
-        rgb: Vec<u8>,
-    }
-
-    pub(crate) struct Rest {
-        pub audit: Audit,
-        reader: std::sync::Weak<X>,
-        witness: Witness,
-        hit: Hit,
-        pixel: (u16, u16),
-        geometry: Vec<[i32; 5]>,
-        geometry_epoch: u64,
-        region: Region,
-        map: Vec<u8>,
-        device: (u16, u16),
-        opcode: u8,
-        event_type: u8,
-        damage: u32,
-        // The masks this reader held before, to give back what was added.
-        masks: Vec<(u32, EventMask)>,
-        raw: bool,
-        armed: Instant,
-        anchor: Option<Anchor>,
-        input: Option<Instant>,
-        // The raw edges of this reader's own checked press, in order.
-        owed: Vec<(bool, u8)>,
-        own: Vec<u16>,
-    }
-
-    fn after(sequence: u16, mark: SequenceNumber) -> bool {
-        sequence.wrapping_sub(mark as u16) < 0x8000
-    }
-
-    impl Rest {
-        /// Call under the grab that has just validated the pointer on `hit`
-        /// and is about to press. A failure leaves the reader as it was.
-        pub(crate) fn arm(
-            reader: &std::sync::Arc<X>,
-            w: &Witness,
-            hit: &Hit,
-            pixel: (u16, u16),
-            region: Region,
-            geometry_epoch: u64,
-        ) -> Result<Self> {
-            let x = reader.as_ref();
-            let (left, top, width, height) = region;
-            require(
-                pixel.0.checked_sub(left).is_some_and(|dx| dx < width)
-                    && pixel.1.checked_sub(top).is_some_and(|dy| dy < height)
-                    && hit.windows.first() == Some(&w.xid),
-                "rest_binding",
-            )?;
-            let unavailable = || Fault::refuse("rest_unavailable");
-            let extension = x.extension_information("DAMAGE")?.ok_or_else(unavailable)?;
-            let version =
-                ext_reply(x, &ext_words::<12>(extension.major_opcode, 0, &[1]))?.raw_reply()?;
-            require(
-                version.len() == 32 && wire_u32(&version, 8) == 1,
-                "rest_unavailable",
-            )?;
-            x.extension_information(xinput::X11_EXTENSION_NAME)?
-                .ok_or_else(unavailable)?;
-            let xi = xinput::xi_query_version(x, 2, 1)?.reply()?;
-            require(
-                (xi.major_version, xi.minor_version) >= (2, 1),
-                "rest_unavailable",
-            )?;
-            let map = x.get_pointer_mapping()?.reply()?.map;
-            require(map.first() == Some(&1), "unsupported_button")?;
-            let device = xtest_device(x, true)?;
-            let pointer = x.query_pointer(root(x))?.reply()?;
-            require(
-                pointer.same_screen
-                    && (pointer.root_x, pointer.root_y) == hit.point
-                    && u16::from(pointer.mask) == 0,
-                "input_state_changed",
-            )?;
-            let mut rest = Self {
-                audit: Audit {
-                    drawable: w.xid,
-                    armed_ns: mono_ns(),
-                    ..Audit::default()
-                },
-                reader: std::sync::Arc::downgrade(reader),
-                witness: w.clone(),
-                hit: Hit {
-                    point: hit.point,
-                    windows: hit.windows.clone(),
-                },
-                pixel,
-                geometry: hit.geometry(x)?,
-                geometry_epoch,
-                region,
-                map,
-                device,
-                opcode: extension.major_opcode,
-                event_type: extension.first_event,
-                damage: 0,
-                masks: Vec::new(),
-                raw: false,
-                armed: Instant::now(),
-                anchor: None,
-                input: None,
-                owed: Vec::new(),
-                own: Vec::new(),
-            };
-            if let Err(error) = rest.subscribe(x) {
-                rest.retire(x);
-                return Err(error);
-            }
-            rest.armed = Instant::now();
-            Ok(rest)
-        }
-
-        fn subscribe(&mut self, x: &X) -> Result<()> {
-            let windows = self.hit.windows.iter().map(|&id| (id, mask()));
-            for (id, wanted) in windows.chain([(root(x), root_mask())]).collect::<Vec<_>>() {
-                let prior = x
-                    .get_window_attributes(id)?
-                    .reply()
-                    .map_err(|e| target_error(id, e))?
-                    .your_event_mask;
-                self.masks.push((id, prior));
-                x.change_window_attributes(
-                    id,
-                    &ChangeWindowAttributesAux::new().event_mask(prior | wanted),
-                )?
-                .check()
-                .map_err(|e| target_error(id, e))?;
-            }
-            self.raw = true;
-            xinput::xi_select_events(x, root(x), &raw_masks())?.check()?;
-            // RawRectangles on the witnessed drawable: every paint to it or to
-            // an inferior, in its own coordinates.
-            let id = x.generate_id().map_err(Fault::runtime)?;
-            let create = ext_words::<16>(self.opcode, 1, &[id, self.witness.xid]);
-            self.damage = id;
-            self.audit.generation = id;
-            ext_void(x, &create)?.check()?;
-            Ok(())
-        }
-
-        fn wanted(&self, x: &X, id: u32) -> EventMask {
-            if id == root(x) { root_mask() } else { mask() }
-        }
-
-        /// Give back the masks, the raw selection and the DAMAGE object.
-        /// Only what this tracker added is removed.
-        pub(crate) fn retire(&mut self, x: &X) -> Audit {
-            let mut clean = true;
-            if self.damage != 0 {
-                clean &= ext_void(x, &ext_words::<8>(self.opcode, 2, &[self.damage]))
-                    .map_err(ReplyError::from)
-                    .and_then(|request| request.check())
-                    .is_ok()
-                    || self.audit.lost == Some("lost_damage");
-                self.damage = 0;
-            }
-            if std::mem::take(&mut self.raw) {
-                let none = raw_masks().map(|mut m| {
-                    m.mask = vec![xinput::XIEventMask::from(0u32)];
-                    m
-                });
-                clean &= xinput::xi_select_events(x, root(x), &none)
-                    .map_err(ReplyError::from)
-                    .and_then(|request| request.check())
-                    .is_ok();
-            }
-            for (id, prior) in std::mem::take(&mut self.masks) {
-                let added = u32::from(self.wanted(x, id)) & !u32::from(prior);
-                let restored = (|| -> Result<bool> {
-                    let current = x.get_window_attributes(id)?.reply()?.your_event_mask;
-                    let next = EventMask::from(u32::from(current) & !added);
-                    x.change_window_attributes(
-                        id,
-                        &ChangeWindowAttributesAux::new().event_mask(next),
-                    )?
-                    .check()?;
-                    Ok(x.get_window_attributes(id)?.reply()?.your_event_mask == next)
-                })();
-                // A window that is gone holds no mask.
-                clean &= match restored {
-                    Ok(same) => same,
-                    Err(error) => {
-                        error.code == "stale_target" || xres_vanished(x, id).unwrap_or(false)
-                    }
-                };
-            }
-            self.audit.invalid.get_or_insert("retired");
-            self.audit.retired = Some(clean);
-            self.audit.clone()
-        }
-
-        pub(crate) fn invalidate(&mut self, why: &'static str) {
-            if self.audit.invalid.is_none() {
-                self.audit.invalid = Some(why);
-                self.audit.invalid_ns = Some(mono_ns());
-            }
-            self.anchor = None;
-        }
-
-        fn lost(&mut self, why: &'static str) -> Fault {
-            self.audit.lost.get_or_insert(why);
-            self.invalidate(why);
-            Fault::refuse("rest_coverage")
-        }
-
-        /// This reader's own checked press and release come next.
-        pub(crate) fn pressed(&mut self, button: u8) {
-            self.owed = vec![(true, button), (false, button)];
-            self.own.clear();
-            self.anchor = None;
-            self.audit.presses += 1;
-        }
-
-        pub(crate) fn wants_anchor(&self) -> bool {
-            self.audit.invalid.is_none() && self.owed.is_empty() && self.anchor.is_none()
-        }
-
-        /// A fresh baseline of R. Paint already drained is older than it.
-        pub(crate) fn anchor(&mut self, x: &X) -> Result<()> {
-            let started = Instant::now();
-            require(
-                std::ptr::eq(self.reader.as_ptr(), x),
-                "display_peer_mismatch",
-            )?;
-            // Never a NoOperation: those mark a recorded bracket.
-            let mark = x.get_input_focus()?;
-            let (mark, _) = (mark.sequence_number(), mark.reply()?);
-            let rgb = captured_region(x, &self.witness, self.region)?;
-            self.anchor = Some(Anchor {
-                mark,
-                at: Instant::now(),
-                at_ns: mono_ns(),
-                rgb,
-            });
-            self.audit.anchors += 1;
-            self.audit.anchor_ns += started.elapsed().as_nanos() as u64;
-            Ok(())
-        }
-
-        fn button(&mut self, press: bool, e: &xinput::RawButtonPressEvent) {
-            let own = self
-                .owed
-                .first()
-                .is_some_and(|&(edge, button)| edge == press && e.detail == u32::from(button))
-                && e.sourceid == self.device.1
-                && (e.deviceid == self.device.0 || e.deviceid == self.device.1);
-            if own {
-                self.owed.remove(0);
-                self.own.push(e.sequence);
-                self.input = Some(Instant::now());
-                self.anchor = None;
-            } else {
-                self.invalidate("button");
-            }
-        }
-
-        fn paint(&mut self, raw: &[u8]) {
-            if raw.len() != 32 || wire_u32(raw, 8) != self.damage {
-                // Another subscription on this reader reports the same paint.
-                if raw.len() != 32 {
-                    self.invalidate("damage_extent");
-                }
-                return;
-            }
-            let w = &self.witness;
-            let (x, y, width, height) = (
-                wire_u16(raw, 16),
-                wire_u16(raw, 18),
-                wire_u16(raw, 20),
-                wire_u16(raw, 22),
-            );
-            if raw[1] & 0x7f != 0
-                || wire_u32(raw, 4) != w.xid
-                || (wire_u16(raw, 28), wire_u16(raw, 30)) != (w.width, w.height)
-                || width == 0
-                || height == 0
-                || x.checked_add(width).is_none_or(|right| right > w.width)
-                || y.checked_add(height).is_none_or(|bottom| bottom > w.height)
-            {
-                self.invalidate("damage_extent");
-                return;
-            }
-            let (left, top, wide, high) = self.region;
-            let inside = u32::from(x) < u32::from(left) + u32::from(wide)
-                && u32::from(left) < u32::from(x) + u32::from(width)
-                && u32::from(y) < u32::from(top) + u32::from(high)
-                && u32::from(top) < u32::from(y) + u32::from(height);
-            if !inside {
-                self.audit.repaints += 1;
-            } else if self
-                .anchor
-                .as_ref()
-                .is_some_and(|anchor| after(wire_u16(raw, 2), anchor.mark))
-            {
-                self.anchor = None;
-                self.audit.resets += 1;
-            }
-        }
-
-        /// Every event the reader drains, in its order.
-        pub(crate) fn note(&mut self, event: &Event) {
-            let started = Instant::now();
-            self.audit.events += 1;
-            if self.audit.events > MAX_EVENTS {
-                self.invalidate("overflow");
-            }
-            if event.raw_response_type() & 0x80 != 0 {
-                self.invalidate("synthetic");
-            } else {
-                match event {
-                    Event::Unknown(raw) if raw.first() == Some(&self.event_type) => self.paint(raw),
-                    Event::MotionNotify(_) => self.invalidate("motion"),
-                    Event::EnterNotify(c) | Event::LeaveNotify(c) => {
-                        // Only the implicit grab of the accounted press may
-                        // cross, and never with a normal crossing.
-                        if c.mode == NotifyMode::NORMAL || !self.own.contains(&c.sequence) {
-                            self.invalidate("crossing");
-                        }
-                    }
-                    Event::XinputRawMotion(_) => self.invalidate("raw_motion"),
-                    Event::XinputRawButtonPress(e) => self.button(true, e),
-                    Event::XinputRawButtonRelease(e) => self.button(false, e),
-                    Event::XinputRawKeyPress(_) | Event::XinputRawKeyRelease(_) => {
-                        self.invalidate("key")
-                    }
-                    Event::XinputHierarchy(_) | Event::XinputDeviceChanged(_) => {
-                        self.invalidate("device")
-                    }
-                    Event::MappingNotify(_) => self.invalidate("mapping"),
-                    Event::FocusIn(_) | Event::FocusOut(_) => self.invalidate("focus"),
-                    Event::CirculateNotify(_)
-                    | Event::ConfigureNotify(_)
-                    | Event::CreateNotify(_)
-                    | Event::DestroyNotify(_)
-                    | Event::GravityNotify(_)
-                    | Event::MapNotify(_)
-                    | Event::ReparentNotify(_)
-                    | Event::UnmapNotify(_)
-                    | Event::VisibilityNotify(_) => self.invalidate("topology"),
-                    // A property is no part of the hit, the input or the pixels.
-                    Event::PropertyNotify(_) => {}
-                    Event::Error(_) => self.invalidate("error"),
-                    _ => self.invalidate("unaccounted"),
-                }
-            }
-            self.audit.note_ns += started.elapsed().as_nanos() as u64;
-        }
-
-        /// The round trips of the final guard. Call under the grab of the
-        /// press with the hit that grab resolved, then drain the reader and
-        /// only then `seal`.
-        pub(crate) fn check(
-            &mut self,
-            x: &X,
-            w: &Witness,
-            hit: Option<&Hit>,
-            pixel: (u16, u16),
-            region: Region,
-            geometry_epoch: u64,
-        ) -> Result<()> {
-            let started = Instant::now();
-            let result = self.checked(x, w, hit, pixel, region, geometry_epoch);
-            self.audit.check_ns += started.elapsed().as_nanos() as u64;
-            result
-        }
-
-        fn checked(
-            &mut self,
-            x: &X,
-            w: &Witness,
-            hit: Option<&Hit>,
-            pixel: (u16, u16),
-            region: Region,
-            geometry_epoch: u64,
-        ) -> Result<()> {
-            require(
-                std::ptr::eq(self.reader.as_ptr(), x),
-                "display_peer_mismatch",
-            )?;
-            require(self.audit.invalid.is_none(), "rest_invalidated")?;
-            require(
-                self.witness == *w
-                    && self.region == region
-                    && self.pixel == pixel
-                    && self.geometry_epoch == geometry_epoch,
-                "rest_binding",
-            )?;
-            require(hit == Some(&self.hit), "stale_hover_receiver")?;
-            require(self.hit.geometry(x)? == self.geometry, "stale_geometry")?;
-            live_identity(x, w)?;
-            let pointer = x.query_pointer(root(x))?.reply()?;
-            require(
-                pointer.same_screen
-                    && (pointer.root_x, pointer.root_y) == self.hit.point
-                    && u16::from(pointer.mask) == 0,
-                "rest_pointer",
-            )?;
-            require(
-                x.get_pointer_mapping()?.reply()?.map == self.map,
-                "unsupported_button",
-            )?;
-            require(
-                xtest_device(x, true)? == self.device,
-                "invalid_input_device",
-            )?;
-            match LOSE.take() {
-                Some("damage") => {
-                    ext_void(x, &ext_words::<8>(self.opcode, 2, &[self.damage]))?.check()?;
-                }
-                Some("mask") => {
-                    let id = *self.hit.windows.last().unwrap();
-                    let current = x.get_window_attributes(id)?.reply()?.your_event_mask;
-                    let kept = u32::from(current) & !u32::from(EventMask::POINTER_MOTION);
-                    let aux = ChangeWindowAttributesAux::new().event_mask(EventMask::from(kept));
-                    x.change_window_attributes(id, &aux)?.check()?;
-                }
-                Some("raw") => {
-                    let none = raw_masks().map(|mut m| {
-                        m.mask = vec![xinput::XIEventMask::from(0u32)];
-                        m
-                    });
-                    xinput::xi_select_events(x, root(x), &none)?.check()?;
-                }
-                _ => {}
-            }
-            // A checked DamageSubtract proves the subscription is still live.
-            match ext_void(x, &ext_words::<16>(self.opcode, 3, &[self.damage]))?.check() {
-                Ok(()) => (),
-                Err(ReplyError::X11Error(_)) => return Err(self.lost("lost_damage")),
-                Err(error) => return Err(error.into()),
-            }
-            for i in 0..self.masks.len() {
-                let id = self.masks[i].0;
-                let wanted = self.wanted(x, id);
-                let held = x
-                    .get_window_attributes(id)?
-                    .reply()
-                    .map_err(|e| target_error(id, e))?
-                    .your_event_mask;
-                if held & wanted != wanted {
-                    return Err(self.lost("lost_mask"));
-                }
-            }
-            let selected = xinput::xi_get_selected_events(x, root(x))?.reply()?.masks;
-            let covered = raw_masks().iter().all(|wanted| {
-                let bits = wanted.mask.iter().fold(0, |all, &m| all | u32::from(m));
-                selected.iter().any(|held| {
-                    held.deviceid == wanted.deviceid
-                        && held.mask.iter().fold(0, |all, &m| all | u32::from(m)) & bits == bits
-                })
-            });
-            if !covered {
-                return Err(self.lost("lost_raw"));
-            }
-            // The 16-bit order of an event against the baseline holds only
-            // while fewer than half its range of requests separates them.
-            let now = x.get_input_focus()?;
-            let (now, _) = (now.sequence_number(), now.reply()?);
-            if self
-                .anchor
-                .as_ref()
-                .is_some_and(|anchor| now.saturating_sub(anchor.mark) >= 0x8000)
-            {
-                return Err(self.lost("lost_order"));
-            }
-            Ok(())
-        }
-
-        /// No I/O. `pixels` is the whole pre-button R of this grab, captured
-        /// before `check`, with the reader drained since.
-        pub(crate) fn seal(&mut self, pixels: &[u8]) -> Result<Certificate> {
-            require(self.audit.invalid.is_none(), "rest_invalidated")?;
-            require(self.owed.is_empty(), "rest_input_pending")?;
-            let anchor = self
-                .anchor
-                .as_ref()
-                .ok_or_else(|| Fault::refuse("rest_unanchored"))?;
-            require(anchor.rgb == pixels, "rest_pixels")?;
-            let now = Instant::now();
-            require(now.duration_since(anchor.at) <= EXPIRY, "rest_expired")?;
-            let (since, since_ns) = match self.input {
-                Some(input) if input > anchor.at => (
-                    input,
-                    anchor.at_ns + input.duration_since(anchor.at).as_nanos() as u64,
-                ),
-                _ => (anchor.at, anchor.at_ns),
-            };
-            let rested = now.duration_since(since.max(self.armed));
-            require(rested >= REST, "rest_short")?;
-            self.audit.credits += 1;
-            Ok(Certificate {
-                generation: self.damage,
-                drawable: self.witness.xid,
-                receiver: *self.hit.windows.last().unwrap(),
-                point: self.hit.point,
-                pixel: self.pixel,
-                region: self.region,
-                geometry_epoch: self.geometry_epoch,
-                armed_ns: self.audit.armed_ns,
-                since_ns,
-                sealed_ns: mono_ns(),
-                rested_ns: rested.as_nanos() as u64,
-                events: self.audit.events,
-                repaints: self.audit.repaints,
-                button: 1,
-            })
-        }
-    }
-
-    impl Drop for Rest {
-        /// A tracker dropped without `retire`, on an early exit or an unwind,
-        /// still gives its subscriptions back while its reader lives.
-        fn drop(&mut self) {
-            if (self.damage != 0 || self.raw || !self.masks.is_empty())
-                && let Some(x) = self.reader.upgrade()
-            {
-                self.retire(&x);
-            }
-        }
-    }
-
-    /// Two checked NoOperation requests around the press and the release.
-    /// The server records both with their sequence numbers.
-    #[derive(Clone, Copy, Debug)]
-    pub(crate) struct Markers(u32, u32);
-
-    /// What this client sends between the markers: the first marker's own
-    /// round trip, then the press and the release with one round trip each.
-    const ENCLOSED: u32 = 5;
-
-    /// Exactly one checked press and one checked release of a button the
-    /// pointer already rests on, between two markers. The release follows a
-    /// failed press. Each request completes before the next is sent: this
-    /// X.Org build corrupts its heap when a recorded marker shares a batch
-    /// with XTEST input.
-    pub(crate) fn press_release(x: &X, button: u8, point: (i16, i16)) -> Result<Markers> {
-        let mutant = MUTANT.take();
-        let fake = |kind| -> Result<(SequenceNumber, Result<()>)> {
-            let request = xtest::fake_input(x, kind, button, 0, root(x), 0, 0, 0)?;
-            let sequence = request.sequence_number();
-            Ok((sequence, request.check().map_err(Fault::from)))
-        };
-        if mutant == Some("motion") {
-            // The count between the markers still holds.
-            inject(x, MOTION_NOTIFY_EVENT, 0, point)?;
-        }
-        let first = record_marker(x)?;
-        if mutant == Some("extra") {
-            inject(x, MOTION_NOTIFY_EVENT, 0, point)?;
-        }
-        let (press, pressed) = fake(BUTTON_PRESS_EVENT)?;
-        let (release, released) = if mutant == Some("held") {
-            (press + 2, Ok(()))
-        } else {
-            fake(BUTTON_RELEASE_EVENT)?
-        };
-        pressed.and(released)?;
-        let last = record_marker(x)?;
-        let pointer = x.query_pointer(root(x))?.reply()?;
-        require(u16::from(pointer.mask) == 0, "pointer_release_unproved")?;
-        require(
-            pointer.same_screen && (pointer.root_x, pointer.root_y) == point,
-            MOTION,
-        )?;
-        require(
-            press as u32 == first.wrapping_add(2)
-                && release == press + 2
-                && last.wrapping_sub(first) == ENCLOSED + 1,
-            REQUESTS,
-        )?;
-        Ok(Markers(first, last))
-    }
-
-    /// What the server recorded inside the bracket.
-    #[derive(Clone, Debug, Serialize)]
-    pub(crate) struct Proof {
-        /// Input requests of this client between its two inner markers: the
-        /// checked press and the checked release.
-        pub requests: u32,
-        /// Every request the server read from this client between them.
-        pub enclosed: u32,
-        /// Core or XI2 button edges delivered to the scoped receiver.
-        pub delivered: usize,
-    }
-
-    impl InputRecord {
-        pub(crate) fn start_rest(connect: impl FnOnce() -> Result<X>) -> Result<Self> {
-            Self::open(connect, true)
-        }
-    }
-
-    // A normal crossing or any motion delivered to a client moved the pointer
-    // or the windows under it. The implicit grab of a press crosses otherwise.
-    fn motion_free(mut data: &[u8], xi: u8, headers_only: bool) -> Result<()> {
-        while !data.is_empty() {
-            require(data.len() >= 32, "invalid_input_record")?;
-            let (len, kind, mode) = if data[0] & 0x7f == GE_GENERIC_EVENT {
-                let wire = 32 + 4 * wire_u32(data, 4) as usize;
-                let len = if headers_only { 32 } else { wire };
-                let kind = if data[1] == xi { wire_u16(data, 8) } else { 0 };
-                (len, kind, data[18])
-            } else {
-                (32, u16::from(data[0] & 0x7f), data[30])
-            };
-            require(data.len() >= len, "invalid_input_record")?;
-            let moved = match kind {
-                6 | 17 => true,
-                7 | 8 => mode == 0,
-                _ => false,
-            };
-            require(!moved, MOTION)?;
-            data = &data[len..];
-        }
-        Ok(())
-    }
-
-    impl RecordedInput {
-        /// As `prove`, and more. Between the inner markers the server read
-        /// exactly this client's press and release with their round trips,
-        /// it delivered both button edges there and nowhere else, no other
-        /// client's marker fell inside the bracket, and no motion was
-        /// delivered to any client or reported raw.
-        pub(crate) fn prove_rest(self, markers: Markers) -> Result<Proof> {
-            let _deadline = XDeadline::limit();
-            let invalid = || Fault::refuse("invalid_input_record");
-            require(self.record.motionless, "invalid_input_record")?;
-            let end = self.end.ok_or_else(invalid)?;
-            let (mut started, mut ended) = (false, false);
-            // Inner markers seen so far.
-            let mut inner = 0;
-            let mut bytes = 0;
-            let mut delivered = Vec::new();
-            for _ in 0..MAX_RECORD_REPLIES {
-                let packet = self
-                    .record
-                    .observer
-                    .wait_for_reply_or_error(self.record.sequence)?;
-                bytes += packet.len();
-                require(bytes <= MAX_RECORD_BYTES, "invalid_input_record")?;
-                let data = record_payload(&packet)?;
-                let client = wire_u32(&packet, 12);
-                match packet[1] {
-                    RECORD_FROM_CLIENT if client == self.host => {
-                        let (marks, remainder) = data.as_chunks::<8>();
-                        require(
-                            packet[8] == RECORD_SEQUENCE && packet[9] == 0 && remainder.is_empty(),
-                            "invalid_input_record",
-                        )?;
-                        for mark in marks {
-                            require(
-                                mark[4] == NO_OPERATION_REQUEST && wire_u16(mark, 6) == 1,
-                                "invalid_input_record",
-                            )?;
-                            let sequence = wire_u32(mark, 0);
-                            if sequence == self.begin {
-                                require(!started, "invalid_input_record")?;
-                                started = true;
-                            } else if sequence == end {
-                                require(started && !ended && inner == 2, "invalid_input_record")?;
-                                ended = true;
-                            } else if started && !ended {
-                                // The press and release are delivered between
-                                // the two inner markers, never around them.
-                                let edges = if inner == 0 { 0 } else { self.expected.len() };
-                                require(
-                                    inner < 2
-                                        && sequence == [markers.0, markers.1][inner]
-                                        && delivered.len() == edges,
-                                    REQUESTS,
-                                )?;
-                                inner += 1;
-                            }
-                        }
-                    }
-                    RECORD_FROM_SERVER if started && !ended => {
-                        require(
-                            packet[8] == RECORD_SEQUENCE && packet[9] == 0 && client != 0,
-                            "invalid_input_record",
-                        )?;
-                        motion_free(data, self.record.xi, self.record.delivery_headers_only)?;
-                        let before = delivered.len();
-                        self.prove_events(data, client, &mut delivered)?;
-                        require(delivered.len() == before || inner == 1, REQUESTS)?;
-                    }
-                    RECORD_FROM_SERVER | RECORD_FROM_CLIENT if !started || ended => (),
-                    RECORD_END => {
-                        require(
-                            started && ended && data.is_empty() && packet[9] == 0,
-                            "invalid_input_record",
-                        )?;
-                        // Between the two recorded markers the server read
-                        // this client's two inputs and their round trips.
-                        let enclosed = markers.1.wrapping_sub(markers.0).wrapping_sub(1);
-                        require(enclosed == ENCLOSED, REQUESTS)?;
-                        self.prove_raw(&delivered)?;
-                        return Ok(Proof {
-                            requests: (enclosed - 1) / 2,
-                            enclosed,
-                            delivered: delivered.len(),
-                        });
-                    }
-                    // Another client's recorded marker inside the bracket.
-                    RECORD_FROM_CLIENT => return Err(Fault::refuse("foreign_input_request")),
-                    _ => return Err(invalid()),
-                }
-            }
-            Err(invalid())
-        }
     }
 }
 
@@ -4499,7 +3080,7 @@ pub(crate) fn clipboard_text(
     };
     require(property == utf8, unproved)?;
     let text = x
-        .get_property(true, window, utf8, utf8, 0, 1 << 14)?
+        .get_property(true, window, utf8, utf8, 0, 1 << 16)?
         .reply()?;
     // A longer text would come in pieces of another type.
     require(text.type_ == utf8 && text.bytes_after == 0, unproved)?;
@@ -4507,56 +3088,139 @@ pub(crate) fn clipboard_text(
     Ok(Some(text))
 }
 
-/// A separate authenticated connection owns the selection only for this transfer.
-pub(crate) struct Selection {
-    x: X,
+/// How long the clipboard has to rest before what it held before comes back. Chromium reads a text
+/// several times for one paste.
+const CLIPBOARD_QUIET: Duration = Duration::from_millis(250);
+/// How long a program may leave an answer unread.
+const CLIPBOARD_READ: Duration = Duration::from_millis(500);
+/// For one round of requests to the server.
+const CLIPBOARD_ROUND: Duration = Duration::from_secs(2);
+
+/// A text for the clipboard of our own display. The clipboard changes at `claim`, not before. A
+/// thread with its own connection then answers every request, also while the caller reads the
+/// picture. After `end` it holds what was there before, but only once the text has been taken: a
+/// program that is busy or asks first would else get the older one. Dropping it ends the
+/// connection, and the server takes the clipboard back.
+pub(crate) struct Offer {
+    x: Arc<X>,
+    window: Window,
+    clipboard: Atom,
+    /// For a terminal the text is the selection too, which every terminal pastes on Shift+Insert.
+    terminal: bool,
+    /// What the clipboard held before this text.
+    pub(crate) before: Option<String>,
+    /// It waits here for `claim`.
+    server: Mutex<Option<ClipboardServer>>,
+    served: Arc<(Mutex<Served>, Condvar)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Served {
+    /// The program has asked for the text and has got it.
+    taken: bool,
+    /// The input is over. When the program has the text and asks no more, the clipboard goes back.
+    ended: bool,
+    /// The clipboard is as it was before, or somebody else has it.
+    done: bool,
+}
+
+struct ClipboardServer {
+    x: Arc<X>,
     window: Window,
     clipboard: Atom,
     targets: Atom,
-    utf8: Atom,
-    plain: Atom,
+    texts: [Atom; 3],
+    text: String,
+    before: Option<String>,
+    /// The processes that may read the text. What the clipboard held before is for everyone.
+    reader: Option<Box<dyn Fn(u32) -> bool + Send>>,
+    /// Answers with the text that wait to be read, and since when.
+    unread: Vec<(Window, Atom, Instant)>,
+    last: Instant,
+    served: Arc<(Mutex<Served>, Condvar)>,
 }
 
-impl Selection {
-    pub(crate) fn offer(x: X, ours: impl FnOnce(&X, Window) -> Result<bool>) -> Result<Self> {
+impl Offer {
+    pub(crate) fn new(
+        x: X,
+        text: String,
+        before: Option<String>,
+        terminal: bool,
+        reader: impl Fn(u32) -> bool + Send + 'static,
+    ) -> Result<Self> {
         let atom = |name| Ok::<_, Fault>(x.intern_atom(false, name)?.reply()?.atom);
-        let (clipboard, targets, utf8, plain) = (
-            atom(b"CLIPBOARD")?,
-            atom(b"TARGETS")?,
+        let (clipboard, targets) = (atom(b"CLIPBOARD")?, atom(b"TARGETS")?);
+        let texts = [
             atom(b"UTF8_STRING")?,
             atom(b"text/plain;charset=utf-8")?,
-        );
+            atom(b"text/plain")?,
+        ];
         let window = x.generate_id().map_err(Fault::runtime)?;
-        grabbed(&x, || {
-            clipboard_owner(&x, ours)?;
-            x.create_window(
-                0,
-                window,
-                root(&x),
-                0,
-                0,
-                1,
-                1,
-                0,
-                WindowClass::INPUT_ONLY,
-                0,
-                &CreateWindowAux::new(),
-            )?
+        let (class, options) = (WindowClass::INPUT_ONLY, CreateWindowAux::new());
+        x.create_window(0, window, root(&x), 0, 0, 1, 1, 0, class, 0, &options)?
             .check()?;
-            x.set_selection_owner(window, clipboard, 0u32)?.check()?;
-            require(
-                x.get_selection_owner(clipboard)?.reply()?.owner == window,
-                "clipboard_owner_changed",
-            )
-        })?;
+        let (mode, kind) = (PropMode::REPLACE, AtomEnum::STRING);
+        x.change_property8(mode, window, atom(OFFER)?, kind, b"")?
+            .check()?;
+        let x = Arc::new(x);
+        let served = Arc::<(Mutex<Served>, Condvar)>::default();
+        let server = ClipboardServer {
+            x: Arc::clone(&x),
+            window,
+            clipboard,
+            targets,
+            texts,
+            text,
+            before: before.clone(),
+            reader: Some(Box::new(reader)),
+            unread: Vec::new(),
+            last: Instant::now(),
+            served: Arc::clone(&served),
+        };
         Ok(Self {
             x,
             window,
             clipboard,
-            targets,
-            utf8,
-            plain,
+            terminal,
+            before,
+            server: Mutex::new(Some(server)),
+            served,
         })
+    }
+
+    /// Take the clipboard. Do it when nothing but this can refuse the input any more.
+    pub(crate) fn claim(&self, ours: impl FnOnce(&X, Window) -> Result<bool>) -> Result<()> {
+        let mut waiting = self.server.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting.is_none() {
+            return Ok(());
+        }
+        grabbed(&self.x, || {
+            clipboard_owner(&self.x, ours)?;
+            for selection in [self.clipboard, AtomEnum::PRIMARY.into()]
+                .into_iter()
+                .take(1 + usize::from(self.terminal))
+            {
+                self.x
+                    .set_selection_owner(self.window, selection, x11rb::CURRENT_TIME)?
+                    .check()?;
+            }
+            self.check(&self.x)
+        })?;
+        let mut server = waiting.take().expect("a waiting text");
+        server.last = Instant::now();
+        std::thread::Builder::new()
+            .name("clipboard".into())
+            .spawn(move || {
+                let _ = server.serve();
+                disconnect(&server.x);
+                update(&server.served, |served| served.done = true);
+            })?;
+        Ok(())
+    }
+
+    /// Whether the text is in the clipboard.
+    pub(crate) fn claimed(&self) -> bool {
+        self.server.lock().is_ok_and(|server| server.is_none())
     }
 
     pub(crate) fn check(&self, x: &X) -> Result<()> {
@@ -4566,42 +3230,168 @@ impl Selection {
         )
     }
 
-    pub(crate) fn transfer(&self, w: &Witness, text: &str) -> Result<()> {
-        let until = Instant::now() + Duration::from_millis(650);
-        loop {
-            match self.x.poll_for_event()? {
-                Some(Event::SelectionClear(_)) => {
-                    return Err(Fault::refuse("clipboard_owner_changed"));
-                }
-                Some(Event::SelectionRequest(request)) if request.response_type & 0x80 == 0 => {
-                    if let Some(property) = grabbed(&self.x, || self.answer(w, text, request))? {
-                        return self.consumed(request.requestor, property, until);
-                    }
-                }
-                _ => require(
-                    crate::authority::retry_poll(until),
-                    "clipboard_transfer_unproved",
-                )?,
-            }
-            require(Instant::now() < until, "clipboard_transfer_unproved")?;
+    pub(crate) fn owns(&self, id: Window) -> bool {
+        self.window == id
+    }
+
+    /// Whether the program has got the text by then. What it made of it is another question.
+    pub(crate) fn taken(&self, until: Instant) -> bool {
+        self.wait(until, |served| served.taken || served.done).taken
+    }
+
+    /// Whether the clipboard still holds the text instead of what was there before.
+    pub(crate) fn waits(&self, x: &X) -> bool {
+        self.claimed() && !self.wait(Instant::now(), |_| true).done && self.check(x).is_ok()
+    }
+
+    /// The input is over. Return once the clipboard is as it was before, or at once if nobody has
+    /// taken the text. It then stays there.
+    pub(crate) fn end(&self) {
+        update(&self.served, |served| served.ended = true);
+        let until = Instant::now() + CLIPBOARD_ROUND;
+        let done = |served: &Served| served.done || !served.taken;
+        if self.claimed() && !done(&self.wait(until, done)) {
+            disconnect(&self.x);
         }
     }
 
-    fn answer(
-        &self,
-        w: &Witness,
-        text: &str,
-        request: SelectionRequestEvent,
-    ) -> Result<Option<Atom>> {
+    fn wait(&self, until: Instant, ready: impl Fn(&Served) -> bool) -> Served {
+        let (served, changed) = &*self.served;
+        let left = until.saturating_duration_since(Instant::now());
+        let Ok(served) = served.lock() else {
+            return Served::default();
+        };
+        match changed.wait_timeout_while(served, left, |served| !ready(served)) {
+            Ok((served, _)) => *served,
+            Err(_) => Served::default(),
+        }
+    }
+}
+
+impl Drop for Offer {
+    fn drop(&mut self) {
+        disconnect(&self.x);
+    }
+}
+
+fn update(served: &(Mutex<Served>, Condvar), change: impl FnOnce(&mut Served)) {
+    if let Ok(mut now) = served.0.lock() {
+        change(&mut now);
+        served.1.notify_all();
+    }
+}
+
+/// The mark of a window that holds the clipboard for its session.
+const OFFER: &[u8] = b"_STANDPOINT_CLIPBOARD";
+
+/// Whether a window is one that this resident offers a text with.
+pub(crate) fn offered(x: &X, id: Window) -> Result<bool> {
+    let mark = x.intern_atom(false, OFFER)?.reply()?.atom;
+    Ok(client_pid(x, id)? == Some(std::process::id())
+        && x.get_property(false, id, mark, AtomEnum::STRING, 0, 0)?
+            .reply()?
+            .type_
+            != 0)
+}
+
+impl ClipboardServer {
+    fn serve(&mut self) -> Result<()> {
+        loop {
+            deadline(Instant::now() + CLIPBOARD_ROUND);
+            self.collect()?;
+            let served = self.served.0.lock().map_or(Served::default(), |now| *now);
+            let ended = served.ended && served.taken;
+            let kept = self.reader.is_none() || served.ended && !served.taken;
+            if ended && !kept && self.unread.is_empty() && self.last.elapsed() >= CLIPBOARD_QUIET {
+                let Some(before) = self.before.take() else {
+                    return self.release();
+                };
+                self.text = before;
+                self.reader = None;
+                update(&self.served, |served| served.done = true);
+                continue;
+            }
+            let mut event = self.x.poll_for_event()?;
+            if event.is_none() {
+                // A clipboard that only holds a text for later sleeps until somebody asks.
+                let wait = if kept && self.unread.is_empty() {
+                    60_000
+                } else {
+                    5
+                };
+                let wait = Duration::from_millis(wait)
+                    .try_into()
+                    .map_err(Fault::runtime)?;
+                let fd = self.x.stream().0.as_fd();
+                let _ = poll(
+                    &mut [PollFd::from_borrowed_fd(fd, PollFlags::IN)],
+                    Some(&wait),
+                );
+                deadline(Instant::now() + CLIPBOARD_ROUND);
+                event = self.x.poll_for_event()?;
+            }
+            match event {
+                // A program copied something newer, or another text is offered.
+                Some(Event::SelectionClear(lost)) if lost.selection == self.clipboard => {
+                    return Ok(());
+                }
+                Some(Event::SelectionRequest(request)) if request.owner == self.window => {
+                    self.last = Instant::now();
+                    if let Some(property) = grabbed(&self.x, || self.answer(request))? {
+                        let since = Instant::now();
+                        self.unread.push((request.requestor, property, since));
+                        if self.reader.is_some() {
+                            update(&self.served, |served| served.taken = true);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Leave the clipboard empty. A request that came in the meantime still gets its answer, or
+    /// the program would wait for it.
+    fn release(&self) -> Result<()> {
+        grabbed(&self.x, || {
+            self.x.destroy_window(self.window)?.check()?;
+            while let Some(event) = self.x.poll_for_event()? {
+                if let Event::SelectionRequest(request) = event {
+                    self.answer(request)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// The program deletes the text that it has read.
+    fn collect(&mut self) -> Result<()> {
+        let mut read = false;
+        for (requestor, property, since) in std::mem::take(&mut self.unread) {
+            let left = self
+                .x
+                .get_property(false, requestor, property, AtomEnum::ANY, 0, 0)?
+                .reply();
+            match left {
+                Ok(left) if left.type_ != 0 => {
+                    if since.elapsed() < CLIPBOARD_READ {
+                        self.unread.push((requestor, property, since));
+                    }
+                }
+                // GTK asks from a window that is gone as soon as it has read.
+                Ok(_) | Err(ReplyError::X11Error(_)) => read = true,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if read {
+            self.last = Instant::now();
+        }
+        Ok(())
+    }
+
+    /// Answer one request. A text comes back with its property, to see when it is read.
+    fn answer(&self, request: SelectionRequestEvent) -> Result<Option<Atom>> {
         let x = &self.x;
-        self.check(x)?;
-        require(
-            request.owner == self.window && request.selection == self.clipboard,
-            "clipboard_owner_changed",
-        )?;
-        let allowed = client_pid(x, request.requestor)? == Some(w.pid)
-            && process_identity(w.pid)? == (w.start_time, w.executable.clone())
-            && focus(x, w.xid).is_ok();
         let property = if request.property == 0 {
             request.target
         } else {
@@ -4616,85 +3406,46 @@ impl Selection {
             target: request.target,
             property: 0,
         };
-        let mut transferred = false;
-        if allowed && request.target == self.targets {
-            x.change_property32(
-                PropMode::REPLACE,
-                request.requestor,
-                property,
-                AtomEnum::ATOM,
-                &[self.targets, self.utf8, self.plain],
-            )?
-            .check()?;
+        let allowed = match (&self.reader, client_pid(x, request.requestor)) {
+            // The selection of a terminal was never ours to give back.
+            (None, _) => request.selection == self.clipboard,
+            (Some(reader), Ok(Some(pid))) => reader(pid),
+            _ => false,
+        };
+        let text = allowed && self.texts.contains(&request.target);
+        let sent = if allowed && request.target == self.targets {
+            let [utf8, plain, bare] = self.texts;
+            let targets = [self.targets, utf8, plain, bare];
+            let (mode, id) = (PropMode::REPLACE, request.requestor);
+            x.change_property32(mode, id, property, AtomEnum::ATOM, &targets)?
+                .check()
+                .is_ok()
+        } else if text {
+            let (mode, id) = (PropMode::REPLACE, request.requestor);
+            x.change_property8(mode, id, property, request.target, self.text.as_bytes())?
+                .check()
+                .is_ok()
+        } else {
+            false
+        };
+        if sent {
             reply.property = property;
-        } else if allowed && (request.target == self.utf8 || request.target == self.plain) {
-            x.change_property8(
-                PropMode::REPLACE,
-                request.requestor,
-                property,
-                request.target,
-                text.as_bytes(),
-            )?
-            .check()?;
-            reply.property = property;
-            transferred = true;
         }
+        // The requestor may be gone. The next one is still served.
         x.send_event(false, request.requestor, EventMask::NO_EVENT, reply)?
-            .check()?;
-        Ok(transferred.then_some(property))
-    }
-
-    fn consumed(&self, requestor: Window, property: Atom, until: Instant) -> Result<()> {
-        let x = &self.x;
-        loop {
-            self.check(x)?;
-            if x.get_property(false, requestor, property, AtomEnum::ANY, 0, 0)?
-                .reply()?
-                .type_
-                == 0
-            {
-                return Ok(());
-            }
-            if !crate::authority::retry_poll(until) {
-                x.delete_property(requestor, property)?.check()?;
-                return Err(Fault::refuse("clipboard_transfer_unproved"));
-            }
-        }
-    }
-
-    pub(crate) fn clear(self) -> Result<()> {
-        grabbed(&self.x, || {
-            let still_owned = self.check(&self.x);
-            self.x.destroy_window(self.window)?.check()?;
-            still_owned
-        })
+            .ignore_error();
+        Ok((sent && text).then_some(property))
     }
 }
 
-#[cfg(test)]
-const RECORD_SEQUENCE: u8 = 4;
-#[cfg(test)]
-const RECORD_FROM_SERVER: u8 = 0;
 const RECORD_FROM_CLIENT: u8 = 1;
 const RECORD_START: u8 = 4;
 const RECORD_END: u8 = 5;
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 const MAX_RECORD_REPLIES: usize = 256;
-#[cfg(test)]
-const MAX_RAW_NOTIFICATIONS: usize = 8;
-// The observer also needs one poll to prove that no unmatched raw event remains.
-#[cfg(test)]
-const MAX_RECORDED_INPUT_EVENTS: usize = MAX_RECORD_REPLIES - MAX_RAW_NOTIFICATIONS - 1;
-#[cfg(test)]
-const XVFB_HEADER_ONLY_RELEASE: u32 = 12_101_011;
 
 pub(crate) struct XDeadline(Option<Instant>);
 impl XDeadline {
-    #[cfg(test)]
-    fn limit() -> Self {
-        Self::cap(Instant::now() + Duration::from_secs(1))
-    }
-
     /// Room for the last releases of an input, also after the deadline of its operation.
     pub(crate) fn release() -> Self {
         let until = Instant::now() + Duration::from_millis(500);
@@ -5249,475 +4000,6 @@ impl<'a> PingRecord<'a> {
     }
 }
 
-#[cfg(test)]
-pub(crate) struct InputRecord {
-    observer: X,
-    opcode: u8,
-    xi: u8,
-    delivery_headers_only: bool,
-    context: u32,
-    sequence: SequenceNumber,
-    // Lab only: a bracket that must also prove that no motion was
-    // requested, delivered or reported raw.
-    #[cfg(test)]
-    motionless: bool,
-}
-
-#[cfg(test)]
-impl InputRecord {
-    pub(crate) fn start(connect: impl FnOnce() -> Result<X>) -> Result<Self> {
-        Self::open(connect, false)
-    }
-
-    /// `motionless` adds raw motion to the observer's selection.
-    fn open(connect: impl FnOnce() -> Result<X>, motionless: bool) -> Result<Self> {
-        let _deadline = XDeadline::limit();
-        let observer = connect()?;
-        let setup = observer.setup();
-        let delivery_headers_only = setup.vendor == b"The X.Org Foundation"
-            && setup.release_number == XVFB_HEADER_ONLY_RELEASE;
-        let opcode = record_opcode(&observer)?;
-        let xi = observer
-            .extension_information(xinput::X11_EXTENSION_NAME)?
-            .ok_or_else(|| Fault::refuse("record_unavailable"))?
-            .major_opcode;
-        let xi_version = xinput::xi_query_version(&observer, 2, 1)?.reply()?;
-        require(
-            (xi_version.major_version, xi_version.minor_version) >= (2, 1),
-            "record_unavailable",
-        )?;
-        use xinput::XIEventMask;
-        let mut raw = XIEventMask::RAW_KEY_PRESS
-            | XIEventMask::RAW_KEY_RELEASE
-            | XIEventMask::RAW_BUTTON_PRESS
-            | XIEventMask::RAW_BUTTON_RELEASE;
-        if motionless {
-            raw |= XIEventMask::RAW_MOTION;
-        }
-        xinput::xi_select_events(
-            &observer,
-            root(&observer),
-            &[xinput::EventMask {
-                deviceid: xinput::Device::ALL_MASTER.into(),
-                mask: vec![raw],
-            }],
-        )?
-        .check()?;
-        let context = observer.generate_id().map_err(Fault::runtime)?;
-        let mut create = ext_words::<48>(opcode, 1, &[context, 0, 1, 1, 3]); // AllClients
-        create[8] = RECORD_SEQUENCE;
-        create[24..26].fill(NO_OPERATION_REQUEST);
-        create[40..42].copy_from_slice(&[KEY_PRESS_EVENT, GE_GENERIC_EVENT]);
-        ext_void(&observer, &create)?.check()?;
-        let enabled = ext_reply(&observer, &ext_words::<8>(opcode, 5, &[context]))?;
-        let sequence = enabled.sequence_number();
-        check_record_start(&enabled.raw_reply()?)?;
-        Ok(Self {
-            observer,
-            opcode,
-            xi,
-            delivery_headers_only,
-            context,
-            sequence,
-            #[cfg(test)]
-            motionless,
-        })
-    }
-
-    pub(crate) fn begin(
-        self,
-        x: &X,
-        target: &Witness,
-        hit: Option<&Hit>,
-        strokes: &[Stroke],
-        owned: impl Fn(u32) -> bool,
-    ) -> Result<RecordedInput> {
-        let event_count = if hit.is_some() {
-            2
-        } else {
-            strokes.iter().map(Stroke::event_count).sum()
-        };
-        require(
-            (1..=MAX_RECORDED_INPUT_EVENTS).contains(&event_count),
-            "invalid_input_record",
-        )?;
-        let root = root(x);
-        let pointer = x.query_pointer(root)?.reply()?;
-        require(
-            pointer.same_screen
-                && u16::from(pointer.mask) & 0x1f00 == 0
-                && x.query_keymap()?.reply()?.keys == [0; 32],
-            "input_state_changed",
-        )?;
-        let windows = if let Some(hit) = hit {
-            hit.windows.clone()
-        } else {
-            let px = i32::from(pointer.root_x) - i32::from(target.x);
-            let py = i32::from(pointer.root_y) - i32::from(target.y);
-            if (0..i32::from(target.width)).contains(&px)
-                && (0..i32::from(target.height)).contains(&py)
-            {
-                program_hit(x, target, px as u16, py as u16, owned)?.windows
-            } else {
-                vec![target.xid]
-            }
-        };
-        let clients = res::query_clients(x)?.reply()?.clients;
-        let mut receivers = Vec::new();
-        for id in windows {
-            let mut matching = clients
-                .iter()
-                .filter(|client| id & !client.resource_mask == client.resource_base);
-            let client = matching
-                .next()
-                .ok_or_else(|| Fault::refuse("invalid_input_record"))?;
-            require(matching.next().is_none(), "invalid_input_record")?;
-            receivers.push((id, client.resource_base));
-        }
-
-        let device = xtest_device(x, hit.is_some())?;
-        let expected = if hit.is_some() {
-            vec![(BUTTON_PRESS_EVENT, 1), (BUTTON_RELEASE_EVENT, 1)]
-        } else {
-            strokes
-                .iter()
-                .flat_map(|s| {
-                    s.codes
-                        .iter()
-                        .map(|&code| (KEY_PRESS_EVENT, code))
-                        .chain(s.codes.iter().rev().map(|&code| (KEY_RELEASE_EVENT, code)))
-                })
-                .collect()
-        };
-        let begin = record_marker(x)?;
-        Ok(RecordedInput {
-            record: self,
-            host: x.setup().resource_id_base,
-            begin,
-            end: None,
-            root,
-            point: hit.map(|hit| hit.point),
-            receivers,
-            device,
-            expected,
-        })
-    }
-}
-
-#[cfg(test)]
-impl Drop for InputRecord {
-    fn drop(&mut self) {
-        // The data connection owns the context, including on partial or failed capture.
-        disconnect(&self.observer);
-    }
-}
-
-#[cfg(test)]
-fn xtest_device(x: &X, mouse: bool) -> Result<(u16, u16)> {
-    use xinput::DeviceType;
-    let devices = xinput::xi_query_device(x, xinput::Device::ALL)?
-        .reply()?
-        .infos;
-    let (master_type, slave_type, master_name, slave_name, xvfb_name) = if mouse {
-        (
-            DeviceType::MASTER_POINTER,
-            DeviceType::SLAVE_POINTER,
-            &b"Virtual core pointer"[..],
-            &b"Virtual core XTEST pointer"[..],
-            &b"Xvfb mouse"[..],
-        )
-    } else {
-        (
-            DeviceType::MASTER_KEYBOARD,
-            DeviceType::SLAVE_KEYBOARD,
-            &b"Virtual core keyboard"[..],
-            &b"Virtual core XTEST keyboard"[..],
-            &b"Xvfb keyboard"[..],
-        )
-    };
-    let mut masters = devices
-        .iter()
-        .filter(|d| d.enabled && d.type_ == master_type);
-    let master = masters
-        .next()
-        .ok_or_else(|| Fault::refuse("invalid_input_device"))?;
-    require(
-        masters.next().is_none() && master.name == master_name,
-        "invalid_input_device",
-    )?;
-    let mut slaves = devices
-        .iter()
-        .filter(|d| d.enabled && d.type_ == slave_type && d.name != xvfb_name);
-    let slave = slaves
-        .next()
-        .ok_or_else(|| Fault::refuse("invalid_input_device"))?;
-    require(
-        slaves.next().is_none() && slave.name == slave_name && slave.attachment == master.deviceid,
-        "invalid_input_device",
-    )?;
-    Ok((master.deviceid, slave.deviceid))
-}
-
-#[cfg(test)]
-fn record_marker(x: &X) -> Result<u32> {
-    let request = x.no_operation()?;
-    let sequence = request.sequence_number() as u32;
-    request.check()?;
-    Ok(sequence)
-}
-
-#[cfg(test)]
-pub(crate) struct RecordedInput {
-    record: InputRecord,
-    host: u32,
-    begin: u32,
-    end: Option<u32>,
-    root: u32,
-    point: Option<(i16, i16)>,
-    receivers: Vec<(u32, u32)>,
-    device: (u16, u16),
-    expected: Vec<(u8, u8)>,
-}
-
-#[cfg(test)]
-impl RecordedInput {
-    pub(crate) fn end(mut self, x: &X) -> Result<Self> {
-        if let Some(point) = self.point {
-            let pointer = x.query_pointer(self.root)?.reply()?;
-            require(
-                pointer.same_screen && (pointer.root_x, pointer.root_y) == point,
-                "invalid_input_record",
-            )?;
-        }
-        self.end = Some(record_marker(x)?);
-        ext_void(
-            x,
-            &ext_words::<8>(self.record.opcode, 6, &[self.record.context]),
-        )?
-        .check()?;
-        Ok(self)
-    }
-
-    pub(crate) fn prove(self) -> Result<()> {
-        let _deadline = XDeadline::limit();
-        let end = self
-            .end
-            .ok_or_else(|| Fault::refuse("invalid_input_record"))?;
-        let mut started = false;
-        let mut ended = false;
-        let mut bytes = 0;
-        let mut delivered = Vec::new();
-        for _ in 0..MAX_RECORD_REPLIES {
-            let packet = self
-                .record
-                .observer
-                .wait_for_reply_or_error(self.record.sequence)?;
-            bytes += packet.len();
-            require(bytes <= MAX_RECORD_BYTES, "invalid_input_record")?;
-            let data = record_payload(&packet)?;
-            let client = wire_u32(&packet, 12);
-            match packet[1] {
-                RECORD_FROM_CLIENT if client == self.host => {
-                    let (markers, remainder) = data.as_chunks::<8>();
-                    require(
-                        packet[8] == RECORD_SEQUENCE && packet[9] == 0 && remainder.is_empty(),
-                        "invalid_input_record",
-                    )?;
-                    for marker in markers {
-                        require(
-                            marker[4] == NO_OPERATION_REQUEST && wire_u16(marker, 6) == 1,
-                            "invalid_input_record",
-                        )?;
-                        let sequence = wire_u32(marker, 0);
-                        if sequence == self.begin {
-                            require(!started, "invalid_input_record")?;
-                            started = true;
-                        } else if sequence == end {
-                            require(
-                                started && !ended && delivered.len() == self.expected.len(),
-                                "invalid_input_record",
-                            )?;
-                            ended = true;
-                        } else {
-                            require(!started || ended, "invalid_input_record")?;
-                        }
-                    }
-                }
-                RECORD_FROM_SERVER if started && !ended => {
-                    require(
-                        packet[8] == RECORD_SEQUENCE && packet[9] == 0 && client != 0,
-                        "invalid_input_record",
-                    )?;
-                    self.prove_events(data, client, &mut delivered)?;
-                }
-                RECORD_FROM_SERVER | RECORD_FROM_CLIENT if !started || ended => (),
-                RECORD_END => {
-                    require(
-                        started && ended && data.is_empty() && packet[9] == 0,
-                        "invalid_input_record",
-                    )?;
-                    return self.prove_raw(&delivered);
-                }
-                _ => return Err(Fault::refuse("invalid_input_record")),
-            }
-        }
-        Err(Fault::refuse("invalid_input_record"))
-    }
-
-    fn prove_events(&self, mut data: &[u8], client: u32, delivered: &mut Vec<u32>) -> Result<()> {
-        while !data.is_empty() {
-            require(
-                data.len() >= 32 && data[0] & 0x80 == 0,
-                "invalid_input_record",
-            )?;
-            let (kind, code, root, window, time) = if data[0] == GE_GENERIC_EVENT {
-                let wire_len = 32 + 4 * wire_u32(data, 4) as usize;
-                // Xorg RECORD projects each delivered event to its fixed header.
-                // The independent, complete XI2 Raw event proves the device source.
-                let len = if self.record.delivery_headers_only {
-                    32
-                } else {
-                    wire_len
-                };
-                let packet = data
-                    .get(..len)
-                    .ok_or_else(|| Fault::refuse("invalid_input_record"))?;
-                data = &data[len..];
-                require(packet[1] == self.record.xi, "invalid_input_record")?;
-                let kind = wire_u16(packet, 8);
-                if matches!(kind, 1 | 6..=8 | 13..=17) {
-                    // DeviceChanged, motion/crossing and raw reports do not route a press or release.
-                    continue;
-                }
-                require(
-                    matches!(kind, 2..=5)
-                        && (80..=MAX_RECORD_BYTES).contains(&wire_len)
-                        && self.virtual_device(wire_u16(packet, 10)),
-                    "invalid_input_record",
-                )?;
-                if len != 32 {
-                    let buttons = 4 * usize::from(wire_u16(packet, 48));
-                    let valuators = 4 * usize::from(wire_u16(packet, 50));
-                    let masks = packet
-                        .get(80 + buttons..80 + buttons + valuators)
-                        .ok_or_else(|| Fault::refuse("invalid_input_record"))?;
-                    let values: usize = masks.iter().map(|byte| byte.count_ones() as usize).sum();
-                    require(
-                        len == 80 + buttons + valuators + 8 * values
-                            && wire_u16(packet, 52) == self.device.1
-                            && wire_u32(packet, 56) == 0
-                            && self.point.is_none_or(|(x, y)| {
-                                (wire_u32(packet, 32) as i32, wire_u32(packet, 36) as i32)
-                                    == (i32::from(x) << 16, i32::from(y) << 16)
-                            }),
-                        "invalid_input_record",
-                    )?;
-                }
-                (
-                    kind as u8,
-                    wire_u32(packet, 16),
-                    wire_u32(packet, 20),
-                    wire_u32(packet, 24),
-                    wire_u32(packet, 12),
-                )
-            } else {
-                let (packet, remaining) = data.split_at(32);
-                data = remaining;
-                if !matches!(packet[0], KEY_PRESS_EVENT..=BUTTON_RELEASE_EVENT) {
-                    require(
-                        (MOTION_NOTIFY_EVENT..GE_GENERIC_EVENT).contains(&packet[0]),
-                        "invalid_input_record",
-                    )?;
-                    continue;
-                }
-                require(
-                    packet[30] == 1
-                        && self.point.is_none_or(|point| {
-                            (wire_u16(packet, 20) as i16, wire_u16(packet, 22) as i16) == point
-                        }),
-                    "invalid_input_record",
-                )?;
-                (
-                    packet[0],
-                    u32::from(packet[1]),
-                    wire_u32(packet, 8),
-                    wire_u32(packet, 12),
-                    wire_u32(packet, 4),
-                )
-            };
-            require(
-                self.receivers.contains(&(window, client)) && root == self.root,
-                "foreign_receiver",
-            )?;
-            require(
-                self.expected
-                    .get(delivered.len())
-                    .is_some_and(|&(ty, detail)| kind == ty && code == u32::from(detail)),
-                "invalid_input_record",
-            )?;
-            delivered.push(time);
-        }
-        Ok(())
-    }
-
-    fn virtual_device(&self, id: u16) -> bool {
-        id == self.device.0 || id == self.device.1
-    }
-
-    fn prove_raw(&self, delivered: &[u32]) -> Result<()> {
-        require(
-            delivered.len() == self.expected.len()
-                && (1..=MAX_RECORDED_INPUT_EVENTS).contains(&delivered.len()),
-            "invalid_raw_input",
-        )?;
-        let mut events = self.expected.iter().zip(delivered);
-        let mut notifications = 0;
-        for _ in 0..MAX_RECORD_REPLIES {
-            let Some(packet) = self.record.observer.poll_for_raw_event()? else {
-                return require(events.next().is_none(), "missing_raw_input");
-            };
-            if packet.len() == 32 && packet[0] == MAPPING_NOTIFY_EVENT {
-                notifications += 1;
-                require(notifications <= MAX_RAW_NOTIFICATIONS, "invalid_raw_input")?;
-                continue;
-            }
-            #[cfg(test)]
-            require(
-                !self.record.motionless
-                    || packet.len() < 32
-                    || packet[0] != GE_GENERIC_EVENT
-                    || packet[1] != self.record.xi
-                    || wire_u16(&packet, 8) != xinput::RAW_MOTION_EVENT,
-                rest::MOTION,
-            )?;
-            let (&(kind, code), &time) = events
-                .next()
-                .ok_or_else(|| Fault::refuse("invalid_raw_input"))?;
-            require(
-                (32..=MAX_RECORD_BYTES).contains(&packet.len())
-                    && packet[0] == GE_GENERIC_EVENT
-                    && packet[1] == self.record.xi
-                    && packet.len() == 32 + 4 * wire_u32(&packet, 4) as usize
-                    && wire_u16(&packet, 8)
-                        == xinput::RAW_KEY_PRESS_EVENT + u16::from(kind - KEY_PRESS_EVENT)
-                    && self.virtual_device(wire_u16(&packet, 10))
-                    && wire_u32(&packet, 12) == time
-                    && wire_u32(&packet, 16) == u32::from(code)
-                    && wire_u16(&packet, 20) == self.device.1
-                    && wire_u32(&packet, 24) == 0,
-                "invalid_raw_input",
-            )?;
-            let masks_end = 32 + 4 * usize::from(wire_u16(&packet, 22));
-            let masks = packet
-                .get(32..masks_end)
-                .ok_or_else(|| Fault::refuse("invalid_raw_input"))?;
-            let values: usize = masks.iter().map(|byte| byte.count_ones() as usize).sum();
-            require(packet.len() == masks_end + 16 * values, "invalid_raw_input")?;
-        }
-        Err(Fault::refuse("invalid_raw_input"))
-    }
-}
-
 pub(crate) fn sibling_reply<T>(
     id: u32,
     reply: std::result::Result<T, x11rb::errors::ReplyError>,
@@ -5826,6 +4108,18 @@ fn grabbed_input(x: &X) -> Result<bool> {
         .reply()?;
     x.destroy_window(probe)?.check()?;
     Ok([keyboard.status, pointer.status] != [GrabStatus::NOT_VIEWABLE; 2])
+}
+
+/// A normal Chrome window opened by a page, distinct from a menu or suggestion.
+pub(crate) fn page_popup(x: &X, id: u32) -> Result<bool> {
+    let role = x.intern_atom(true, b"WM_WINDOW_ROLE")?.reply()?.atom;
+    if role == 0 {
+        return Ok(false);
+    }
+    let value = x
+        .get_property(false, id, role, AtomEnum::STRING, 0, 3)?
+        .reply()?;
+    Ok(value.bytes_after == 0 && value.value == b"pop-up")
 }
 
 /// Validate the browser rectangle under a server grab. Resource ownership comes from
@@ -6038,6 +4332,38 @@ pub(crate) struct Shown {
     pub(crate) rect: SurfaceRect,
     /// The same with its border, which hides what is below too.
     pub(crate) outer: SurfaceRect,
+}
+
+/// What a window says that it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// It waits for an answer.
+    Dialog,
+    /// A tool tip or a notice.
+    Tip,
+    Other,
+}
+
+pub(crate) fn role(x: &X, window: &Shown) -> Role {
+    let says = |property, name| window_atom(x, window.id, property, name).unwrap_or(None);
+    let kind = |name| says(b"_NET_WM_WINDOW_TYPE", name);
+    let dialog = kind(b"_NET_WM_WINDOW_TYPE_DIALOG".as_slice());
+    // Without a type, a window that belongs to another one is a dialog too (EWMH).
+    let untyped = dialog.is_none()
+        && !window.popup
+        && program_transient(x, window.id).is_ok_and(|parent| parent.is_some());
+    if dialog == Some(true)
+        || untyped
+        || says(b"_NET_WM_STATE", b"_NET_WM_STATE_MODAL".as_slice()) == Some(true)
+    {
+        Role::Dialog
+    } else if kind(b"_NET_WM_WINDOW_TYPE_TOOLTIP".as_slice()) == Some(true)
+        || kind(b"_NET_WM_WINDOW_TYPE_NOTIFICATION".as_slice()) == Some(true)
+    {
+        Role::Tip
+    } else {
+        Role::Other
+    }
 }
 
 /// The mapped windows of a screen from the lowest to the highest, under the caller's server grab.
@@ -6287,6 +4613,7 @@ pub(crate) mod tests {
 
     static XVFB: Mutex<()> = Mutex::new(());
 
+    #[allow(dead_code)] // Used by the Lab overlays.
     pub(crate) const XMESSAGE: &str = "/usr/bin/xmessage";
 
     pub(crate) fn require_xmessage(test: &str) -> bool {
@@ -6386,9 +4713,6 @@ pub(crate) mod tests {
         }
         pub(crate) fn raster() -> Self {
             Self::new()
-        }
-        pub(crate) fn without_record() -> Self {
-            Self::with_args(&["-extension", "RECORD"])
         }
         fn with_args(args: &[&str]) -> Self {
             use std::os::unix::fs::DirBuilderExt;

@@ -28,23 +28,6 @@
         "inventory_sha256",
         "limitations"
       ],
-      "oneOf": [
-        {
-          "required": ["frame"],
-          "not": {"required": ["text_screen"]},
-          "properties": {"surface": {"$ref": "#/$defs/Surface"}}
-        },
-        {
-          "required": ["text_screen", "image", "ocr", "structure"],
-          "not": {"required": ["frame"]},
-          "properties": {
-            "surface": {"$ref": "#/$defs/SerialSurface"},
-            "image": {"properties": {"status": {"const": "unavailable"}}, "required": ["status"]},
-            "ocr": {"properties": {"status": {"const": "unavailable"}}, "required": ["status"]},
-            "targets": {"maxItems": 0}
-          }
-        }
-      ],
       "dependentSchemas": {
         "ax_readiness": {
           "$ref": "launch-v1.schema.json#/$defs/ProgramAccessibility",
@@ -106,12 +89,12 @@
         "holder": {"const": "human"},
         "human_return": {"$ref": "control-v2.schema.json#/$defs/HumanReturn"},
         "frame": {"$ref": "#/$defs/Frame"},
-        "surface": {"oneOf": [{"$ref": "#/$defs/Surface"}, {"$ref": "#/$defs/SerialSurface"}]},
-        "text_screen": {"$ref": "#/$defs/TextScreen"},
+        "surface": {"$ref": "#/$defs/Surface"},
         "capabilities": {"$ref": "#/$defs/Capabilities"},
         "image": {"$ref": "#/$defs/Image"},
         "ocr": {"$ref": "#/$defs/Ocr"},
         "text": {"$ref": "#/$defs/PageText"},
+        "output": {"type": "string", "maxLength": 65536, "description": "Recent redacted stdout and stderr of a kept Program, limited to 64 KiB in UTF-8."},
         "structure": {"$ref": "#/$defs/Structure"},
         "targets": {"type": "array", "items": {"$ref": "#/$defs/Target"}},
         "outside_view": {"$ref": "#/$defs/OutsideView"},
@@ -259,23 +242,6 @@
         "labels": {"const": "on_request"}
       }
     },
-    "SerialSurface": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["kind", "mode"],
-      "properties": {"kind": {"const": "vm"}, "mode": {"const": "guest_serial"}}
-    },
-    "TextScreen": {
-      "type": "object",
-      "description": "Bounded, passive ASCII projection of the prepared guest's line protocol.",
-      "additionalProperties": false,
-      "required": ["text", "generation", "sequence"],
-      "properties": {
-        "text": {"type": "string", "maxLength": 448, "pattern": "^[ -~\\n\\r]*(?![\\s\\S])"},
-        "generation": {"type": "string", "pattern": "^[a-f0-9]{32}(?![\\s\\S])"},
-        "sequence": {"type": "integer", "minimum": 1}
-      }
-    },
     "Frame": {
       "type": "object",
       "additionalProperties": false,
@@ -297,7 +263,7 @@
         "width": {"type": "integer", "minimum": 1},
         "height": {"type": "integer", "minimum": 1},
         "sha256": {"type": "string", "minLength": 1, "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
-        "coordinate_space": {"enum": ["surface", "document_viewport", "guest"]},
+        "coordinate_space": {"enum": ["surface", "document_viewport"]},
         "placement": {
           "description": "Optional placement on the private screen in raw control observations. MCP omits placement. Boxes and points are always pixels of the picture.",
           "type": "string",
@@ -310,8 +276,8 @@
       "additionalProperties": false,
       "required": ["kind", "mode", "window_id", "modal"],
       "properties": {
-        "kind": {"enum": ["program", "browser", "vm"]},
-        "mode": {"enum": ["owned", "private_profile", "borrowed_read_only", "guest_viewer"]},
+        "kind": {"enum": ["program", "browser"]},
+        "mode": {"enum": ["owned", "private_profile", "borrowed_read_only"]},
         "window_id": {"type": "string", "minLength": 1, "maxLength": 256},
         "modal": {"type": "boolean"}
       }
@@ -328,7 +294,7 @@
         "input": {"type": "boolean"},
         "actions": {
           "type": "array",
-          "items": {"enum": ["click", "type", "key", "guest_click", "guest_key", "select_window",
+          "items": {"enum": ["click", "type", "key", "select_window",
                              "click_at", "type_visible", "key_visible", "scroll", "drag", "double_click", "right_click", "hold"]},
           "uniqueItems": true
         },
@@ -473,11 +439,11 @@
         "enabled": {"type": "boolean"},
         "focused": {"type": "boolean"},
         "editable": {"type": "boolean"},
-        "source": {"enum": ["cdp", "atspi", "visual", "editor", "guest"]},
+        "source": {"enum": ["cdp", "atspi", "visual", "editor"]},
         "label_reason": {"type": "string"},
         "actions": {
           "type": "array",
-          "items": {"enum": ["click", "type", "key", "guest_click", "guest_key", "click_at"]},
+          "items": {"enum": ["click", "type", "key", "click_at"]},
           "uniqueItems": true
         },
         "select": {"$ref": "#/$defs/Select"},

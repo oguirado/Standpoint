@@ -23,8 +23,6 @@ _PLAIN = {
     "region inside the frame": "a region whose x + w and y + h fit the frame's width and height",
     "region within the coordinate limit": "x + w and y + h of at most 65535",
     "region where the change is expected": "object with x, y, w and h around the place that should change",
-    "Use type_visible with an observed exact-text-multiline receiver for literal tabs":
-        "text without tabs; type_visible takes them in an exact-text-multiline receiver",
     "key name or shortcut matching the proposal schema":
         "one character or key name, after any of ctrl+, alt+, shift+ and super+, "
         "like a, Return, ctrl+space, shift+F10 or ctrl+shift+Left",
@@ -106,37 +104,40 @@ _MINIMAL = _CONTRACTS.resolve(_DEFS["MinimalProposal"])
 _OWNED_MINIMAL = _CONTRACTS.resolve(_DEFS["OwnedMinimalProposal"])
 CLIPBOARD_ACTIONS = frozenset(_CONTRACTS.documents["decision-v1.schema.json"]["$defs"]["ClipboardKind"]["enum"])
 _CLIPBOARD_KEYS = {"ctrl+c": "copy", "ctrl+v": "paste"}
-_GUEST_CLICK = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/MinimalGuestClick"})
 _ALIASES = {alias: op for op, row in _CONTRACTS.tool_map["operations"].items() for alias in row["aliases"]}
 _RISK_ALIASES = {
     "observar": "observe", "leer": "read", "preparar": "prepare",
     "enviar": "send", "publicar": "publish", "destructivo": "destructive",
 }
 _PRINCIPAL = ("caller", "agent_instance")
-# The resident reads a request header of 16 KiB. The rest of the header needs less than 2 KiB.
+# The longest text of one action, in UTF-8. src/action.rs holds the same number.
 _TYPED_BYTES = _CONTRACTS.documents["decision-v1.schema.json"]["$defs"]["OwnedText"]["maxLength"]
 _TYPE_TEXT = _CONTRACTS.resolve({"$ref": "decision-v1.schema.json#/$defs/TypeText"})
 _BROWSER_FIELD = "browser-field"
+_RETIRED_LAUNCH = "retired_launch"
 _SESSION_FIELDS = _DEFS["Session"]["properties"].keys()
 
 # BEGIN GENERATED RUN INPUT SCHEMA
 RUN_INPUT = json.loads(r'''{
     "$schema":"https://json-schema.org/draft/2020-12/schema",
     "type":"object",
-    "description":"At most 65536 UTF-8 bytes. The server computes plan_digest and atomically claims the scoped run ID before spending the observation. Foreign and missing rejoin keys both yield unknown_run. Each input must have room for the selected route under both run and step deadlines.",
+    "description":"At most 262144 UTF-8 bytes. The server computes plan_digest and atomically claims the scoped run ID before spending the observation. Foreign and missing rejoin keys both yield unknown_run. Each input must have room for the selected route under both run and step deadlines.",
     "oneOf":[{"$ref":"#/$defs/Execute"},{"$ref":"#/$defs/Rejoin"}],
     "$defs":{
         "Execute":{"type":"object","additionalProperties":false,"required":["context","run_id"],"oneOf":[{"required":["steps"]},{"required":["skill"]}],"properties":{"schema":{"const":"standpoint.run.req/v1"},"mode":{"const":"execute"},"context":{"$ref":"#/$defs/Token"},"run_id":{"$ref":"#/$defs/Id"},"evidence_policy":{"$ref":"#/$defs/Token"},"timeout_ms":{"type":"integer","minimum":1,"maximum":55000,"default":30000,"description":"Run deadline in milliseconds."},"return":{"enum":["token","compact"],"description":"Over MCP, omitting return requests a compact view after a fresh released Browser or Program Run that sent input. Use compact to request a view explicitly or token for the existing terminal reply."},"steps":{"type":"array","minItems":1,"maxItems":64,"items":{"$ref":"#/$defs/Step"}},"skill":{"$ref":"#/$defs/Skill"},"chain":{"$ref":"#/$defs/Chain"},"settlement":{"description":"Reserved. Admission returns unsupported.","const":"overlapped"},"max_in_flight":{"description":"Reserved. Admission returns unsupported.","type":"integer","minimum":2,"maximum":4}},"if":{"required":["steps"],"properties":{"steps":{"contains":{"$ref":"#/$defs/LongPageWait"}}}},"then":{"properties":{"steps":{"$ref":"#/$defs/EndsWithLongPageWait"}}}},
         "Token":{"type":"string","minLength":1},
         "Id":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])"},
         "Step":{"oneOf":[{"$ref":"#/$defs/Input"},{"$ref":"#/$defs/Read"},{"$ref":"#/$defs/ShortStep"}]},
-        "Input":{"type":"object","additionalProperties":false,"required":["action","target","expect"],"properties":{"action":{"$ref":"#/$defs/Action"},"target":{"$ref":"#/$defs/Locator"},"expect":{"$ref":"#/$defs/Expect"},"precondition":{"$ref":"#/$defs/Predicate"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"independent":{"type":"boolean","default":false}},"if":{"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}},"allOf":[{"if":{"properties":{"expect":{"properties":{"kind":{"const":"value"}}}}},"then":{"properties":{"action":{"properties":{"text":{"pattern":"^[^\\t]*(?![\\s\\S])"}}}}}}],"oneOf":[{"properties":{"action":{"properties":{"kind":{"const":"click"}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"const":"delivery"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click_at","right_click","scroll","type","key","hold"]}}},"target":{"properties":{"kind":{"enum":["point","match"]}}},"expect":{"properties":{"kind":{"const":"region"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click","key"]}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"enum":["state","document"]}}}}},{"properties":{"action":{"properties":{"kind":{"const":"type"}}},"target":{"properties":{"kind":{"enum":["id","relation","session"]}}},"expect":{"properties":{"kind":{"const":"value"}}}}},{"properties":{"action":{"properties":{"kind":{"const":"key"}}},"target":{"properties":{"kind":{"const":"session"}}},"expect":{"properties":{"kind":{"const":"state"}}}}}]},
-        "Action":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["click","click_at","right_click"]}}},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"replace":{"type":"boolean"},"text":{"description":"maxLength counts code points. Native admission also limits text to 1024 UTF-8 bytes. Tabs require a visual region step. Newlines are also allowed.","type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The schema bounds each axis and excludes zero motion. Native admission also requires abs(dx) + abs(dy) <= 16.","type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"scroll"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16}},"not":{"properties":{"dx":{"const":0},"dy":{"const":0}}}},{"description":"Starts at the target, with by or path.","type":"object","additionalProperties":false,"required":["kind","ms"],"properties":{"kind":{"const":"hold"},"ms":{"$ref":"#/$defs/HoldMs"},"keys":{"type":"array","maxItems":4,"items":{"$ref":"#/$defs/HoldKey"}},"button":{"$ref":"#/$defs/HoldButton"},"by":{"type":"object","additionalProperties":false,"required":["dx","dy"],"properties":{"dx":{"type":"integer","minimum":-4096,"maximum":4096},"dy":{"type":"integer","minimum":-4096,"maximum":4096},"ms":{"$ref":"#/$defs/HoldMs"}}},"path":{"type":"array","minItems":1,"maxItems":16,"items":{"$ref":"#/$defs/HoldPoint"}},"taps":{"type":"array","maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["at"],"properties":{"key":{"$ref":"#/$defs/HoldKey"},"button":{"$ref":"#/$defs/HoldButton"},"at":{"type":"integer","minimum":0,"maximum":1999},"ms":{"$ref":"#/$defs/HoldMs"}}}}}}]},
+        "Input":{"type":"object","additionalProperties":false,"required":["action","target","expect"],"properties":{"action":{"$ref":"#/$defs/Action"},"target":{"$ref":"#/$defs/Locator"},"expect":{"$ref":"#/$defs/Expect"},"precondition":{"$ref":"#/$defs/Predicate"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"independent":{"type":"boolean","default":false}},"if":{"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}},"oneOf":[{"properties":{"action":{"properties":{"kind":{"const":"click"}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"const":"delivery"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click_at","right_click","double_click","drag","scroll","type","key","keys","hold"]}}},"target":{"properties":{"kind":{"enum":["point","match"]}}},"expect":{"properties":{"kind":{"const":"region"}}}}},{"properties":{"action":{"properties":{"kind":{"enum":["click","key"]}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"enum":["state","document"]}}}}},{"properties":{"action":{"properties":{"kind":{"const":"type"}}},"target":{"properties":{"kind":{"enum":["id","relation"]}}},"expect":{"properties":{"kind":{"const":"value"}}}}}]},
+        "Action":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["click","click_at","right_click","double_click"]}}},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"replace":{"type":"boolean"},"paste":{"type":"boolean","description":"Paste the text whatever its length. Only with a point or match target."},"text":{"description":"maxLength counts code points. Native admission also limits text to 65536 UTF-8 bytes. By picture, up to 1024 bytes go as keys, where a line break is Return and a tab is Tab, and a longer text is pasted.","type":"string","minLength":1,"maxLength":65536,"pattern":"^[^\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"}}},{"description":"The same key several times in a picture.","type":"object","additionalProperties":false,"required":["kind","keysym","count"],"properties":{"kind":{"const":"keys"},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"count":{"type":"integer","minimum":1,"maximum":100}}},{"description":"Starts at the target.","type":"object","additionalProperties":false,"required":["kind","to"],"properties":{"kind":{"const":"drag"},"to":{"$ref":"#/$defs/HoldPoint"}}},{"description":"The schema bounds each axis and excludes zero motion. Native admission also requires abs(dx) + abs(dy) <= 16.","type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"scroll"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16}},"not":{"properties":{"dx":{"const":0},"dy":{"const":0}}}},{"description":"Starts at the target, with by or path.","type":"object","additionalProperties":false,"required":["kind","ms"],"properties":{"kind":{"const":"hold"},"ms":{"$ref":"#/$defs/HoldMs"},"keys":{"type":"array","maxItems":4,"items":{"$ref":"#/$defs/HoldKey"}},"button":{"$ref":"#/$defs/HoldButton"},"by":{"$ref":"#/$defs/HoldBy"},"path":{"$ref":"#/$defs/HoldPath"},"taps":{"$ref":"#/$defs/HoldTaps"}}}]},
+        "HoldPoint":{"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535}}},
         "HoldMs":{"type":"integer","minimum":1,"maximum":2000},
         "HoldKey":{"type":"string","minLength":1,"maxLength":16},
         "HoldButton":{"enum":["left","middle","right"]},
-        "HoldPoint":{"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535}}},
-        "Locator":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["kind","x","y"],"properties":{"kind":{"const":"point"},"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"}}},{"description":"Reference pixels come only from the native context frame. Require a unique live match, with offset inside ref and await_ms within the step.","type":"object","additionalProperties":false,"required":["kind","ref","search","offset","await_ms"],"properties":{"kind":{"const":"match"},"ref":{"type":"object","additionalProperties":false,"required":["box"],"properties":{"box":{"$ref":"#/$defs/Box"}}},"search":{"$ref":"#/$defs/Box"},"offset":{"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"}}},"await_ms":{"$ref":"#/$defs/StepTimeout"}}},{"type":"object","additionalProperties":false,"required":["kind","relation"],"properties":{"kind":{"const":"relation"},"relation":{"$ref":"#/$defs/Relation"}}},{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"session"}}}]},
+        "HoldBy":{"type":"object","additionalProperties":false,"required":["dx","dy"],"properties":{"dx":{"type":"integer","minimum":-4096,"maximum":4096},"dy":{"type":"integer","minimum":-4096,"maximum":4096},"ms":{"$ref":"#/$defs/HoldMs"}}},
+        "HoldPath":{"type":"array","minItems":1,"maxItems":16,"items":{"$ref":"#/$defs/HoldPoint"}},
+        "HoldTaps":{"type":"array","maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["at"],"properties":{"key":{"$ref":"#/$defs/HoldKey"},"button":{"$ref":"#/$defs/HoldButton"},"at":{"type":"integer","minimum":0,"maximum":1999},"ms":{"$ref":"#/$defs/HoldMs"}}}},
+        "Locator":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}},{"type":"object","additionalProperties":false,"required":["kind","x","y"],"properties":{"kind":{"const":"point"},"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"}}},{"description":"Reference pixels come only from the native context frame. Require a unique live match, with offset inside ref and await_ms within the step.","type":"object","additionalProperties":false,"required":["kind","ref","search","offset","await_ms"],"properties":{"kind":{"const":"match"},"ref":{"type":"object","additionalProperties":false,"required":["box"],"properties":{"box":{"$ref":"#/$defs/Box"}}},"search":{"$ref":"#/$defs/Box"},"offset":{"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"}}},"await_ms":{"$ref":"#/$defs/StepTimeout"}}},{"type":"object","additionalProperties":false,"required":["kind","relation"],"properties":{"kind":{"const":"relation"},"relation":{"$ref":"#/$defs/Relation"}}}]},
         "U32":{"type":"integer","minimum":0,"maximum":4294967295},
         "Box":{"type":"object","additionalProperties":false,"required":["x","y","w","h"],"properties":{"x":{"$ref":"#/$defs/U32"},"y":{"$ref":"#/$defs/U32"},"w":{"$ref":"#/$defs/U32","minimum":1},"h":{"$ref":"#/$defs/U32","minimum":1}}},
         "StepTimeout":{"type":"integer","minimum":1,"maximum":15000,"description":"Native admission rejects steps longer than the run timeout and inputs below the selected route's advertised min_room_ms."},
@@ -152,7 +153,7 @@ RUN_INPUT = json.loads(r'''{
         "IssuedControl":{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}},
         "PageWaitTimeout":{"type":"integer","minimum":1,"maximum":50000,"description":"Only the final Browser page wait may exceed 15000 ms."},
         "Read":{"description":"Assert samples once. A successful wait or assert yields PASSED.","type":"object","additionalProperties":false,"required":["action","wait_until"],"properties":{"action":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["wait","assert"]}}},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/PageWait"}]},"timeout_ms":{"type":"integer","minimum":1}},"if":{"properties":{"wait_until":{"$ref":"#/$defs/PageWait"}}},"then":{"properties":{"action":{"properties":{"kind":{"const":"wait"}}},"timeout_ms":{"$ref":"#/$defs/PageWaitTimeout"}}},"else":{"properties":{"timeout_ms":{"$ref":"#/$defs/StepTimeout"}}},"allOf":[{"if":{"properties":{"timeout_ms":{"$ref":"#/$defs/StepTimeout"}}},"then":{"properties":{"wait_until":{"properties":{"for_ms":{"$ref":"#/$defs/StepTimeout"}}}}}}]},
-        "ShortStep":{"description":"Use an issued ID or id locator. Omit a key or type target for the focused field. Short Browser type can focus a named field. Visual steps default to the frame. Duplicate action and target_id must agree.","oneOf":[{"type":"object","additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"const":"click"},"target":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}}]},"target_id":{"$ref":"#/$defs/Id"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"dependentRequired":{"target_id":["target"]},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"replace":{"type":"boolean","description":"Replace the field contents or choose only this option on a native multiple select."},"text":{"type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"target":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}}]},"target_id":{"$ref":"#/$defs/Id"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"dependentRequired":{"target_id":["target"]},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"count":{"type":"integer","minimum":1,"maximum":100},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"target":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}}]},"target_id":{"$ref":"#/$defs/Id"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"properties":{"keysym":{"pattern":"(?:^|\\+)[Tt][Aa][Bb]$"}}},"then":{"properties":{"count":{"maximum":1}}}},{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}],"dependentRequired":{"target_id":["target"]}},{"type":"object","additionalProperties":false,"required":["kind","x","y"],"properties":{"kind":{"const":"click_at"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","x","y"],"properties":{"kind":{"const":"right_click"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"scroll"},"target":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}}]},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}],"dependentRequired":{"x":["y"],"y":["x"]},"not":{"anyOf":[{"properties":{"dx":{"const":0},"dy":{"const":0}}},{"required":["x","target"]}]}},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type_visible"},"text":{"type":"string","minLength":1,"maxLength":1024,"pattern":"^[^\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"region":{"$ref":"#/$defs/Box"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key_visible"},"count":{"type":"integer","minimum":1,"maximum":1},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"region":{"$ref":"#/$defs/Box"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]}]},
+        "ShortStep":{"description":"Use an issued ID or id locator. Omit a key or type target for the focused field. Short Browser type can focus a named field. A region only says where a visual step should show its change. Duplicate action and target_id must agree.","oneOf":[{"type":"object","additionalProperties":false,"required":["kind","target"],"properties":{"kind":{"const":"click"},"target":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}}]},"target_id":{"$ref":"#/$defs/Id"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"dependentRequired":{"target_id":["target"]},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"const":"type"},"replace":{"type":"boolean","description":"Replace the field contents or choose only this option on a native multiple select."},"text":{"type":"string","minLength":1,"maxLength":65536,"pattern":"^[^\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"target":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}}]},"target_id":{"$ref":"#/$defs/Id"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"dependentRequired":{"target_id":["target"]},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key"},"count":{"type":"integer","minimum":1,"maximum":100},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"target":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}}]},"target_id":{"$ref":"#/$defs/Id"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"properties":{"keysym":{"pattern":"(?:^|\\+)[Tt][Aa][Bb]$"}}},"then":{"properties":{"count":{"maximum":1}}}},{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}],"dependentRequired":{"target_id":["target"]}},{"type":"object","additionalProperties":false,"required":["kind","x","y"],"properties":{"kind":{"const":"click_at"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","x","y"],"properties":{"kind":{"const":"right_click"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","x","y"],"properties":{"kind":{"const":"double_click"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","from","to"],"properties":{"kind":{"const":"drag"},"from":{"$ref":"#/$defs/HoldPoint"},"to":{"$ref":"#/$defs/HoldPoint"},"region":{"$ref":"#/$defs/Box"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","ms"],"description":"Without x and y the pointer stays where it is.","properties":{"kind":{"const":"hold"},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"ms":{"$ref":"#/$defs/HoldMs"},"keys":{"type":"array","maxItems":4,"items":{"$ref":"#/$defs/HoldKey"}},"button":{"$ref":"#/$defs/HoldButton"},"by":{"$ref":"#/$defs/HoldBy"},"path":{"$ref":"#/$defs/HoldPath"},"taps":{"$ref":"#/$defs/HoldTaps"},"region":{"$ref":"#/$defs/Box"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}],"dependentRequired":{"x":["y"],"y":["x"]}},{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"scroll"},"target":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"const":"id"},"id":{"$ref":"#/$defs/Id"}}}]},"x":{"type":"integer","minimum":0,"maximum":65535},"y":{"type":"integer","minimum":0,"maximum":65535},"region":{"$ref":"#/$defs/Box"},"dx":{"type":"integer","minimum":-16,"maximum":16},"dy":{"type":"integer","minimum":-16,"maximum":16},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}],"dependentRequired":{"x":["y"],"y":["x"]},"not":{"anyOf":[{"properties":{"dx":{"const":0},"dy":{"const":0}}},{"required":["x","target"]}]}},{"type":"object","additionalProperties":false,"required":["kind","text"],"properties":{"kind":{"enum":["type_visible","paste"]},"text":{"type":"string","minLength":1,"maxLength":65536,"pattern":"^[^\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"region":{"$ref":"#/$defs/Box"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]},{"type":"object","additionalProperties":false,"required":["kind","keysym"],"properties":{"kind":{"const":"key_visible"},"count":{"type":"integer","minimum":1,"maximum":100},"keysym":{"type":"string","pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"},"region":{"$ref":"#/$defs/Box"},"timeout_ms":{"$ref":"#/$defs/StepTimeout"},"action":{"$ref":"#/$defs/Action"},"expect":{"$ref":"#/$defs/Expect"},"wait_until":{"oneOf":[{"$ref":"#/$defs/WaitUntil"},{"$ref":"#/$defs/ShortPageWait"}]}},"allOf":[{"if":{"required":["expect"],"properties":{"expect":{"properties":{"kind":{"const":"delivery"}}}}},"then":{"properties":{"wait_until":{"oneOf":[{"$ref":"#/$defs/Predicate"},{"$ref":"#/$defs/ShortPageWait"}]}}},"else":{"properties":{"wait_until":{"$ref":"#/$defs/WaitUntil"}}}}]}]},
         "Skill":{"description":"Reserved for signed templates. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["id","sha256","params"],"properties":{"id":{"$ref":"#/$defs/Id"},"sha256":{"$ref":"#/$defs/Digest"},"params":{"type":"object","additionalProperties":false,"patternProperties":{"^[A-Za-z0-9._-]{1,128}(?![\\s\\S])":{"type":["boolean","integer","string"]}}}}},
         "Chain":{"description":"Reserved for the predecessor run and expected prefix. Admission returns unsupported.","type":"object","additionalProperties":false,"required":["run_id","verified_prefix"],"properties":{"run_id":{"$ref":"#/$defs/Id"},"verified_prefix":{"$ref":"#/$defs/Prefix"}}},
         "Prefix":{"type":"integer","minimum":0,"maximum":64},
@@ -212,6 +213,9 @@ def negotiated_run(witness, revision):
     return RunOperation(variant["description"], RUN_INPUT, deepcopy(caps))
 
 
+_DRAG_FORM = 'Send {"kind":"drag","from":{"x":…,"y":…},"to":{"x":…,"y":…}}.'
+
+
 def _run_step_fields(value, schema, path):
     """Report unknown fields without taking step admission away from native."""
     if "$ref" in schema:
@@ -235,7 +239,8 @@ def _run_step_fields(value, schema, path):
     for key in value:
         field = f"{path}/{key.replace('~', '~0').replace('/', '~1')}"
         if key not in properties and schema.get("additionalProperties") is False:
-            raise InvalidRequest(-32602, field, "unknown_field", " | ".join(properties))
+            raise InvalidRequest(-32602, field, "unknown_field", " | ".join(properties),
+                                 _DRAG_FORM if properties.keys() >= {"from", "to"} else "correct_field")
         _run_step_fields(value[key], properties.get(key, {}), field)
 
 
@@ -255,7 +260,8 @@ def _check_short_run_duplicates(step, path):
         raise InvalidRequest(-32602, path + "/expect/box", "contradictory_field",
                              f"the same box as {path}/region")
     kind = {"type_visible": "type", "key_visible": "key"}.get(step["kind"], step["kind"])
-    action = {"kind": kind} | {key: step[key] for key in ("text", "keysym", "dx", "dy", "replace") if key in step}
+    action = {"kind": kind} | {key: step[key] for key in (
+        "text", "keysym", "dx", "dy", "to", "replace", "ms", "keys", "button", "by", "path", "taps") if key in step}
     if "action" in step and step["action"] != action:
         raise InvalidRequest(-32602, path + "/action", "contradictory_field", "the same action as the short step")
     if "target_id" in step:
@@ -298,12 +304,11 @@ def validate_run(params):
                 if form is None:
                     raise InvalidRequest(-32602, path + "/kind", "unsupported", "short Run action")
                 count, keysym = step.get("count"), step.get("keysym")
-                if type(count) is int and 1 < count <= 100 and isinstance(keysym, str) and (
-                        step["kind"] == "key_visible"
-                        or step["kind"] == "key" and keysym.lower().split("+")[-1] == "tab"):
+                if (type(count) is int and 1 < count <= 100 and isinstance(keysym, str)
+                        and step["kind"] == "key" and keysym.lower().split("+")[-1] == "tab"):
                     validate_key_count(step, path)
                     raise InvalidRequest(-32602, path + "/count", "standalone_key_count",
-                                         "send repeated key_visible or Tab with standpoint_propose")
+                                         "repeated Tab as key_visible")
                 if ("target" in form["properties"] and isinstance(target := step.get("target"), dict)
                         and target.get("kind") != "id"):
                     raise InvalidRequest(-32602, path + "/target", "invalid", "issued ID or id locator")
@@ -321,6 +326,10 @@ def validate_run(params):
                     raise InvalidRequest(-32602, path + "/expect/kind", "unsupported_expectation",
                                          "state | document | value | region | delivery")
                 if isinstance(action := step.get("action"), dict) and isinstance(name := action.get("kind"), str):
+                    if name == "hold_here":
+                        kinds = [branch["properties"]["kind"] for branch in definitions["Action"]["oneOf"]]
+                        raise InvalidRequest(-32602, path + "/action/kind", "unsupported_action",
+                                             _expected({"oneOf": kinds}))
                     _run_step_fields(step, definitions["Read" if name in {"wait", "assert"} else "Input"], path)
         params.setdefault("timeout_ms", properties["timeout_ms"]["default"])
 
@@ -462,6 +471,9 @@ def refusal_message(error, params, tools=None):
         return re.sub(r"\.(\d+)", r"[\1]", path.strip("/").replace("/", ".")) or "the call"
 
     path, reason, accepts = data["path"], data["reason"], error.accepts
+    if reason == _RETIRED_LAUNCH:
+        way = data["next_action"]
+        return f"{name(path)} vm no longer opens a machine from outside: {way[0].lower()}{way[1:]}"
     if data["expected"] != error.expected:
         accepts = data["expected"]
     if path == "/context" and accepts.startswith("string"):
@@ -487,6 +499,8 @@ def refusal_message(error, params, tools=None):
         step = _send_instead(data["send_instead"], arguments)
     elif data["next_action"] == "observe_again":
         step = "call standpoint_observe and use the context and IDs of its reply"
+    elif data["next_action"] == _DRAG_FORM:
+        step = _DRAG_FORM[0].lower() + _DRAG_FORM[1:-1]
     elif path[1:] in _SESSION_FIELDS:
         step = "copy all six session fields from the context or next_context object of the last result, and send the call again"
     if "retry_after_ms" in data:
@@ -533,6 +547,11 @@ def _violation(value, schema, path):
             match = next((branch for branch, group in zip(branches, groups)
                           if isinstance(kind, str) and kind in group), None)
             if match is None:
+                if kind == "vm" and "program" in kinds:
+                    # Older callers still ask for a machine from outside.
+                    yield InvalidRequest(-32602, path + "/kind", _RETIRED_LAUNCH, " | ".join(kinds),
+                                         remedy(_RETIRED_LAUNCH)["next_action"])
+                    return
                 absent = "kind" not in value
                 yield InvalidRequest(-32602, path + "/kind", "required" if absent else "invalid", " | ".join(kinds),
                                      received=None if absent else _received(kind, {"enum": kinds}))
@@ -578,6 +597,11 @@ def _violation(value, schema, path):
                 for key, spec in properties.items():
                     if key in value:
                         yield from _violation(value[key], spec, f"{path}/{key}")
+                if isinstance(spec := schema.get("additionalProperties"), dict):
+                    if len(value) > schema.get("maxProperties", math.inf):
+                        yield InvalidRequest(-32602, path, "max_items", f"at most {schema['maxProperties']} names")
+                    for key in value.keys() - properties.keys():
+                        yield from _violation(value[key], spec, f"{path}/{key}")
                 return
             case "array":
                 valid = (isinstance(value, list) and schema.get("minItems", 0) <= len(value)
@@ -605,16 +629,16 @@ def _violation(value, schema, path):
                          <= schema.get("maxLength", math.inf)
                          and ("pattern" not in schema or re.search(schema["pattern"], value) is not None))
                 if (isinstance(value, str) and path.endswith("/action/text") and schema.get("maxLength") == _TYPED_BYTES
-                        and len(json.dumps(value, ensure_ascii=False).encode("utf-8")) - 2 > _TYPED_BYTES):
+                        and len(value.encode("utf-8")) > _TYPED_BYTES):
                     yield InvalidRequest(-32602, path, "byte_limit",
-                                         f"at most {_TYPED_BYTES} UTF-8 bytes as JSON, the rest in another action")
+                                         f"at most {_TYPED_BYTES} UTF-8 bytes, the rest in another action")
                     return
                 if not valid and isinstance(value, str) and path.endswith("/action/keysym"):
                     yield (InvalidRequest(-32602, path, "pattern", "key name or shortcut matching the proposal schema",
                                           pattern=schema["pattern"]) if value else
                            InvalidRequest(-32602, path, "min_length", "nonempty key name"))
                     return
-                if not valid and isinstance(value, str) and path.endswith("/profile/name"):
+                if not valid and isinstance(value, str) and path.endswith(("/profile/name", "/launch/home")):
                     yield InvalidRequest(-32602, path, "pattern", "1 to 64 ASCII letters, digits, dots, underscores "
                                          "or hyphens, starting with a letter or digit", pattern=schema["pattern"])
                     return
@@ -664,13 +688,13 @@ def program_ax_state(witness):
 
 def visual_text(text, path):
     text = normalize("NFC", text)
-    if len(text.encode("utf-8")) > 1024:
-        raise InvalidRequest(-32602, path, "byte_limit", "at most 1024 UTF-8 bytes after NFC normalization")
+    if len(text.encode("utf-8")) > _TYPED_BYTES:
+        raise InvalidRequest(-32602, path, "byte_limit", f"at most {_TYPED_BYTES} UTF-8 bytes after NFC normalization")
     return text
 
 
 def _browser_text(action):
-    """Whether only a Browser field takes this text. Any other lane refuses the receiver that names one."""
+    """Whether this text has more than the keys of plain ASCII. The compact form of type then names the focused field."""
     return action["kind"] == "type" and next(_violation(action["text"], _TYPE_TEXT, ""), None) is not None
 
 
@@ -682,14 +706,6 @@ def _declared(op, profile):
     row = _CONTRACTS.tool_map["operations"][op]
     variant, = (variant for variant in row["variants"] if profile in variant["profiles"])
     return row["mcp_name"], variant["description"]
-
-
-def endpoint_tools():
-    tools = {}
-    for op, schema in _CONTRACTS.resolve(_DEFS["EndpointTools"]["properties"]).items():
-        name, description = _declared(op, "E")
-        tools[name] = dict(name=name, description=description, inputSchema=schema)
-    return tools
 
 
 def remedy(code):
@@ -708,21 +724,34 @@ def run_inputs(kinds, receipts, place, recover="Look first."):
 
     Steps go by number and action, never by their text. A wait or an assert sends nothing and is not named.
     """
-    arrived, unknown, unsent = [], [], []
+    arrived, untaken, unknown, unsent, unproved = [], [], [], [], []
     for index, kind in enumerate(kinds):
         if isinstance(kind, str) and kind not in {"wait", "assert"}:
             # A step without a receipt can still be sent by a live Run.
             row = receipts[index] if index < len(receipts) else {}
-            (arrived if row.get("ack") is True or row.get("keys_sent", 0) > 0 and row.get("dispatch_count") == 0
+            (untaken if row.get("reason") == "clipboard_transfer_unproved"
+             else arrived if row.get("ack") is True or row.get("keys_sent", 0) > 0 and row.get("dispatch_count") == 0
              else unsent if row.get("dispatch_count") == 0 else unknown).append(
                 f"{index} {kind}")
+            if row.get("native_outcome") in ("answered", "unchanged") and f"{index} {kind}" not in untaken:
+                unproved.append(str(index))
     parts = []
     if arrived:
         parts.append("arrived " + (", ".join(arrived) if len(arrived) < 3 else f"{arrived[0]} to {arrived[-1]}"))
+    if untaken:
+        parts.append("not taken " + ", ".join(untaken))
     for state, steps in (("unknown", unknown), ("not sent", unsent)):
         if steps:  # These end the plan, so the first one stands for the rest.
             parts.append(f"{state} {'from ' if len(steps) > 1 else ''}{steps[0]}")
+    if unproved and not unknown + unsent:
+        parts.append("unproved " + ", ".join(unproved))
     fields = {"inputs": "; ".join(parts) or "none"}
+    if untaken:
+        # The clipboard offers the text until something else is put in, so a busy program can still take it.
+        (index, kind), *_ = map(str.split, untaken)
+        recover = (f"{recover} The program did not take the text of step {index} ({kind}). It stays in the clipboard and "
+                   "can still go in by itself. Paste it again only after a look shows that it is not in.")
+        fields["next_action"] = recover
     if sent := arrived + unknown:
         (first, kind), (last, _) = sent[0].split(), sent[-1].split()
         steps = f"step {first} ({kind})" if len(sent) == 1 else f"steps {first}-{last}"
@@ -954,11 +983,7 @@ class _Operation:
     @cached_property
     def minimal_schema(self):
         names = ("request_id", "dry_run")
-        proposal = deepcopy(self.minimal["properties"])
-        legacy_actions = self.args["properties"]["decision"]["properties"]["action"]["oneOf"]
-        if any(branch["properties"]["kind"].get("const") == "guest_click" for branch in legacy_actions):
-            proposal["action"]["oneOf"].append(_GUEST_CLICK)
-        return self.minimal | {"properties": proposal | {key: self.legacy_schema["properties"][key] for key in names}}
+        return self.minimal | {"properties": self.minimal["properties"] | {key: self.legacy_schema["properties"][key] for key in names}}
 
     @cached_property
     def nested_schema(self):
@@ -1033,16 +1058,34 @@ _PROVISIONED = _operations("ProvisionedRequest")
 _EXTERNAL = _operations("ExternalProvisionedRequest")
 
 
+def _validate_variables(variables, path):
+    for name in variables:
+        # Without a printed form, or with a sign that ends it, a name is none.
+        if not name.isprintable() or not name or "=" in name:
+            raise InvalidRequest(-32602, path, "invalid", "printable names without =")
+        if name in _SESSION_VARIABLES:
+            raise InvalidRequest(-32602, f"{path}/{name}", "invalid",
+                                 f"names other than {', '.join(_SESSION_VARIABLES)}, which the session gives")
+    if len(json.dumps(variables, ensure_ascii=False).encode()) > 65536:
+        raise InvalidRequest(-32602, path, "byte_limit", "at most 65536 UTF-8 bytes as JSON")
+
+
+# The private display and what names its windows. A program that got others would open elsewhere.
+_SESSION_VARIABLES = ("DISPLAY", "XAUTHORITY", "AT_SPI_BUS_ADDRESS")
+
+
 def _validate_arguments(context, args, *, mcp):
     # JSON Schema cannot relate observations, sum UTF-8 bytes or add region extents.
     base = "" if mcp else "/args"
     launch = args.get("launch")
+    if launch and "env" in launch:
+        _validate_variables(launch["env"], base + "/launch/env")
     if launch and launch["kind"] == "program":
         argv = launch["argv"]
         if sum(len(arg.encode()) + 1 for arg in argv) > 8192:
             raise InvalidRequest(-32602, base + "/launch/argv", "byte_limit",
                                  "at most 8192 UTF-8 bytes with terminators")
-        if len(argv) == 2 and Path(argv[0]).name == "gedit" and argv[1].startswith("/"):
+        if len(argv) == 2 and Path(argv[0]).name == "gedit" and argv[1].startswith(("/", "~/")):
             from standpoint.computer_use import _program_filename
 
             if not _program_filename(argv[1].rsplit("/", 1)[-1]):
@@ -1225,9 +1268,6 @@ class OperationRegistry:
             action = decision["action"]
             path = "/action/text" if mcp else "/args/decision/action/text"
             args = dict(args, decision=dict(decision, action=dict(action, text=visual_text(action["text"], path))))
-        if decision and decision["action"]["element_id"] is None and _browser_text(decision["action"]):
-            raise InvalidRequest(-32602, f"{'' if mcp else '/args'}/decision/action/element_id", "invalid",
-                                 f"{_BROWSER_FIELD} for text beyond 1024 printable ASCII characters")
         if "risk_ceiling" in args:
             risk = args["risk_ceiling"]
             args = args | {"risk_ceiling": _RISK_ALIASES.get(risk, risk)}

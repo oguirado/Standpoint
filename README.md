@@ -26,15 +26,17 @@ Installed programs work right away. Web sessions need packaged Google Chrome: St
 
 - **Open** a fresh Chrome, a Chrome that keeps its sign-ins under a name, or any installed program: LibreOffice, GIMP, Inkscape, Blender, a terminal.
 - **See** fields, buttons, lists and links by name, and everything else as a picture.
-- **Act** in one step on a whole form: type into every field, choose from lists, press Save. Type a table into LibreOffice Calc. Press, drag and scroll by name or by position.
+- **Act** in one step on a whole form: type into every field, choose from lists, press Save. Put a table into LibreOffice Calc, or 64 KiB of code into an editor. Press, drag and scroll by name or by position, many steps in one plan.
 - **Know** whether it happened. `SETTLED`: the effect was seen. `UNPROVED`: the input was sent and nothing proved it, and the reply never calls that done.
-- **Work in several places at once**: several sessions in one machine, or several machines.
+- **Go on** after a break: a page or a program opened with a name outlives the connection. [How to](docs/RUNBOOK.md#keep-a-session-across-connections)
+- **Script it**: `standpoint script` drives pages and programs from ordinary Python, for example a page of yours in two sizes after each change. [How to](docs/RUNBOOK.md#drive-it-from-a-script)
+- **Work in several places at once**: several screens in one machine, or several machines. One conversation can lead four screens with one call each time. [How to](docs/BOARD_AGENT.md)
 
 You see each session in a numbered window. **Take control** gives you the mouse and the keyboard at once, also while the AI waits for a page. **Return to AI** gives them back. [Windows and control](docs/RUNBOOK.md#watch-a-session-and-take-control)
 
 ## How well it works
 
-Measured with a small open model on one GPU. The office jobs are ours: forms, tables, calendars and orders over several pages, up to 50 minutes each, graded part by part.
+Measured with a small open model on one GPU, with the version named above each column. The office jobs are ours: forms, tables, calendars and orders over several pages, up to 50 minutes each, graded part by part.
 
 | | 0.0.45 | 0.0.46 | 0.0.47 |
 |---|---|---|---|
@@ -43,11 +45,30 @@ Measured with a small open model on one GPU. The office jobs are ours: forms, ta
 | Minutes for a job | | 34 to 37 | 11 |
 | 95 short web tasks, answers in all | 459, 457 | 413, 416 | 365 |
 
-One small open model did these tasks, on pages and programs that we made ourselves, with a build of the same night: your work will differ. What is still wrong in the office jobs is mostly the model's arithmetic. [What changed](CHANGELOG.md)
+In a code editor and on a Git forge the same small model worked by the screen, 60 jobs with each version, at most 40 answers a job:
 
-## One AI, several machines
+| | 0.0.47 | 0.0.48 |
+|---|---|---|
+| Jobs solved | 48 of 60 | 48 of 60 |
+| Minutes for a job in Visual Studio Code | 16.1 | 13.6 |
+| Minutes for a job on the forge | 12.4 | 8.3 |
+| Plans that sent all their steps | 15 of 91 | 743 of 888 |
 
-An answer of a model takes 15 to 20 seconds, an act on the screen one or two. So one AI can keep several machines busy: in each answer it sends the next step to all of them. Install Standpoint in each machine and give your client one entry for each. [How to](docs/AGENT_INSTALL.md#one-ai-several-machines)
+One small open model did these tasks, on pages and programs that we made ourselves: your work will differ. What is still wrong in the office jobs is mostly the model's arithmetic. [What changed](CHANGELOG.md)
+
+## One AI, several screens
+
+An answer of a model takes 15 to 20 seconds, an act on the screen one or two. So one AI can keep several screens busy: in each answer it sends the next step to all of them. `standpoint mcp --batch` does it with one call. A strong model tested small web pages as a customer:
+
+| | One screen | Four screens |
+|---|---|---|
+| Claude Opus 5.6, pages an hour | 102 | 278 |
+| Faults found, of 36 | 36 | 36 |
+| Tokens | 100 % | 8 % |
+
+More than four brought nothing more, and a small model gained nothing from a second screen. [How to](docs/BOARD_AGENT.md)
+
+The screens can also be in several machines. Install Standpoint in each and give your client one entry for each. [How to](docs/AGENT_INSTALL.md#one-ai-several-machines)
 
 Three office jobs, a strong model, one trial of each, all results right:
 
@@ -67,7 +88,7 @@ The windows of all machines come to your desktop. [`extras/standpoint-board`](ex
 
 ## For those who look inside
 
-Python owns the sessions and the MCP side. Rust sends the input to Chrome, to accessible programs and to X11, and checks the effect. [Map of the code and its evidence](MAP.md) · [Operate it](docs/RUNBOOK.md) · [Install from source or signed files](docs/AGENT_INSTALL.md#build-from-source-or-install-from-verified-assets) · [Why Standpoint](docs/WHY.md) · [Saved VM consoles](docs/RUNBOOK.md#provisioned-vm-console)
+Python owns the sessions and the MCP side. Rust sends the input to Chrome, to accessible programs and to X11, and checks the effect. [Map of the code and its evidence](MAP.md) · [Operate it](docs/RUNBOOK.md) · [Install from source or signed files](docs/AGENT_INSTALL.md#build-from-source-or-install-from-verified-assets) · [Why Standpoint](docs/WHY.md) · [A computer of its own for an agent](docs/AGENT_INSTALL.md#a-computer-of-its-own-for-an-agent)
 
 Private displays come from `STANDPOINT_DISPLAY_RANGE`, two numbers such as `140-159` within `1` to `32767`; the default is `121-32767`.
 

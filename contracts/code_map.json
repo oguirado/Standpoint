@@ -35,7 +35,7 @@
         },
         {
           "start": "browser_click_failure",
-          "summary": "Joins browser diagnostics, verifies editor saves and installed parity, and runs isolation and gate checks.",
+          "summary": "Joins browser diagnostics, verifies editor saves and installed parity, and runs isolation checks.",
           "links": [
             [
               "tools/tool_map.py",
@@ -59,23 +59,12 @@
       "regions": [
         {
           "start": "grounding",
-          "summary": "Decodes native replies and exposes client calls, pending proposals and transport types.",
+          "summary": "Decodes native replies and exposes client calls, frames, pending proposals and held Run calls to Python.",
           "invariant": "The resident peer is pinned before an input-bearing connection is used.",
           "links": [
             [
               "src/ipc.rs",
               "checked_call"
-            ]
-          ]
-        },
-        {
-          "start": "endpoint_frame",
-          "summary": "Bridges endpoint frames, offers, proposal handles and held Run calls to Python.",
-          "invariant": "A Run call retains its native peer and deadline.",
-          "links": [
-            [
-              "src/ipc.rs",
-              "read_run_offer"
             ]
           ]
         },
@@ -334,8 +323,8 @@
           ]
         },
         {
-          "start": "Binding::dispatch_checked::rest_delivery",
-          "summary": "Dispatches pointer and keyboard input and joins device acknowledgements and readback before leaving the grab.",
+          "start": "Binding::dispatch_checked::dispatch",
+          "summary": "Waits for the staged hover and rechecks the Browser document and receiver before dispatch.",
           "links": [
             [
               "src/x11.rs",
@@ -345,7 +334,7 @@
         },
         {
           "start": "Binding::dispatch_checked::aimed",
-          "summary": "Completes input delivery, handles consumed selections and records the acknowledgement before refreshing activation.",
+          "summary": "Completes input delivery, notes whether an offered text was taken and records the acknowledgement before refreshing activation.",
           "links": [
             [
               "src/x11.rs",
@@ -430,19 +419,30 @@
           ]
         },
         {
-          "start": "canvas::execute",
-          "summary": "Runs test-only canvas timing and overlapping hover lanes with per-lane arming and cleanup.",
-          "invariant": "The candidate remains fenced on an uncertain release.",
+          "start": "REST",
+          "summary": "Tells for a plan by picture which windows and keyboard it admits, when the screen rests and what an input changed.",
+          "invariant": "A plan that goes on past a step never calls it proved.",
           "links": [
             [
-              "src/run_executor.rs",
-              "lane_dispatch"
+              "src/run_grounding.rs",
+              "Place"
             ]
           ]
         },
         {
-          "start": "ordered",
-          "summary": "Collects ordered marks and establishes the pre-press hover baseline and caret masks for raster input.",
+          "start": "StagedRasterClick",
+          "summary": "Stages a pointer motion and checks the hover receiver, geometry and paint before the press.",
+          "invariant": "A changed receiver cannot inherit a qualified hover.",
+          "links": [
+            [
+              "src/x11.rs",
+              "HoverQualification"
+            ]
+          ]
+        },
+        {
+          "start": "CaretRegion",
+          "summary": "Masks caret paint and compares changes at the issued raster region.",
           "invariant": "Hover-only paint cannot prove a press.",
           "links": [
             [
@@ -452,8 +452,8 @@
           ]
         },
         {
-          "start": "RasterHistory::published",
-          "summary": "Tracks the previous raster samples and seeks stable, attributable successor regions.",
+          "start": "RasterCandidate",
+          "summary": "Dwells on the changed region until two samples agree and names a stable, attributable successor.",
           "links": [
             [
               "src/frame.rs",
@@ -483,12 +483,12 @@
           ]
         },
         {
-          "start": "Visual::execute_grounded::semantic_receiver",
+          "start": "Visual::execute_checked::semantic_receiver",
           "summary": "Resolves an issued semantic or raster receiver, sends the input and starts post-ACK window and activation joins.",
           "invariant": "A valid delivery acknowledgement does not prove an effect."
         },
         {
-          "start": "Visual::execute_grounded::settle",
+          "start": "Visual::execute_checked::settle",
           "summary": "Polls fresh observations for popup, download, navigation and Program readback effects against the input baseline.",
           "invariant": "An unrelated window or event cannot settle the action.",
           "links": [
@@ -499,7 +499,7 @@
           ]
         },
         {
-          "start": "Visual::execute_grounded::press_proved",
+          "start": "Visual::execute_checked::press_proved",
           "summary": "Combines close Browser paint and control readback and records terminal evidence.",
           "invariant": "Keep delivery and effect evidence separate.",
           "links": [
@@ -566,7 +566,7 @@
           "invariant": "A file replacement invalidates the opened artifact identity."
         },
         {
-          "start": "check_python_for",
+          "start": "check_python",
           "summary": "Qualifies the pinned interpreter, creates the offline environment and verifies the installed wheel RECORD."
         },
         {
@@ -576,7 +576,7 @@
         },
         {
           "start": "main",
-          "summary": "Exercises interpreter, dependency, installed inventory and generation validation."
+          "summary": "Exercises interpreter admission and dependency selection."
         }
       ]
     },
@@ -585,7 +585,7 @@
       "regions": [
         {
           "start": "BAR",
-          "summary": "Defines display controls, viewer configuration and endpoint startup, and validates frame geometry and paint.",
+          "summary": "Defines display controls, viewer configuration and startup, and validates frame geometry and paint.",
           "links": [
             [
               "src/frame.rs",
@@ -605,22 +605,12 @@
         },
         {
           "start": "answered",
-          "summary": "Joins dispatched input acknowledgement, refreshes the live picture and manages viewer custody on reconnect.",
+          "summary": "Joins dispatched input acknowledgement, refreshes the live picture and runs the viewer and its persistent custody keeper.",
           "invariant": "Input must use the picture shown to the viewer.",
           "links": [
             [
               "src/ipc.rs",
-              "endpoint_dispatch"
-            ]
-          ]
-        },
-        {
-          "start": "EndpointForm",
-          "summary": "Collects endpoint configuration and runs the viewer and its persistent custody keeper.",
-          "links": [
-            [
-              "src/ipc.rs",
-              "endpoint_call"
+              "settle_lease"
             ]
           ]
         }
@@ -928,16 +918,6 @@
           ]
         },
         {
-          "start": "SerialChild",
-          "summary": "Starts managed subprocesses, pins group leaders and waits for process exit and cleanup evidence.",
-          "links": [
-            [
-              "src/x11.rs",
-              "witness"
-            ]
-          ]
-        },
-        {
           "start": "GroupTermGrace",
           "summary": "Tracks group and escapee identity, bounded termination, display reservations and survivor evidence.",
           "links": [
@@ -969,6 +949,17 @@
           ]
         },
         {
+          "start": "Surroundings",
+          "summary": "Holds the folder, home, variables and rights that an operator names and lays them over a session's environment. Starts the first process of a Program.",
+          "invariant": "No receipt or log repeats a value of env.",
+          "links": [
+            [
+              "standpoint/coordinator.py",
+              "surroundings"
+            ]
+          ]
+        },
+        {
           "start": "program_env",
           "summary": "Constructs Program process environments, tracks adoptees and qualifies display and input readiness.",
           "links": [
@@ -980,7 +971,7 @@
         },
         {
           "start": "Owned",
-          "summary": "Carries ownership of the display, profile and groups, and launches new or persistent Browsers.",
+          "summary": "Carries ownership of the display, profile and groups, puts the environment of a Program together and launches new or persistent Browsers.",
           "invariant": "Custody remains with the owning object until cleanup is proved.",
           "links": [
             [
@@ -1022,32 +1013,12 @@
           ]
         },
         {
-          "start": "work_at",
-          "summary": "Tests startup deadlines, private paths, bus rollback and occupied private display probes.",
+          "start": "display_unused",
+          "summary": "Supplies private display fixtures and startup hooks for the Lab.",
           "links": [
             [
               "src/authority.rs",
               "with_open_budget"
-            ]
-          ]
-        },
-        {
-          "start": "mu18_pinned_open_excludes_foreign_primaries",
-          "summary": "Tests Program launch enrollment, failure recovery and private subprocess handling.",
-          "links": [
-            [
-              "src/x11.rs",
-              "client_pid"
-            ]
-          ]
-        },
-        {
-          "start": "lerr1_stderr_redacts_compound_token_values",
-          "summary": "Tests launch diagnostic redaction, Browser close deadlines and unproved cleanup.",
-          "links": [
-            [
-              "src/profile.rs",
-              "browser_identity"
             ]
           ]
         }
@@ -1057,7 +1028,7 @@
       "purpose": "Validates captured RGB extents and supplies frame geometry and digest helpers."
     },
     "src/ipc.rs": {
-      "purpose": "Implements authenticated native client exchanges and the resident command, Run and endpoint loops.",
+      "purpose": "Implements authenticated native client exchanges and the resident command and Run loops.",
       "regions": [
         {
           "start": "HEADER",
@@ -1071,7 +1042,7 @@
         },
         {
           "start": "checked_call",
-          "summary": "Authenticates the resident reply and routes endpoint, view, action and descriptor exchanges.",
+          "summary": "Authenticates the resident reply and routes view, action and descriptor exchanges.",
           "invariant": "A peer change invalidates the response.",
           "links": [
             [
@@ -1092,7 +1063,7 @@
         },
         {
           "start": "read_run_offer",
-          "summary": "Reads the pinned offer, serves native Run commands and admits serial Runs.",
+          "summary": "Reads the pinned offer, serves native Run commands and checks the terminal seal.",
           "invariant": "The offer derives from the exact policy and executable identity.",
           "links": [
             [
@@ -1102,19 +1073,13 @@
           ]
         },
         {
-          "start": "serial_read_step",
-          "summary": "Reads and records serial step evidence, reserves prepared sessions and handles endpoint identity.",
+          "start": "Flights",
+          "summary": "Tracks pending opens and live bindings. A kept resident pins the controller by pidfd and excludes late work before another connection can claim it.",
           "links": [
             [
-              "src/run_reactor.rs",
-              "RunClock"
-            ]
-          ]
-        },
-        {
-          "start": "close_epoch",
-          "summary": "Closes sessions and routes endpoint proposals, pinned rejoin and authenticated open and request replies.",
-          "links": [
+              "src/environment.rs",
+              "KeptScreen"
+            ],
             [
               "src/authority.rs",
               "timed"
@@ -1231,16 +1196,6 @@
               "effective_dependencies"
             ]
           ]
-        },
-        {
-          "start": "chrome_wrapper_refuses_a_substitute_with_the_same_exec_line",
-          "summary": "Exercises executable substitution, orphan profiles, permissions and profile recovery.",
-          "links": [
-            [
-              "src/cdp.rs",
-              "ProfilePort::pipe"
-            ]
-          ]
         }
       ]
     },
@@ -1296,23 +1251,9 @@
           ]
         },
         {
-          "start": "admit",
-          "summary": "Qualifies test-only overlaps, handoffs and step windows and schedules main-lane work.",
-          "links": [
-            [
-              "src/run_protocol.rs",
-              "admit"
-            ]
-          ]
-        },
-        {
-          "start": "lane_dispatch",
-          "summary": "Dispatches staged lane steps and reports attributed success, loss or refusal to the journal."
-        },
-        {
-          "start": "seal_written",
-          "summary": "Seals an admitted terminal and publishes the successor, and runs serial and verification lanes.",
-          "invariant": "Publication requires a live reservation.",
+          "start": "visual_proposal",
+          "summary": "Builds a proposal from the current visual grant and grounds the step's action.",
+          "invariant": "The proposal names the frame and region issued for the step.",
           "links": [
             [
               "src/run_journal.rs",
@@ -1332,8 +1273,8 @@
           ]
         },
         {
-          "start": "enter",
-          "summary": "Holds pre-send probe and rest evidence and evaluates page and visible-region assertions.",
+          "start": "sample",
+          "summary": "Reads qualified samples and evaluates page and visible-region assertions.",
           "links": [
             [
               "src/x11.rs",
@@ -1363,7 +1304,7 @@
         },
         {
           "start": "ControlProbe",
-          "summary": "Defines probe contracts and test-only reviewed standing triggers, limits and revocation tests.",
+          "summary": "Joins the Program control's pre-input watermark with independently verified state.",
           "links": [
             [
               "src/frame.rs",
@@ -1408,8 +1349,18 @@
           ]
         },
         {
-          "start": "reground",
-          "summary": "Dispatches raster and overlapped actions and transitions from frame to semantic AX evidence."
+          "start": "Place",
+          "summary": "Finds a step by picture on the present screen, sends it as a proposal and takes the picture that the next step starts from.",
+          "links": [
+            [
+              "src/authority.rs",
+              "PlanStep"
+            ]
+          ]
+        },
+        {
+          "start": "AxEdge",
+          "summary": "Projects semantic relations and checks the identities of editable and focused Browser controls."
         },
         {
           "start": "current_rows",
@@ -1493,7 +1444,7 @@
           "links": [
             [
               "src/ipc.rs",
-              "serial_clock"
+              "run_budget"
             ]
           ]
         },
@@ -1501,30 +1452,6 @@
           "start": "Transport",
           "summary": "Prepares input and checks request topology, credit and deadlines before the first byte.",
           "invariant": "An expired or displaced reservation sends nothing."
-        }
-      ]
-    },
-    "src/run_serial.rs": {
-      "purpose": "Runs scoped serial operations against prepared guests and joins input to nonce-bound proof.",
-      "regions": [
-        {
-          "start": "IDENTITY",
-          "summary": "Defines guest and console policy, prepared serial identity and bounded commands."
-        },
-        {
-          "start": "ConsoleState",
-          "summary": "Parses and bounds console output and joins nonce, input and retained guest evidence.",
-          "links": [
-            [
-              "src/ipc.rs",
-              "serial_read_step"
-            ]
-          ]
-        },
-        {
-          "start": "wake",
-          "summary": "Wakes or drains serial operations and confirms guest poweroff and recovery.",
-          "invariant": "A proof from a different serial nonce cannot settle the action."
         }
       ]
     },
@@ -1566,52 +1493,6 @@
         }
       ]
     },
-    "src/vm.rs": {
-      "purpose": "Binds prepared native VM registries and viewers to guest identity and effect readback.",
-      "regions": [
-        {
-          "start": "run_serial",
-          "summary": "Defines VM registration and backend identity and validates the VM viewer protocol.",
-          "links": [
-            [
-              "src/ipc.rs",
-              "endpoint"
-            ]
-          ]
-        },
-        {
-          "start": "Viewer::prepare",
-          "summary": "Checks the guest viewer connection, dispatches acknowledged input and inspects endpoints.",
-          "links": [
-            [
-              "src/ipc.rs",
-              "connect_local"
-            ]
-          ]
-        },
-        {
-          "start": "Store",
-          "summary": "Reads, publishes and retires protected native endpoint registrations and their leases.",
-          "links": [
-            [
-              "src/ipc.rs",
-              "result_room"
-            ]
-          ]
-        },
-        {
-          "start": "endpoint::ViewerRuntime::read",
-          "summary": "Pins the viewer runtime and prepared launcher, and opens and tears down its process.",
-          "invariant": "An unproved runtime cannot provide guest effect evidence.",
-          "links": [
-            [
-              "src/x11.rs",
-              "cookie"
-            ]
-          ]
-        }
-      ]
-    },
     "src/x11.rs": {
       "purpose": "Captures X11 windows and delivers display input with geometry, receiver and acknowledgement checks.",
       "regions": [
@@ -1626,7 +1507,7 @@
           ]
         },
         {
-          "start": "window_atom",
+          "start": "window_type_normal",
           "summary": "Classifies windows, origin and ownership and inspects drawable and pointer geometry.",
           "links": [
             [
@@ -1646,16 +1527,8 @@
           ]
         },
         {
-          "start": "canvas",
-          "summary": "Implements test-only raw X11 canvas motion and staged acknowledgement fixtures."
-        },
-        {
-          "start": "canvas::Canvas::press",
-          "summary": "Runs canvas press and release measurements and begins the resting-pointer protocol."
-        },
-        {
-          "start": "rest::Rest::seal",
-          "summary": "Seals resting-pointer evidence and defines guarded keyboard, pointer, move and drag delivery.",
+          "start": "live_identity",
+          "summary": "Checks live window, process and hit identity and defines guarded keyboard, pointer, move and drag delivery.",
           "links": [
             [
               "src/authority.rs",
@@ -1675,8 +1548,8 @@
           ]
         },
         {
-          "start": "Selection::check",
-          "summary": "Checks selection ownership and bounded transfer, then defines XTEST reply and event evidence.",
+          "start": "Offer::check",
+          "summary": "Offers a text in the private clipboard, answers every request and gives back what it held, then defines XTEST reply and event evidence.",
           "links": [
             [
               "src/authority.rs",
@@ -1685,8 +1558,8 @@
           ]
         },
         {
-          "start": "InputRecord",
-          "summary": "Records X11 delivery and acknowledgement, and prepares Browser surface and popup witnesses."
+          "start": "sibling_reply",
+          "summary": "Classifies sibling replies and checks ownership and coverage of window pixels."
         },
         {
           "start": "browser_surface",
@@ -1707,6 +1580,32 @@
     "standpoint/__main__.py": {
       "purpose": "Routes Python module execution into the CLI."
     },
+    "standpoint/batch.py": {
+      "purpose": "Moves several screens with one MCP call when the server starts with --batch.",
+      "regions": [
+        {
+          "start": "compact",
+          "summary": "Defines the tool, shortens a reply and makes the ordinary call behind one act of a screen.",
+          "links": [
+            [
+              "standpoint/mcp.py",
+              "_tool_reply"
+            ]
+          ]
+        },
+        {
+          "start": "clicks",
+          "summary": "Follows a path of button names or opens a tab, checks the rows of a call and runs them side by side.",
+          "invariant": "A stale, double or malformed row refuses the whole call before anything is sent.",
+          "links": [
+            [
+              "standpoint/coordinator.py",
+              "dispatch_mcp_call"
+            ]
+          ]
+        }
+      ]
+    },
     "standpoint/cli.py": {
       "purpose": "Runs the public Standpoint commands and allocates native sessions, transports and viewers.",
       "regions": [
@@ -1722,7 +1621,7 @@
         },
         {
           "start": "_Cancellation.check",
-          "summary": "Tracks cancellation and process exit and prepares resident, endpoint and display setup.",
+          "summary": "Tracks cancellation and process exit and prepares resident and display setup.",
           "links": [
             [
               "standpoint/session.py",
@@ -1752,7 +1651,7 @@
         },
         {
           "start": "RunRetired",
-          "summary": "Runs attached work and defines display surfaces and private control and endpoint transports.",
+          "summary": "Runs attached work and defines display surfaces and private control transports.",
           "links": [
             [
               "standpoint/outcome.py",
@@ -1763,7 +1662,7 @@
         {
           "start": "_check_transport_owner",
           "summary": "Checks the resident journal and socket ownership and recovers stale transport state.",
-          "invariant": "A live or uncertain claimant keeps the endpoint.",
+          "invariant": "A live or uncertain claimant keeps the transport.",
           "links": [
             [
               "standpoint/control.py",
@@ -1772,8 +1671,18 @@
           ]
         },
         {
-          "start": "_PreparedVmAllocation",
-          "summary": "Allocates prepared VM, Browser and Program actors and serves the public CLI and MCP lifecycle.",
+          "start": "_DynamicAllocation",
+          "summary": "Owns the display and resident. Reattaches by name after verifying the same user, socket, resident, run directory and session.",
+          "links": [
+            [
+              "src/ipc.rs",
+              "Kept"
+            ]
+          ]
+        },
+        {
+          "start": "_ReceiverGrant",
+          "summary": "Allocates the operator-linked receiver and serves the public CLI and MCP lifecycle.",
           "links": [
             [
               "standpoint/program.py",
@@ -1938,7 +1847,7 @@
         },
         {
           "start": "_program_clipboard_settlement",
-          "summary": "Checks clipboard effects and session opens and captures a matching fresh observation or successor.",
+          "summary": "Checks clipboard effects and session opens. Issues a fresh lease and observation when a new connection resumes a kept session.",
           "links": [
             [
               "standpoint/effects.py",
@@ -1969,7 +1878,7 @@
         },
         {
           "start": "_rejoin_lease_admits",
-          "summary": "Recovers proposal delivery and closes session actors, and handles retained receiver and serial VM verification.",
+          "summary": "Recovers proposal delivery and closes session actors, and handles retained receiver verification.",
           "links": [
             [
               "standpoint/effects.py",
@@ -1999,7 +1908,7 @@
           ]
         },
         {
-          "start": "_serial_route",
+          "start": "_project_run_routes",
           "summary": "Projects Run routes, discovery and capabilities and tracks and revalidates in-flight actor requests.",
           "links": [
             [
@@ -2029,7 +1938,7 @@
       "purpose": "Defines the typed handoff for a planner decision and its provenance."
     },
     "standpoint/discovery.py": {
-      "purpose": "Projects installed Programs, Browser profiles and prepared VM launch inventory with scoped pagination."
+      "purpose": "Projects installed Programs and Browser profiles with scoped pagination."
     },
     "standpoint/effects.py": {
       "purpose": "Projects native acknowledgement and independently verified input effects into control replies."
@@ -2121,32 +2030,6 @@
     "standpoint/planner_adapter.py": {
       "purpose": "Loads planner adapters and validates their configuration and decision boundaries."
     },
-    "standpoint/prepared_vm.py": {
-      "purpose": "Validates prepared VM registrations and manages reserved serial execution and cleanup.",
-      "regions": [
-        {
-          "start": "serial_action_allowed",
-          "summary": "Qualifies VM registrations and pin, accelerator, asset and launcher evidence.",
-          "links": [
-            [
-              "standpoint/session.py",
-              "identifier"
-            ]
-          ]
-        },
-        {
-          "start": "_interpret",
-          "summary": "Parses bounded serial traffic and manages the prepared VM registry and its session reservation.",
-          "invariant": "A foreign guest, caller or socket invalidates the reservation.",
-          "links": [
-            [
-              "standpoint/session.py",
-              "digest"
-            ]
-          ]
-        }
-      ]
-    },
     "standpoint/program.py": {
       "purpose": "Adapts native owned Program sessions, semantic targets, edits and readback to control.",
       "regions": [
@@ -2201,6 +2084,42 @@
     },
     "standpoint/runtime_identity.py": {
       "purpose": "Qualifies the installed wheel and its native runtime, ABI and revision identity."
+    },
+    "standpoint/script.py": {
+      "purpose": "Runs Python scripts that drive sessions over MCP by the names of their controls.",
+      "regions": [
+        {
+          "start": "Refused",
+          "summary": "Starts a server for each session, reads its answers and turns refusals into one sentence.",
+          "links": [
+            [
+              "standpoint/mcp.py",
+              "serve"
+            ]
+          ]
+        },
+        {
+          "start": "Session._send",
+          "summary": "Sends each act once, keeps its receipt and log line and finds controls by name or place.",
+          "invariant": "Only an input that was proved unsent is sent again.",
+          "links": [
+            [
+              "standpoint/coordinator.py",
+              "_dispatch_run"
+            ]
+          ]
+        },
+        {
+          "start": "_open",
+          "summary": "Opens, lists and joins sessions, runs the script and closes what it opened.",
+          "links": [
+            [
+              "standpoint/cli.py",
+              "main"
+            ]
+          ]
+        }
+      ]
     },
     "standpoint/session.py": {
       "purpose": "Allocates native display, workspace, transport and session resources with private ownership."

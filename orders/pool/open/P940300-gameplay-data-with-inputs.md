@@ -1,6 +1,6 @@
 ---
 id: "P940300"
-agent: any
+agent: geminitask
 created: "2026-12-25T14:16:42Z"
 type: research
 kind_of_delivery: doc

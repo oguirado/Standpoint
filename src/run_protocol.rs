@@ -15,10 +15,12 @@ use std::{collections::BTreeMap, fmt};
 #[path = "run_skills.rs"]
 pub mod skills;
 
-pub const MAX_REQUEST_BYTES: usize = 8192;
+// MCP counts written steps. Native ordinals also include generated field focus.
+pub const PUBLIC_STEPS: usize = 64;
+pub const MAX_STEPS: usize = PUBLIC_STEPS * 2;
+pub const MAX_REQUEST_BYTES: usize = MAX_STEPS * 512;
 pub const MAX_RECEIPT_BYTES: usize = 1024;
-pub const MAX_REPLY_BYTES: usize = 32768;
-pub const MAX_STEPS: usize = 16;
+pub const MAX_REPLY_BYTES: usize = MAX_STEPS * MAX_RECEIPT_BYTES + 1024;
 // Admission includes target setup and the scaled Run completion reserves.
 pub(crate) const DOCUMENT_CLICK_MIN_MS: u32 = 5000;
 pub(crate) const MAX_STEP_MS: u32 = 15_000;
@@ -435,12 +437,16 @@ pub enum Action {
     RightClick {},
     Type {
         text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace: bool,
     },
     Key {
         keysym: String,
     },
     Scroll {
+        #[serde(default)]
         dx: i16,
+        #[serde(default)]
         dy: i16,
     },
     /// It starts at the target.
@@ -730,9 +736,14 @@ impl Step {
         // Omitted and explicit defaults must yield the same plan digest.
         self.independent = self.independent.filter(|flag| *flag);
         match &self.action {
-            Action::Type { text } => {
+            Action::Type { text, .. } => {
                 require(text.len() <= 1024, "text_too_large")?;
-                require(valid_text(text, true), "invalid_text")
+                require(
+                    valid_text(text, true)
+                        || matches!(self.expect, Some(Expect::Region { .. }))
+                            && crate::action::valid_visual_text(text),
+                    "invalid_text",
+                )
             }
             Action::Key { keysym } => crate::action::chord(keysym).map(drop),
             Action::Scroll { dx, dy } => {
@@ -821,6 +832,10 @@ impl Step {
             let path = format!("/steps/{index}/{field}/kind");
             Fault::wire("unsupported_expectation", &path, kinds)
         };
+        require(
+            !matches!(self.action, Action::Type { replace: true, .. }) || route == Route::Cdp,
+            "unsupported_target",
+        )?;
         let proofs = match (route, &self.action) {
             (
                 Route::Visual,
@@ -952,14 +967,6 @@ pub struct Plan {
     pub steps: Vec<Step>,
 }
 
-impl Plan {
-    pub(crate) fn long_page_wait(&self) -> bool {
-        self.steps
-            .last()
-            .is_some_and(|step| step.page_wait() && step.timeout_ms > MAX_STEP_MS)
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -994,6 +1001,25 @@ impl Request {
         {
             fields.remove("return");
         }
+        if let Some(steps) = shape.get_mut("steps").and_then(Value::as_array_mut) {
+            for action in steps
+                .iter_mut()
+                .filter_map(|step| step.get_mut("action").and_then(Value::as_object_mut))
+            {
+                match action.get("kind").and_then(Value::as_str) {
+                    Some("type")
+                        if action.get("replace").and_then(Value::as_bool) == Some(false) =>
+                    {
+                        action.remove("replace");
+                    }
+                    Some("scroll") => {
+                        action.entry("dx").or_insert(0.into());
+                        action.entry("dy").or_insert(0.into());
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut request: Self = closed(bytes, shape)?;
         match &mut request {
             Self::Execute(plan) => {
@@ -1008,12 +1034,10 @@ impl Request {
                 }
                 require(!plan.context.is_empty(), "invalid_context")?;
                 require(!plan.evidence_policy.is_empty(), "invalid_policy")?;
-                let limit = if plan.long_page_wait() {
-                    MAX_LONG_RUN_MS
-                } else {
-                    crate::budget::MAX_TIMEOUT_MS
-                };
-                require((1..=limit).contains(&plan.timeout_ms), "invalid_timeout")?;
+                require(
+                    (1..=MAX_LONG_RUN_MS).contains(&plan.timeout_ms),
+                    "invalid_timeout",
+                )?;
                 require(
                     (1..=MAX_STEPS).contains(&plan.steps.len()),
                     "invalid_step_count",
@@ -1260,6 +1284,14 @@ pub struct Receipt {
     pub evidence_policy: String,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub matched: Option<WaitEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup_closed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 impl Receipt {
@@ -1296,7 +1328,22 @@ impl Receipt {
                     .evidence_digest
                     .as_deref()
                     .is_none_or(|d| digest_form(d, 64))
-                && !self.evidence_policy.is_empty(),
+                && !self.evidence_policy.is_empty()
+                && self
+                    .chosen
+                    .as_ref()
+                    .is_none_or(|s| s.chars().count() <= 120)
+                && self.options.as_ref().is_none_or(|rows| {
+                    rows.len() <= 10 && rows.iter().all(|s| s.chars().count() <= 120)
+                })
+                && self
+                    .value
+                    .as_ref()
+                    .is_none_or(|value| value.chars().count() <= 80)
+                && matches!(
+                    self.popup_closed.as_deref(),
+                    None | Some("select" | "suggestion")
+                ),
             "invalid_receipt",
         )?;
         use StepStatus::*;

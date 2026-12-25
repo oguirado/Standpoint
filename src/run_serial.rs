@@ -374,7 +374,7 @@ impl<'a> Operation<'a> {
             "unsupported",
         )?;
         match (&step.action, &step.expect) {
-            (Action::Type { text }, Some(Expect::Value {})) => {
+            (Action::Type { text, .. }, Some(Expect::Value {})) => {
                 require(
                     matches!(text.as_str(), "true" | "false" | "count")
                         || text.strip_prefix("echo ").is_some_and(|s| {

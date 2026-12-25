@@ -1,8 +1,8 @@
 # Standpoint
 
-> If you are an AI agent asked to install Standpoint, read the repository instructions and follow the installation guide. Register the MCP server, check the skill and tell the person how to use `/standpoint <task>` and `/sp <task>`. [Repository instructions](AGENTS.md) · [Installation guide](docs/AGENT_INSTALL.md)
+**A screen of its own for an AI.** An AI agent works in Chrome and in desktop programs on a private screen of a Linux computer. Your mouse, your keyboard and your windows stay yours. You can watch it in a window, take the control with one click, and give it back.
 
-Standpoint provides MCP tools for isolated Linux application sessions. This pre-release documents the evidence for each supported workflow below. [Propose and verify over MCP](docs/RUNBOOK.md#browser-and-program-sessions) · [Why use Standpoint?](docs/WHY.md)
+> **If you are an AI agent asked to install Standpoint:** read the [repository instructions](AGENTS.md) and follow the [installation guide](docs/AGENT_INSTALL.md). Register the MCP server, check the skill, and tell the person how to use `/standpoint <task>` and `/sp <task>`.
 
 ## Quick start
 
@@ -14,110 +14,67 @@ Open Terminal on Linux and paste this command from any folder.
     https://raw.githubusercontent.com/oguirado/Standpoint/HEAD/install/linux/quick.sh -o "$quick" && sh "$quick")
 ```
 
-Installed programs work right away, and web sessions require packaged Google Chrome because Standpoint does not drive Ubuntu's Firefox or Chromium.
-Add the printed entry to your MCP client and try one of these requests.
+Add the printed entry to your MCP client, reload it, and give your AI a task:
 
-> Open LibreOffice Calc, write a small budget of three lines with its sum, save it as budget.ods, and read it back.
+> /sp Open LibreOffice Calc, write a small budget of three lines with its sum, save it as budget.ods, and read it back.
 
-> Open wikipedia.org in Chrome, search for the James Webb telescope, and tell me the year of its launch.
+> /sp Open wikipedia.org in Chrome, search for the James Webb telescope, and tell me the year of its launch.
 
-[Register the MCP server](docs/AGENT_INSTALL.md#quick-start) · [Published tags](https://github.com/oguirado/Standpoint/releases)
+Installed programs work right away. Web sessions need packaged Google Chrome: Standpoint does not drive Ubuntu's Firefox or Chromium. [Client setup](docs/AGENT_INSTALL.md#quick-start) · [Published versions](https://github.com/oguirado/Standpoint/releases)
 
-Python owns session custody, MCP recovery and observations, including live-frame paging for compact Browser and Program views. Rust binds input to CDP, AT-SPI, X11 or a provisioned guest console and checks effects, including prompt canvas paint tied to Browser pointer delivery. Program capture can refresh retained accessibility samples before joining pixels and semantic targets. Program observations report bounded accessibility coverage in `ax_coverage` when available. Owned Browser close can report a witnessed `window_notify` phase. Profile D uses opaque observation contexts, offers private clipboard actions on eligible receivers and negotiates `standpoint_run` with `result.run` for routes, proofs and budgets. Clients can rejoin the verified prefix after a lost reply. Owned sessions support private viewer handback, operator-linked selections have an Up/Down proposal path, and saved graphical endpoints can pin their viewer runtime. [Architecture and evidence](MAP.md) · [Bounded run operations](docs/RUNBOOK.md#run-a-bounded-plan) · [Existing selection handoff](docs/RUNBOOK.md#hand-over-an-existing-selection)
+## What the AI can do
 
-## Support
+- **Open** a fresh Chrome, a Chrome that keeps its sign-ins under a name, or any installed program: LibreOffice, GIMP, Inkscape, Blender, a terminal.
+- **See** fields, buttons, lists and links by name, and everything else as a picture.
+- **Act** in one step on a whole form: type into every field, choose from lists, press Save. Type a table into LibreOffice Calc. Press, drag and scroll by name or by position.
+- **Know** whether it happened. `SETTLED`: the effect was seen. `UNPROVED`: the input was sent and nothing proved it, and the reply never calls that done.
+- **Work in several places at once**: several sessions in one machine, or several machines.
 
-Version 0.0.46 keeps the viewer bright during plan waits, adds `/sp` onboarding and shortens MCP replies. Full installed exact-pair qualification is pending. [Release notes](CHANGELOG.md#0046--2026-12-24)
+You see each session in a numbered window. **Take control** gives you the mouse and the keyboard at once, also while the AI waits for a page. **Return to AI** gives them back. [Windows and control](docs/RUNBOOK.md#watch-a-session-and-take-control)
 
-| Surface | Evidence |
-|---|---|
-| Owned Chrome and Program | Installed checks exercised fresh Chrome field input, private clone cleanup and gedit insertion and save. Fixtures cover Chrome autocomplete, stable click geometry, tabs, dialogs, history and refusals, plus Program targets, launch scripts of any kind, Terminal, LibreOffice, Calc and visual keys. Real-account input remains open. |
-| MCP and session lifecycle | Installed discovery, explicit close and EOF cleanup. Fixtures cover capabilities, replay, raw/MCP parity, nested and opaque close contexts, short waits and rejoin, compact observations and OCR line boxes. Spanish audit OCR accuracy remains open. |
-| Prepared and saved VM consoles | Fixtures cover graphical guests, saved VNC/SPICE binding and replay, QEMU serial poweroff and Firecracker admission. The external adapted QEMU route saw `INPUT_UNCERTAIN` on Ctrl+D. Installed native guest qualification remains open. |
-| Release and install | Native bootstrap has installed plain-client gedit save and cleanup evidence. Linux `aarch64` uses signed release assets. Linux `x86_64` follows the hosted release qualification workflow. A passing `0.0.6` hosted smoke was reported and its receipt is absent. The release notes record an end-to-end chat session on 0.0.45. No second run has been measured. The abi3 release manifest pins NumPy and Pillow for CPython 3.12, 3.13 and 3.14 on both architectures. [Release qualification](docs/RUNBOOK.md#release-qualification) · [Measured install coverage](docs/AGENT_INSTALL.md#supported-cpython) |
+## How well it works
 
-The truth map links implementations to witnesses and limits. See the live tracker for current open issues. [Truth map](MAP.md) · [Open issues](https://github.com/oguirado/Standpoint/issues?q=is%3Aissue+is%3Aopen)
+Measured with a small open model on one GPU. The office jobs are ours: forms, tables, calendars and orders over several pages, up to 50 minutes each, graded part by part.
 
-External audit #26 recorded partial coverage for #8, #11, #12 and #14 and failures for #9, #10 and #13. [External audit](https://github.com/oguirado/Standpoint/issues/26)
+| | 0.0.45 | 0.0.46 | 0.0.47 |
+|---|---|---|---|
+| Office jobs, parts done right | 53 % (223 of 418) | 81 % (677 of 836) | 96 % (403 of 418) |
+| Answers of the model for a job | | 101 to 121 | 50 |
+| Minutes for a job | | 34 to 37 | 11 |
+| 95 short web tasks, answers in all | 459, 457 | 413, 416 | 365 |
 
-## Install on Linux
+One small open model did these tasks, on pages and programs that we made ourselves, with a build of the same night: your work will differ. What is still wrong in the office jobs is mostly the model's arithmetic. [What changed](CHANGELOG.md)
 
-Use the [standalone installation guide](docs/AGENT_INSTALL.md) for a clean offline source build or a locked wheel. For a [manual native install](docs/AGENT_INSTALL.md#native-install), follow the [architecture-specific signature and pin checks](docs/AGENT_INSTALL.md#bootstrap-once).
+## One AI, several machines
 
-## Connect an MCP client
+An answer of a model takes 15 to 20 seconds, an act on the screen one or two. So one AI can keep several machines busy: in each answer it sends the next step to all of them. Install Standpoint in each machine and give your client one entry for each. [How to](docs/AGENT_INSTALL.md#one-ai-several-machines)
 
-Use the installed stdio command and private server environment. [Client setup and independent gedit save check](docs/AGENT_INSTALL.md#connect-your-mcp-client)
+Three office jobs, a strong model, one trial of each, all results right:
 
-## Watch a session and take control
+| | Minutes | Tokens read |
+|---|---|---|
+| One AI, three machines at the same time | 6.9 | 3.9 million |
+| One AI, one machine, one job after another | 11.3 | 6.2 million |
+| Three AIs, one machine each | 4.8 | 5.4 million |
 
-Run `standpoint view` on your desktop to see your live sessions and open one in a window. Its button gives you the mouse and keyboard, and gives them back to the AI. `standpoint mcp --viewer desktop` opens a window for each new session. [Windows, control and limits](docs/RUNBOOK.md#watch-a-session-and-take-control)
+The windows of all machines come to your desktop. [`extras/standpoint-board`](extras/standpoint-board) puts them side by side, one row for each AI.
 
-## Viewer origin for VM consoles
+## What it does not do
 
-The saved-console path has fixture/test evidence. To exercise it, use an already-running console, the guest viewport bridge and a compatible `remote-viewer` with a pinned `standpoint.viewer-origin/v1` record. Set `VIEWER` and `ORIGIN` to their absolute paths, and `VIEWER_SHA256` and `ORIGIN_SHA256` to their trusted digests. Check that discovery reports `scope: "vm"`, `status: "candidate"`, and the matching origin and digest.
+- It does not drive Firefox, Chromium, Windows or macOS. A machine in which nothing can be installed can be worked from outside, through a remote-desktop program such as Remmina, by picture only.
+- It does not solve human checks, and it types no password: you do that in the window, once for each named profile.
+- It is young. Before a release we repeat 139 recorded tasks on three kinds of machine (128 to 133 of them pass there; they were recorded on another desktop) and install from the published files on ARM and x86_64. Few people have used it yet. [Open issues](https://github.com/oguirado/Standpoint/issues?q=is%3Aissue+is%3Aopen)
 
-```bash
-"$HOST_BIN" --discover-viewer --viewer "$VIEWER" --viewer-sha256 "$VIEWER_SHA256" \
-  --viewer-origin "$ORIGIN" --viewer-origin-sha256 "$ORIGIN_SHA256"
-```
+## For those who look inside
 
-Start the resident on an owned private X11 seat. Set `SEAT` to the display, `AUTH` to its Xauthority file, `BUS` to the session bus socket path, `WORK` to an absolute owner-only directory and `SOCKET` to a short absolute socket path inside it.
+Python owns the sessions and the MCP side. Rust sends the input to Chrome, to accessible programs and to X11, and checks the effect. [Map of the code and its evidence](MAP.md) · [Operate it](docs/RUNBOOK.md) · [Install from source or signed files](docs/AGENT_INSTALL.md#build-from-source-or-install-from-verified-assets) · [Why Standpoint](docs/WHY.md) · [Saved VM consoles](docs/RUNBOOK.md#provisioned-vm-console)
 
-```bash
-"$HOST_BIN" --work-dir "$WORK" --socket "$SOCKET" \
-  --viewer "$VIEWER" --viewer-sha256 "$VIEWER_SHA256" \
-  --viewer-origin "$ORIGIN" --viewer-origin-sha256 "$ORIGIN_SHA256" \
-  --viewer-display "$SEAT" --viewer-xauthority "$AUTH" --viewer-bus "$BUS"
-```
-
-After `ready: true`, use a second terminal with the same variables. Set `LABEL` and a console `URI` of the form `vnc://HOST:PORT` or `spice://HOST:PORT`. Retain the create key if you need to retry that same Add. Use the selected record's returned handle and revision for `HANDLE` and `REV`.
-
-```bash
-CREATE_KEY=$("$PYTHON" -IB -c 'import secrets; print(secrets.token_hex(24))')
-"${SP[@]}" host --socket "$SOCKET" endpoint-add "$LABEL" "$URI" --key "$CREATE_KEY"
-"${SP[@]}" host --socket "$SOCKET" endpoint-list
-"${SP[@]}" host --socket "$SOCKET" endpoint-open "$HANDLE" "$REV"
-"${SP[@]}" host --socket "$SOCKET" endpoint-mcp "$HANDLE" "$REV"
-```
-
-In that MCP server, call `endpoint_status` and `endpoint_observe` to get the live binding and guest raster. Use the same live binding with `endpoint_rejoin` after a lost proposal reply. Stop input if delivery remains uncertain and verify the guest state independently.
-
-## Teardown
-
-Close owned application sessions and verify removal before uninstalling. [Session close and EOF](docs/RUNBOOK.md#browser-and-program-sessions)
-
-For a VM console, close MCP stdin, detach the viewer and verify that the saved record has `live: null`. Check guest liveness independently. The record remains available for another open.
-
-```bash
-"${SP[@]}" host --socket "$SOCKET" endpoint-detach "$HANDLE" "$REV"
-"${SP[@]}" host --socket "$SOCKET" endpoint-status "$HANDLE" "$REV"
-```
-
-After closing native-install sessions, run `"$INSTALLER" uninstall --prefix "$PREFIX"` to remove owned generations. For a wheel install, discard the private install directory after all its sessions have closed.
-
-## Configuration
-
-- `STANDPOINT_DISPLAY_RANGE` selects an inclusive range for private Browser and Program displays. Use two decimal numbers separated by a hyphen, such as `140-159`, within `1` through `32767`. The default is `121-32767`. An invalid or exhausted range causes launch to fail.
-- `standpoint run` returns `RUN_RETIRED` for historical configured task execution. Use `standpoint mcp` to discover programs and control sessions. The existing native attachment route uses `run --task-file` with a provisioned resident.
-
-## Smoke test
-
-Run the installed parity and task cases from a clean clone with the offline wheelhouse and a matching interpreter. The runner needs private Bubblewrap namespaces, Python's `jsonschema`, Tk for the X11 canvas and Tesseract with English data for OCR. It uses private displays, disposable browser profiles and a loopback page.
-
-```bash
-cd "$R"
-"$PYTHON" -IB .github/standpoint_smoke.py \
-  --expect-rev "$(git rev-parse HEAD)" --wheelhouse "$WHEELHOUSE" --skip-vm
-```
-
-Review the JSON case statuses for ordered MCP contracts, raw and MCP refusals, native gesture coverage, independent task readbacks and teardown. Each vision metric records its hits and sample count. A null count means the measurement is unavailable. The VM cases are skipped in this example. The runner's help lists the approved guest, viewer and optional viewer runtime inputs for the prepared and endpoint cases. The smoke scans retained run artifacts and release assets for credentials and profile stores.
+Private displays come from `STANDPOINT_DISPLAY_RANGE`, two numbers such as `140-159` within `1` to `32767`; the default is `121-32767`.
 
 ## Report a problem
 
-Use the [bug report template](.github/ISSUE_TEMPLATE/bug_report.md) for ordinary failures and the [pull request template](.github/pull_request_template.md) for changes. Include the revision, install route, terminal status and redacted evidence. Report vulnerabilities through the private process in [SECURITY.md](SECURITY.md).
+Use the [bug report template](.github/ISSUE_TEMPLATE/bug_report.md), with the version, what your AI sent and what came back. Report vulnerabilities privately: [SECURITY.md](SECURITY.md).
 
 ## License
 
-Standpoint is licensed under `AGPL-3.0-only`. See [LICENSE](LICENSE). The locked Rust dependency metadata lists compatible permissive terms or a permissive choice, including the Unicode terms required by `unicode-ident`. NumPy uses BSD-3-Clause and Pillow uses permissive HPND or MIT-CMU terms depending on the release. Redistribution of dependency wheels also carries the bundled-library terms. Review the GCC Runtime Library Exception in the NumPy wheel and the FreeType license options in the Pillow wheel when redistributing those builds.
-
-The viewer's pre-rendered labels use Cantarell Regular (SIL Open Font License 1.1).
+`AGPL-3.0-only`, see [LICENSE](LICENSE). The locked Rust dependencies have permissive terms, including the Unicode terms required by `unicode-ident`. NumPy uses BSD-3-Clause and Pillow HPND or MIT-CMU terms. Their wheels bundle libraries with terms of their own: review the GCC Runtime Library Exception in the NumPy wheel and the FreeType options in the Pillow wheel when you redistribute them. The viewer's labels use Cantarell Regular (SIL Open Font License 1.1).

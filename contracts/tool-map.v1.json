@@ -35,7 +35,7 @@
         "limits": [],
         "cost": "One MCP call. No input dispatch.",
         "lifecycle": "compatibility",
-        "input_sha256": "c6d60f8d8a9a89af261fb634bb9b98dfdd1ab158b49d94bd5fa1bbb20e048dd2"
+        "input_sha256": "2fb83cab3185dfd64ae2f3d236c1039084a7871922612240f8d381f8c5c5b142"
       },
       "E": {
         "schema_refs": [],
@@ -130,7 +130,7 @@
           "proof": [
             {
               "level": "read_only",
-              "predicate": "Report active lanes, build identity and asynchronous session support. Return the full map on request.",
+              "predicate": "Report active lanes, build identity and asynchronous session support. List map topics or return the named topic.",
               "evidence": "absent"
             }
           ],
@@ -138,8 +138,8 @@
           "recovery": "Retry the inventory query on the same connection.",
           "limits": [],
           "refusal_tests": ["malformed_capabilities"],
-          "description": "Show lanes and limits. Set detail for the full map.",
-          "input_sha256": "d45156a4855c4850810c119fd9ce0ac48ac5f14dc42a76bd877aa66e2c9911fe"
+          "description": "Show active lanes and limits. Pass detail=true to list topics, then topic with one listed name.",
+          "input_sha256": "ebaba0266ca7449cd7e1d9123c2c442535e1da5ee19ed4ef16c80554c02814f9"
         }
       ]
     },
@@ -168,7 +168,7 @@
           "limits": ["The adapter selector remains in the schema and is refused by the current dispatcher."],
           "refusal_tests": ["foreign_cursor", "stale_cursor", "foreign_vm_record"],
           "description": "Find launch candidates. Use an absolute query to select a Chrome profile root. include_profiles also names persistent profiles.",
-          "input_sha256": "f8297b4899ee87a995fc7df524fac1619df0d3ff3c05880fc3d7d0843a2cdd88"
+          "input_sha256": "08740d97d4741f00345456d9c71247f9dc162bbfebdb9f5dc1aa99c0600ad8c3"
         }
       ]
     },
@@ -196,8 +196,8 @@
           "recovery": "Poll an admitted open by its original ID while pending. For a terminal capacity HOLD, close a session and submit a fresh ID. Retain the allocation when teardown is unproved.",
           "limits": ["The VM revision admits positive integers or the legacy string form.", "Pace and risk ceiling are echoed.", "ocr_languages accepts one to four distinct language IDs."],
           "refusal_tests": ["unowned_window", "wrong_preparation_revision", "foreign_listener"],
-          "description": "Open an owned session or adopt one operator-linked selection by receiver id. A Browser profile with mode persistent keeps its sign-ins under name.",
-          "input_sha256": "058c7355081fd6a2d8b4cba9ae0ea9c870c20ce13e3ccc768f599d706719b90f",
+          "description": "Open a session. For a fresh browser pass {\"launch\":{\"kind\":\"browser\",\"url\":\"https://example.org\"}}. A named persistent profile keeps sign-ins. For a program pass launch with kind program and argv. The reply includes a generated request_id unless you provide one.",
+          "input_sha256": "cf37fa3fbdda696ca16f9eedfd2764c68cd2a661cefd00ff57c329cee024e31f",
           "branches": {
             "launch": ["program", "browser", "vm", "receiver"]
           }
@@ -220,7 +220,7 @@
           "recovery": "Repeat the original request while pending. Retain the allocation when teardown is unproved.",
           "refusal_tests": ["unowned_window", "wrong_provisioned_lane"],
           "description": "Open the provisioned session.",
-          "input_sha256": "b0f6e0c0e72cd38008191f18f313c9287d2ab7d6ef5d34b482d2f625b5c4d07a"
+          "input_sha256": "aac40221da0293f3d357be25361ca9e57f47005f588087aed59dc0d6e9e71073"
         },
         {
           "profiles": ["R", "R-program"],
@@ -239,7 +239,7 @@
           "recovery": "Repeat the original request while pending. Retain the allocation when teardown is unproved.",
           "refusal_tests": ["unowned_window", "wrong_provisioned_lane"],
           "description": "Open the provisioned session.",
-          "input_sha256": "b0f6e0c0e72cd38008191f18f313c9287d2ab7d6ef5d34b482d2f625b5c4d07a"
+          "input_sha256": "aac40221da0293f3d357be25361ca9e57f47005f588087aed59dc0d6e9e71073"
         }
       ]
     },
@@ -268,7 +268,7 @@
           "limits": [],
           "refusal_tests": ["foreign_session_list"],
           "description": "List your sessions.",
-          "input_sha256": "1698dde2cbcb4ae335df83314031a36cc8ed60a48a1f09216a89d39ee68433c1"
+          "input_sha256": "8722648333d61e48b38cc4fe042be7c85a3b816afe637dc055da352dbec36d28"
         },
         {
           "profiles": ["P", "P-viewer"],
@@ -288,7 +288,7 @@
           "recovery": "Refresh on the owning connection.",
           "refusal_tests": ["foreign_session_list"],
           "description": "List sessions on this lane.",
-          "input_sha256": "81844eee213fe93df8a95fa51a066272c3d2d0883ec4b68d6f9b04029623c6c4"
+          "input_sha256": "961891ab3254a48eda62d07a10ba53418de9093b76d31c10e5aca5d39c10fac7"
         },
         {
           "profiles": ["R", "R-program"],
@@ -307,7 +307,7 @@
           "recovery": "Refresh on the owning connection.",
           "refusal_tests": ["foreign_session_list"],
           "description": "List sessions on this lane.",
-          "input_sha256": "81844eee213fe93df8a95fa51a066272c3d2d0883ec4b68d6f9b04029623c6c4"
+          "input_sha256": "961891ab3254a48eda62d07a10ba53418de9093b76d31c10e5aca5d39c10fac7"
         }
       ]
     },
@@ -337,7 +337,7 @@
           "limits": ["Use one session binding form per request. Mixed nested and flat bindings are refused."],
           "refusal_tests": ["foreign_close", "cleanup_unproved"],
           "description": "Close the sole session, or send flat binding fields or a nested or opaque context.",
-          "input_sha256": "70986265311960f75f4712630474382693b53782139ce65957688f1e63ff0532"
+          "input_sha256": "f6d95e82cdaba0c300b36f77ccb569862396c7b06f413d0d46b8443f18f5796b"
         },
         {
           "profiles": ["P", "P-viewer"],
@@ -357,7 +357,7 @@
           "recovery": "Retry close on the owning transport and retain custody until removal is proved.",
           "refusal_tests": ["foreign_close", "cleanup_unproved"],
           "description": "Close the owned session.",
-          "input_sha256": "e82aa784203260661c061572a4c5d8696b6bb6a3b2f861de2dcd4aaa9f884f3f"
+          "input_sha256": "615913f7cd03acf66655abcfe661149c7b3aa683bf7e71bbde6cb5b2e0ac9009"
         },
         {
           "profiles": ["R", "R-program"],
@@ -377,7 +377,7 @@
           "recovery": "Retry close on the owning transport and retain custody until removal is proved.",
           "refusal_tests": ["foreign_close", "cleanup_unproved"],
           "description": "Close the owned session.",
-          "input_sha256": "e82aa784203260661c061572a4c5d8696b6bb6a3b2f861de2dcd4aaa9f884f3f"
+          "input_sha256": "615913f7cd03acf66655abcfe661149c7b3aa683bf7e71bbde6cb5b2e0ac9009"
         }
       ]
     },
@@ -408,7 +408,7 @@
           "cost": "One MCP call per capture or page, with optional OCR. A fresh capture can include PNG.",
           "refusal_tests": ["foreign_observation", "replaced_window", "stale_observation_cursor", "changed_page_text"],
           "description": "Observe the sole session or send its binding fields. Use the reply's top-level context to act. Image alone supports positional input. same_picture reuses the last picture. Use area to enlarge part of the current picture with its own pixel context, or areas with two parts for a read-only comparison. In a Browser, text in include adds page 1. Send include [\"text\"] alone to read page 1 of the whole Browser page, refreshing the view if needed. Later pages and container IDs require a current view. Send next_cursor as cursor without include, ocr_languages, container or page. Include choices for experimental numbered actions. Ask for targets explicitly to lift the compact target limit.",
-          "input_sha256": "3103736ea11da5191c0ccd817195488dcdf0e65fe0f259bb4edf1e6be6793918"
+          "input_sha256": "244b249a5824775cf6fbcc27a275e6ddcc832e1b1403544692f803f50a24c446"
         },
         {
           "profiles": ["P", "P-viewer"],
@@ -429,7 +429,7 @@
           "cost": "One MCP call with capture and optional or guest PNG.",
           "refusal_tests": ["foreign_observation", "replaced_window"],
           "description": "Observe the bound session.",
-          "input_sha256": "25f2661830f745f901ff3e30998ee904fc1c153e6987c412a5bd196d53e06033"
+          "input_sha256": "963edfd5dae9fd027afc1f9af05748fab50582342232bca00521c1828b83c855"
         },
         {
           "profiles": ["R", "R-program"],
@@ -450,7 +450,7 @@
           "cost": "One MCP call with capture and optional or guest PNG.",
           "refusal_tests": ["foreign_observation", "replaced_window"],
           "description": "Observe the bound session.",
-          "input_sha256": "25f2661830f745f901ff3e30998ee904fc1c153e6987c412a5bd196d53e06033"
+          "input_sha256": "963edfd5dae9fd027afc1f9af05748fab50582342232bca00521c1828b83c855"
         }
       ]
     },
@@ -480,8 +480,8 @@
           "limits": ["Generic Browser launch may lack owned input.", "key and key_visible take any key of the session's keymap with any of Ctrl, Alt, Shift and Super. key without a semantic readback is proved on the whole frame. A Browser refuses chords that close its window, open another window or open developer tools. Caps Lock and Num Lock are refused.", "Graphical prepared guests offer guest_click.", "The serial adapter accepts one fixture line at a time and suppresses arbitrary guest output. Ctrl+D requests guest EOF from an empty line."],
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery", "stale_window", "unsupported_chord", "clipboard_source_unproved"],
-          "description": "Act on a fresh observation. Use the reply's top-level context and a kind from capabilities.actions, or choose with n from choices and text or keysym when requested. type takes ASCII, and accents and line breaks too in a Browser field. type_visible also takes other text. type inserts text without key events, so use type_visible for menus triggered by @ or /. key and key_visible take any key or chord, like ctrl+x, and copy, cut and paste by keys. hold sustains input or rests the pointer at x and y for ms. A region is where the change should show. Every action at a position needs region. Only with a close-up's own context may region be left out, and positions are then pixels of the close-up. The reply brings a new view with the sections of your last look, unless successor_include names others for this call. image.status on_request means the picture is available on request. Include image in successor_include to get it in this reply.",
-          "input_sha256": "d60c0802198c2c61f4c4d0c47c9a5259350447ad36e3e99071db50ca0acb6760",
+          "description": "Act with the latest context and an offered action. Use target for an issued ID or choose with n from choices. Type the option text into a select. Use type_visible for menus triggered by @ or /. Visual actions accept an optional region. A close-up uses its own pixels. Use key or key_visible for chords. Hold keys or a button for ms. The successor repeats the last view sections unless successor_include overrides them.",
+          "input_sha256": "fc341bea493b3192b706d3401f1927bcc37e3c12211921bf04fb3cfe4f03710b",
           "branches": {
             "action": ["click", "key", "type", "select_window", "click_at", "type_visible", "key_visible", "guest_click", "scroll", "drag", "double_click", "right_click", "hold", "copy", "paste", "choose"]
           },
@@ -506,7 +506,7 @@
           "cost": "One MCP call and at most one input dispatch per grant.",
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery"],
           "description": "Act on a fresh observation. context is the top-level context string of its reply.",
-          "input_sha256": "2079c009679a1b4e16d187b9e9bea36766c0d1e7e1458a4d080fd18cb51b3b89",
+          "input_sha256": "a5a7700705a0fe4cc217653168509658b84aa8ee8a4eb89b87f7587f8a9bd137",
           "branches": {
             "action": ["click", "key", "type"]
           }
@@ -535,7 +535,7 @@
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery"],
           "lifecycle": "compatibility",
           "description": "Release one provisioned action for the observation.",
-          "input_sha256": "f3ac74e315ea37564547f6ee524dc16d9a89b2f11a100124adc3ade2a107381d"
+          "input_sha256": "440edd3ac9419da17bdfd50ea1ad1b2d4bada8df175f149c13c60cf542feee59"
         },
         {
           "profiles": ["R-program"],
@@ -561,7 +561,7 @@
           "refusal_tests": ["stale_frame", "replayed_grant", "occluded_receiver", "no_effect", "unknown_delivery"],
           "lifecycle": "compatibility",
           "description": "Submit one decision for the bound observation.",
-          "input_sha256": "0c6a6e4d7d1e66a11a3767fdca07e3f5019438b6025f1548d804815dfa1fcddc",
+          "input_sha256": "7bc509d7e58de27a404a7cf49eb3f8c87ad597d73f76408efc1a23907639027b",
           "branches": {
             "decision.action": ["click", "type", "key"]
           }
@@ -1224,7 +1224,7 @@
           "limits": [],
           "refusal_tests": ["foreign_proposal", "retired_observation"],
           "description": "Verify by original_request_id, or by proposal_id and observation_id. The latter also needs a binding when several sessions are open.",
-          "input_sha256": "68068426b35091eadf08297a12b2278ca141ef5b3ffec6ed2ccce4200b0b4ae2"
+          "input_sha256": "b85a307e9e09e51eb6fe533ee5cc494e9e483d0ab88545cd3964dfccde10c7c7"
         },
         {
           "profiles": ["P", "P-viewer"],
@@ -1245,7 +1245,7 @@
           "limits": ["Legacy verification can identify the claim by observation when proposal_id is absent."],
           "refusal_tests": ["foreign_proposal", "retired_observation"],
           "description": "Wait for verification of the observation's action.",
-          "input_sha256": "1b23ae0fab42792634efe4cdd6fbe7fa2877d3eac2bb74d8983f4012f5d69a13"
+          "input_sha256": "9f800059f1fb4207348dc3e5a9c49a111ce34abf3799b62bc512ee9ba51e11bf"
         },
         {
           "profiles": ["R", "R-program"],
@@ -1265,7 +1265,7 @@
           "limits": ["Legacy verification can identify the claim by observation when proposal_id is absent."],
           "refusal_tests": ["foreign_proposal", "retired_observation"],
           "description": "Wait for verification of the observation's action.",
-          "input_sha256": "1b23ae0fab42792634efe4cdd6fbe7fa2877d3eac2bb74d8983f4012f5d69a13"
+          "input_sha256": "9f800059f1fb4207348dc3e5a9c49a111ce34abf3799b62bc512ee9ba51e11bf"
         }
       ]
     },
@@ -1295,7 +1295,7 @@
           "limits": [],
           "refusal_tests": ["no_human_return", "unknown_delivery"],
           "description": "Resume after viewer return. Omit the binding when only one session is open.",
-          "input_sha256": "dfa6beadb962aae45a363f0e60439ae386ffb637c741df877a6a73c606770b75"
+          "input_sha256": "66eb196018b0aece886e7e9eeb7baaaba0cf18883c29d23c0e88147690e44a77"
         }
       ]
     },
@@ -1323,11 +1323,11 @@
           ],
           "remedies": ["-32602", "REFUSED", "RUN_REPLY_UNCERTAIN"],
           "recovery": "For PENDING or RUN_REPLY_UNCERTAIN, rejoin with mode and the original run_id on the owning connection. When a REFUSED reply has result.path, correct that step. Reuse its context with a new run_id only if next_action offers it.",
-          "limits": ["A fresh released Browser or Program Run that sends input returns a picture, targets and successor.context when return is omitted. Request return compact explicitly for the same view, or return token for the terminal reply. When successor is present, the outer context is the session lease. Rejoin returns the journaled result. A final Browser page wait can use up to 50000 ms in a Run of up to 55000 ms. A fresh wait_unmet reply can include result.observation and a context for the same predicate in a new run_id. Receipts report quiet_ms and include page_busy only when loading is confirmed. For a chat answer, wait with appears for a control shown only when generation finishes, since text_stable can match a pause.", "CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. A first Browser click on an issued control whose state or document proof is unavailable uses the same checks as a click without expect. It settles only if those checks prove the requested result. Otherwise it stops UNPROVED after delivery and says what was seen in the receipt reason. For a short Browser step with no explicit expectation, Standpoint can verify rich-editor focus, exact edits or selection changes through native readback. A trusted click can settle when it opens a JavaScript dialog or produces a witnessed DOM change, such as selecting a page tab. A click on a native single-select can prove focus and report inferred_focus. When no proof is available after delivery, the receipt reports UNPROVED with reason inferred_delivery and native_outcome delivered. The Run stops before any following step. Network requests alone supply no proof.", "A CDP click with expect delivery is sent without proof, on any control that takes a click and is not a text field. Its step is always UNPROVED, with native_outcome delivered, and never counts in verified_prefix. A bare delivery click can continue in the same document when every following step is a wait. An attached wait_until still allows continuation once its condition is met. A condition already met before the click can refuse it before input.", "In Browser and Program Runs a press may only be the first step. After it a Run may wait, assert, scroll, click into a text field (expect state), type into one (expect value) and use its editing keys: ctrl+a, ctrl+shift+home, left, right, home, end, backspace, delete, ctrl+z and ctrl+y (expect state). A later press stops the Run with look_first and dispatch_count 0. It works as the first step of a new Run on a fresh observation.", "In a Browser a Run acts in the main page. Its inner frames may come, load and go meanwhile. A point inside a frame, a target under one, and text or keys while the focus is in one are not sent: foreign_frame or stale_browser_target, with dispatch_count 0. Another load or address of the main page stops the Run with rotated_document.", "The page waits appears and text_stable need a Browser and a wait step or a click that expects delivery. Omit container to watch the main page. A wait step sends no input and proves only its predicate. result.receipts[].matched returns what they matched. A match present when the wait began, or outside the container, never counts. They stop with wait_unmet, ambiguous_target, container_lost or rotated_document.", "Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt.", "A started Run that did not finish says in inputs, above the receipts, which steps arrived, which one is unknown and which were not sent. verified_prefix counts proofs, not arrivals. Use the returned view or observe before proceeding. Never send an arrived or unknown step again.", "The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests."],
+          "limits": ["A fresh released Browser or Program Run that sends input returns a picture, targets and successor.context when return is omitted. Request return compact explicitly for the same view, or return token for the terminal reply. When successor is present, the outer context is the session lease. Rejoin returns the journaled result. A final Browser page wait can use up to 50000 ms in a Run of up to 55000 ms. A fresh wait_unmet reply can include result.observation and a context for the same predicate in a new run_id. Receipts report quiet_ms and include page_busy only when loading is confirmed. For a chat answer, wait with appears for a control shown only when generation finishes, since text_stable can match a pause.", "CDP document proof requires an issued link or submit click (link_or_form) or Enter in a focused form field (form_enter), with a verified document transition. CDP activation state proof (handled_form_submit) requires a submit click on a form with an enabled single-select control, a trusted, default-prevented submit, a same-target focused postcondition and stable local feedback. A first Browser click on an issued control whose state or document proof is unavailable uses the same checks as a click without expect. It settles only if those checks prove the requested result. Otherwise it stops UNPROVED after delivery and says what was seen in the receipt reason. For a short Browser step with no explicit expectation, Standpoint can verify rich-editor focus, exact edits or selection changes through native readback. A trusted click can settle when it opens a JavaScript dialog or produces a witnessed DOM change, such as selecting a page tab. A click on a native single-select can prove focus and report inferred_focus. When no proof is available after delivery, the receipt reports UNPROVED with reason inferred_delivery and native_outcome delivered. The Run stops before any following step. Network requests alone supply no proof.", "A CDP click with expect delivery is sent without proof, on any control that takes a click and is not a text field. Its step is always UNPROVED, with native_outcome delivered, and never counts in verified_prefix. A bare delivery click can continue in the same document when every following step is a wait. An attached wait_until still allows continuation once its condition is met. A condition already met before the click can refuse it before input.", "A Run can press a control at any step. It rechecks each target before input and stops on a lost binding, an unexpected dialog or an unproved effect. Inspect the receipt before continuing.", "In a Browser a Run acts in the main page. Its inner frames may come, load and go meanwhile. A point inside a frame, a target under one, and text or keys while the focus is in one are not sent: foreign_frame or stale_browser_target, with dispatch_count 0. Another load or address of the main page stops the Run with rotated_document.", "The page waits appears and text_stable need a Browser and a wait step or a click that expects delivery. Omit container to watch the main page. A wait step sends no input and proves only its predicate. result.receipts[].matched returns what they matched. A match present when the wait began, or outside the container, never counts. They stop with wait_unmet, ambiguous_target, container_lost or rotated_document.", "Only sessions in result.run.serial_sessions support serial plans. The native owner verifies the guest and the exclusive console. Use the session target and send Ctrl+D last at an empty prompt.", "A started Run that did not finish says in inputs, above the receipts, which steps arrived, which one is unknown and which were not sent. verified_prefix counts proofs, not arrivals. Use the returned view or observe before proceeding. Never send an arrived or unknown step again.", "The fields chain, skill, settlement and max_in_flight are reserved. Omit them from requests."],
           "cost": "One bounded native call for execute or rejoin. A continuation view uses one bounded capture.",
           "refusal_tests": ["stale_run_build", "stale_run_map", "missing_run_branch", "wrong_profile", "invalid_context", "reserved_run_fields", "serial_run_unavailable", "unsupported_expectation", "wait_step_required", "condition_already_met", "look_first", "foreign_frame"],
-          "description": "Execute a bounded plan from a live observation, whose top-level context string it spends, or rejoin its committed prefix. A final Browser page wait can use up to 50000 ms in a Run of up to 55000 ms. Only the first step may be a press: a button, link, menu entry, drop-down, Enter, shortcut, or a click or typing at a point or match. Later steps may wait, assert, scroll, click into a text field, type into it and use its editing keys. A later press is not sent: the Run stops with look_first and keeps the steps before it. Put short proposal actions directly in steps. Use click with target, type with text and optionally a field target, or key with keysym. A short Browser type focuses its named field if needed and reports the focus separately. The extended action, target and expect form also works. Then look at successor.observation or observe and submit as the first step of a new Run, in a Browser with a click on the submit or link ID, or Enter in a form field (expect document). Issued IDs take click, type or key. A point or match takes click_at, right_click, scroll, type, key or hold, with expect region and the box that should change. In a Browser, observe again after a point step before using IDs. Target session is only for serial VMs. Omit return for a picture, targets and opaque successor.context after a fresh released Browser or Program Run that sends input. Use return compact to request a view explicitly or return token for the terminal reply. Follow next_action after a stop. Use successor.context to continue or observe if the successor is absent. A Browser wait step can use wait_until appears (one new control by role and name) or text_stable (the text changed, then stayed the same for for_ms), and an issued control inside the watched pane as container. For a chat answer, wait with appears for a control shown only when generation finishes, since text_stable can match a pause. A script button without a provable state change can take expect delivery, which clicks it, reports UNPROVED and stops. Give that step a wait_until that is not true yet, such as appears, and the Run goes on once it is met. Never resend an UNPROVED click before observing. After wait_unmet, observe and send the same wait again with the same container ID. A refusal with result.path names the step to correct. A first Browser click whose state or document proof is unavailable still uses the checks for a click without expect. If those checks do not prove the requested result, the receipt says what was seen and the Run stops UNPROVED after delivery.",
-          "input_sha256": "16bf2986d382e46de2724acb44fa1f5217434ade36ae9dc44bf70909eb3d8f07"
+          "description": "Use context, a new run_id and steps. For example, type an option into a select, type into a field and click Send by target ID. Browser type can focus a named field. Omit a key or type target to use focus. Visual steps take an optional region. Each input needs proof to continue. Inspect receipts on STOPPED. For a script click with expect delivery, attach wait_until to verify a new condition. For streaming answers, prefer appears over text_stable. Use successor.context or observe again. Rejoin a lost reply with mode rejoin and the same run_id. Never repeat delivered input.",
+          "input_sha256": "40b350548a86e6a868b892befc3621f5b3576d3fe29246a102fe84a090137d51"
         }
       ]
     },
@@ -2261,6 +2261,10 @@
     "UNPROVED": {
       "retryable": false,
       "next_action": "Check independent application state and recover any missing effect proof."
+    },
+    "stale_region": {
+      "retryable": true,
+      "next_action": "The screen changed there since your look. Use the view in this reply, or look again, and press once more."
     },
     "covered": {
       "retryable": false,

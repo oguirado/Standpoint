@@ -77,14 +77,8 @@ const PROGRAM_CHROME_RESERVE: usize = 128;
 // AXP1 r2: chrome lists at most this many probes ahead of the content, so a
 // wide menu bar cannot starve the document (a Calc spreadsheet) of probes.
 const PROGRAM_CHROME_PROBES: usize = 512;
-// AXP1 r2: a recursive Collection query runs to its end in the application's
-// main loop, even after the client stops waiting. It is never sent to a window
-// whose walk met a virtual container (a Calc sheet reports 2^31 - 1 cells).
-const PROGRAM_HINT_CHILDREN: i32 = 1 << 16;
 const PROGRAM_CUT_VIEWS: usize = 8;
 const PROGRAM_CUT_NAME: usize = 64;
-const FOCUS_HINT_BUDGET: Duration = Duration::from_millis(60);
-const COLLECTION: &str = "org.a11y.atspi.Collection";
 pub(crate) const CUT_NODE_BUDGET: &str = "ax_node_budget";
 pub(crate) const CUT_CHILD_LIMIT: &str = "ax_child_limit";
 pub(crate) const CUT_DEPTH_LIMIT: &str = "ax_depth_limit";
@@ -116,6 +110,17 @@ pub(crate) struct ClickTarget {
 }
 
 impl ClickTarget {
+    fn view_key(&self) -> String {
+        let key = json!([
+            self.application,
+            self.window,
+            self.object,
+            self.native_role,
+            self.role
+        ]);
+        crate::frame::digest(key.to_string().as_bytes())
+    }
+
     fn view(&self) -> Value {
         json!([self.role, self.name, self.bounds, self.focused])
     }
@@ -146,6 +151,14 @@ pub(crate) struct ProgramSnapshot {
 }
 
 impl ProgramSnapshot {
+    pub(crate) fn view_keys(&self) -> Value {
+        let edit = self.editable.as_ref().ok().map(|e| {
+            let key = json!([e.application, e.window, e.object, "textbox"]);
+            crate::frame::digest(key.to_string().as_bytes())
+        });
+        json!({"edit":edit,"clicks":self.targets.iter().map(ClickTarget::view_key).collect::<Vec<_>>()})
+    }
+
     pub(crate) fn click_views(&self) -> Value {
         Value::Array(self.targets.iter().map(ClickTarget::view).collect())
     }
@@ -167,7 +180,6 @@ pub(crate) struct TreeCut {
     count: usize,
     reasons: BTreeSet<&'static str>,
     subtrees: Vec<CutSubtree>,
-    focus_first: bool,
     pub(crate) document: Option<FocusedDocument>,
 }
 
@@ -201,12 +213,8 @@ impl TreeCut {
                 self.subtrees.push(subtree);
             }
         }
-        self.focus_first &= other.focus_first;
     }
 
-    /// The witness view. `request` names how a client brings a cut subtree
-    /// into the next walk: the walk descends the focused path first when the
-    /// application answers an AT-SPI Collection focus query.
     pub(crate) fn view(&self) -> Value {
         let subtrees: Vec<Value> = self
             .subtrees
@@ -216,7 +224,7 @@ impl TreeCut {
         json!({
             "count": self.count,
             "subtrees": subtrees,
-            "request": if self.focus_first { "focus_then_observe" } else { "unavailable" },
+            "request": "unavailable",
         })
     }
 }
@@ -382,7 +390,6 @@ struct EmbeddedFrame {
     pane: String,
     parent_bounds: Rect,
     bounds: Rect,
-    index: Option<i32>,
 }
 
 async fn pane_bounds(
@@ -1306,6 +1313,18 @@ fn click_role(role: u32) -> Option<&'static str> {
     }
 }
 
+pub(crate) async fn check_hit_scope(bus: &Connection, app: &str, path: &str) -> Result<()> {
+    let role: u32 = call(bus, app, path, ACC, "GetRole", &()).await?;
+    let bounded = match Role::try_from(role) {
+        Ok(Role::DocumentSpreadsheet) => false,
+        Ok(Role::Table | Role::TreeTable) => child_count(bus, app, path)
+            .await
+            .is_ok_and(|count| (0..=PROGRAM_TREE_CHILDREN as i32).contains(&count)),
+        _ => true,
+    };
+    require(bounded, "ax_target_changed")
+}
+
 async fn click_receiver(bus: &Connection, target: &ClickTarget) -> Result<()> {
     const CHANGED: &str = "ax_target_changed";
     let app = target.application.as_str();
@@ -1320,6 +1339,7 @@ async fn click_receiver(bus: &Connection, target: &ClickTarget) -> Result<()> {
             converged = true;
             break;
         }
+        check_hit_scope(bus, app, &path).await?;
         let hit: ObjectRefOwned =
             call(bus, app, &path, COMPONENT, "GetAccessibleAtPoint", &point).await?;
         if hit.is_null() {
@@ -1340,23 +1360,13 @@ async fn click_receiver(bus: &Connection, target: &ClickTarget) -> Result<()> {
         if click_role(role).is_some() {
             require(path == target.object && role == target.native_role, CHANGED)?;
             for frame in &target.frames {
-                let edge = match frame.index {
-                    Some(index) => call::<ObjectRefOwned, _>(
-                        bus,
-                        app,
-                        &frame.parent,
-                        ACC,
-                        "GetChildAtIndex",
-                        &index,
-                    )
-                    .await
-                    .is_ok_and(|child| owned_path(&child, app, &frame.pane)),
-                    None => bounded_children(bus, app, &frame.parent)
+                require(
+                    bounded_children(bus, app, &frame.parent)
                         .await
                         .iter()
                         .any(|child| child.path_as_str() == frame.pane),
-                };
-                require(edge, CHANGED)?;
+                    CHANGED,
+                )?;
                 require(
                     pane_bounds(bus, app, &frame.parent, &frame.pane).await
                         == Some((frame.parent_bounds, frame.bounds)),
@@ -1467,21 +1477,10 @@ async fn program_window(
         .saturating_duration_since(now)
         .saturating_sub(PROGRAM_POLL_INTERVAL)
         .min(tree_end.saturating_duration_since(now));
-    // Keep time for the focus spine even when inventory hits its wall-clock
-    // cut. The remaining time names the cut and samples the editable.
     let walk_end = now + tree_budget * 3 / 4;
-    let focus_end = now + tree_budget * 7 / 8;
     match timeout(
         tree_budget,
-        program_tree(
-            bus,
-            app,
-            window,
-            surface,
-            editable_window,
-            walk_end,
-            focus_end,
-        ),
+        program_tree(bus, app, window, surface, editable_window, walk_end),
     )
     .await
     {
@@ -1511,14 +1510,11 @@ struct Probe {
 struct Frontier {
     node: ObjectRefOwned,
     parent: Option<String>,
-    index: Option<i32>,
     viewport: Rect,
     /// An absent frame proof withholds pointer geometry throughout the branch.
     frames: Option<Vec<EmbeddedFrame>>,
     depth: usize,
     probe: Option<Probe>,
-    /// On the focused path, which is walked ahead of chrome and content.
-    spine: bool,
 }
 
 impl Frontier {
@@ -1543,94 +1539,8 @@ impl Frontier {
                 pane: path.into(),
                 parent_bounds,
                 bounds,
-                index: self.index,
             }
         })
-    }
-}
-
-/// The answer to one AT-SPI Collection focus query. `answered` holds when the
-/// application answers the query at all, even with no focused node. The spine
-/// is the focused path keyed by parent path. It only orders the walk: each
-/// edge it names is joined to a child list or a child index read from the
-/// parent before the walk descends it.
-#[derive(Default)]
-struct FocusHint {
-    answered: bool,
-    spine: HashMap<String, ObjectRefOwned>,
-}
-
-async fn focus_hint(bus: &Connection, app: &str, window: &str, walk_end: Instant) -> FocusHint {
-    const MATCH_ALL: i32 = 1;
-    const SORT_CANONICAL: u32 = 1;
-    let end = walk_end.min(Instant::now() + FOCUS_HINT_BUDGET);
-    if Instant::now() >= end {
-        return FocusHint::default();
-    }
-    let focused = StateSet::new(State::Focused).bits();
-    let rule = (
-        vec![focused as u32 as i32, (focused >> 32) as u32 as i32],
-        MATCH_ALL,
-        HashMap::<String, String>::new(),
-        MATCH_ALL,
-        vec![0i32; 4],
-        MATCH_ALL,
-        Vec::<String>::new(),
-        MATCH_ALL,
-        false,
-    );
-    let answered = std::cell::Cell::new(false);
-    let walk = async {
-        let found: Vec<ObjectRefOwned> = call(
-            bus,
-            app,
-            window,
-            COLLECTION,
-            "GetMatches",
-            &(rule, SORT_CANONICAL, 4i32, true),
-        )
-        .await
-        .ok()?;
-        if Instant::now() >= end {
-            return None;
-        }
-        answered.set(true);
-        // Some toolkits also mark an ancestor (LibreOffice: the root pane) as
-        // focused. Canonical order puts the deepest last; the others must lie
-        // on its path to the window.
-        let (focused, ancestors) = found.split_last()?;
-        if found.len() == 4 {
-            return None;
-        }
-        let mut child = focused.clone();
-        let mut spine = HashMap::new();
-        for _ in 0..PROGRAM_WALK_DEPTH {
-            if Instant::now() >= end || child.is_null() || child.name_as_str() != Some(app) {
-                return None;
-            }
-            let value = property(bus, app, child.path_as_str(), ACC, "Parent").await;
-            let parent = ObjectRefOwned::try_from(value.ok()?).ok()?;
-            if parent.is_null() || parent.name_as_str() != Some(app) {
-                return None;
-            }
-            let path = parent.path_as_str().to_owned();
-            let top = path == window;
-            spine.insert(path, child);
-            if top {
-                let on_path = |node: &ObjectRefOwned| spine.contains_key(node.path_as_str());
-                return ancestors.iter().all(on_path).then_some(spine);
-            }
-            child = parent;
-        }
-        None
-    };
-    let spine = tokio::time::timeout_at(end.into(), walk)
-        .await
-        .ok()
-        .flatten();
-    FocusHint {
-        answered: answered.get(),
-        spine: spine.unwrap_or_default(),
     }
 }
 
@@ -1641,21 +1551,8 @@ fn chrome_role(role: u32) -> bool {
     )
 }
 
-/// A node whose descendants a recursive Collection query cannot bound. Its
-/// child count is unreadable as a size or exceeds what a query may traverse.
-/// Managing descendants alone does not count: Writer's document text manages
-/// its paragraphs yet reports a single child.
-fn unbounded_probe(probe: &Probe) -> bool {
-    probe
-        .children
-        .is_some_and(|count| !(0..=PROGRAM_HINT_CHILDREN).contains(&count))
-}
-
-/// The probes a node's listing costs: one for a cut or paged long list, none
-/// at the depth bound.
 fn listing_cost(entry: &Frontier, window_children: Option<i32>) -> (Option<usize>, usize) {
-    // A negative count is no bound: the list is cut like a long one. An
-    // unreadable count is listed and bounded once the list arrives.
+    // An unreadable or negative count supplies no bound for listing.
     let children = entry
         .probe
         .as_ref()
@@ -1688,18 +1585,7 @@ pub(crate) async fn bounded_children(
     app: &str,
     path: &str,
 ) -> Vec<ObjectRefOwned> {
-    if child_count(bus, app, path)
-        .await
-        .is_ok_and(|count| (1..=PROGRAM_TREE_CHILDREN as i32).contains(&count))
-    {
-        children(bus, app, path).await.unwrap_or_default()
-    } else {
-        Vec::new()
-    }
-}
-
-fn owned_path(node: &ObjectRefOwned, app: &str, path: &str) -> bool {
-    !node.is_null() && node.name_as_str() == Some(app) && node.path_as_str() == path
+    children(bus, app, path).await.unwrap_or_default()
 }
 
 /// Poll two independent bus reads together, preserving their reply order.
@@ -1784,33 +1670,6 @@ async fn probe_nodes(bus: &Connection, app: &str, nodes: &[ObjectRefOwned]) -> R
         probed[index].click = click;
     }
     Ok(probed)
-}
-
-/// Page an over-limit node to its focused child. The parent must return the
-/// same object at the index the child reports.
-async fn paged_child(
-    bus: &Connection,
-    app: &str,
-    parent: &str,
-    child: &ObjectRefOwned,
-) -> Option<(i32, Probe)> {
-    let index: i32 = call(bus, app, child.path_as_str(), ACC, "GetIndexInParent", &())
-        .await
-        .ok()?;
-    if index < 0 || !owned_path(child, app, child.path_as_str()) {
-        return None;
-    }
-    let at: ObjectRefOwned = call(bus, app, parent, ACC, "GetChildAtIndex", &index)
-        .await
-        .ok()?;
-    if &at != child {
-        return None;
-    }
-    let probe = probe_nodes(bus, app, std::slice::from_ref(child))
-        .await
-        .ok()?
-        .pop()?;
-    Some((index, probe))
 }
 
 async fn cut_view(scope: &WalkScope<'_>, (entry, reason): &(Frontier, &'static str)) -> CutSubtree {
@@ -1899,65 +1758,9 @@ struct Walk {
     menus: Vec<ClickTarget>,
     geometry_withheld: bool,
     cut: Vec<(Frontier, &'static str)>,
-    seen: HashSet<ObjectRefOwned>,
-    /// The walk met a node a recursive Collection query cannot bound.
-    unbounded: bool,
 }
 
-impl Walk {
-    /// Join the focused path read after this cut walk. Each of its edges was
-    /// paged from the parent, and what the cut walk left out stays named.
-    fn join_spine(&mut self, mut spine: Self) -> Result<()> {
-        self.geometry_withheld |= spine.geometry_withheld;
-        if spine.spreadsheet.is_some() {
-            spine.geometry_withheld = self.geometry_withheld;
-            // Both walks can see the same menu on the way to the sheet.
-            spine
-                .menus
-                .retain(|menu| !self.menus.iter().any(|seen| seen.object == menu.object));
-            self.menus.append(&mut spine.menus);
-            spine.menus = std::mem::take(&mut self.menus);
-            *self = spine;
-            return Ok(());
-        }
-        for target in spine.clicks.targets {
-            if !self
-                .clicks
-                .targets
-                .iter()
-                .any(|t| t.object == target.object)
-            {
-                self.clicks.offer(target)?;
-            }
-        }
-        for path in spine.focused {
-            if !self.focused.contains(&path) {
-                self.focused.push(path);
-            }
-        }
-        for document in spine.documents {
-            if !self.documents.contains(&document) {
-                self.documents.push(document);
-            }
-        }
-        for candidate in spine.candidates {
-            if !self.candidates.iter().any(|c| c.0 == candidate.0) {
-                self.candidates.push(candidate);
-            }
-        }
-        self.cut.extend(spine.cut);
-        let mut cut_nodes = HashSet::new();
-        self.cut
-            .retain(|(entry, _)| cut_nodes.insert(entry.node.clone()));
-        self.seen.extend(spine.seen);
-        self.unbounded |= spine.unbounded;
-        Ok(())
-    }
-}
-
-/// With `spine_only`, read the focused path alone: each node pages its
-/// focused child by index and lists nothing else.
-async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) -> Result<Walk> {
+async fn walk_window(scope: &WalkScope<'_>) -> Result<Walk> {
     let &WalkScope {
         bus,
         app,
@@ -1970,12 +1773,10 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
     let mut stack = vec![Frontier {
         node: window.clone(),
         parent: None,
-        index: None,
         viewport: surface,
         frames: Some(Vec::new()),
         depth: 0,
         probe: None,
-        spine: true,
     }];
     let mut deferred: Vec<Frontier> = Vec::new();
     let mut seen = HashSet::new();
@@ -1991,11 +1792,9 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
     // Chrome goes first until its node or probe share would be passed; after
     // that the content goes first for the rest of the walk.
     let mut chrome_open = true;
-    let mut unbounded =
-        window_children.is_some_and(|count| !(0..=PROGRAM_HINT_CHILDREN).contains(&count));
     let mut exhausted = None;
     loop {
-        if chrome_open && !deferred.is_empty() && !stack.last().is_some_and(|entry| entry.spine) {
+        if chrome_open && !deferred.is_empty() {
             let next = deferred.last().unwrap();
             let cost = if next.live() {
                 listing_cost(next, window_children).1
@@ -2005,8 +1804,7 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
             chrome_open = chrome_visited < PROGRAM_CHROME_RESERVE
                 && chrome_probes + cost <= PROGRAM_CHROME_PROBES;
         }
-        let chrome_turn =
-            chrome_open && !deferred.is_empty() && !stack.last().is_some_and(|entry| entry.spine);
+        let chrome_turn = chrome_open && !deferred.is_empty();
         let (entry, chrome) = if chrome_turn {
             (deferred.pop(), true)
         } else if let Some(entry) = stack.pop() {
@@ -2023,11 +1821,7 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
         if !entry.live() {
             continue;
         }
-        let (children, mut listing) = listing_cost(&entry, window_children);
-        if spine_only {
-            listing = listing.min(1);
-        }
-        let over_limit = children.is_some_and(|count| count > PROGRAM_TREE_CHILDREN);
+        let (children, listing) = listing_cost(&entry, window_children);
         // The budgets are checked before a node is read, so a node is either
         // read in full or named in the cut, never both.
         if visited >= PROGRAM_TREE_NODES || probes + listing > PROGRAM_TREE_PROBES {
@@ -2041,7 +1835,6 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
         }
         visited += 1;
         chrome_visited += usize::from(chrome);
-        unbounded |= entry.probe.as_ref().is_some_and(unbounded_probe);
         if entry
             .probe
             .as_ref()
@@ -2057,12 +1850,10 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
         let Frontier {
             node,
             parent,
-            index,
             mut viewport,
             frames,
             depth,
             probe,
-            spine,
         } = entry;
         require(seen.insert(node.clone()), TREE_INCOMPLETE)?;
         let node_path = node.path_as_str();
@@ -2127,12 +1918,10 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
                         Frontier {
                             node,
                             parent,
-                            index,
                             viewport,
                             frames,
                             depth,
                             probe,
-                            spine,
                         },
                         CUT_VIEWPORT,
                     ));
@@ -2185,55 +1974,24 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
         let frontier = Frontier {
             node: node.clone(),
             parent,
-            index,
             viewport,
             frames: frames.clone(),
             depth,
             probe,
-            spine,
         };
         if depth >= PROGRAM_WALK_DEPTH {
             cut.push((frontier, CUT_DEPTH_LIMIT));
             continue;
         }
-        if spine_only {
-            probes += 1;
-            if let Some(child) = hint.spine.get(node_path)
-                && let Some((index, probe)) = paged_child(bus, app, node_path, child).await
-            {
-                unbounded |= unbounded_probe(&probe);
-                stack.push(Frontier {
-                    node: child.clone(),
-                    parent: (probe.role == Role::RootPane as u32).then(|| node_path.into()),
-                    index: Some(index),
-                    viewport,
-                    frames,
-                    depth: depth + 1,
-                    probe: Some(probe),
-                    spine: true,
-                });
-            }
-            continue;
-        }
-        if over_limit {
-            // A long list is cut before it is transferred. The focus spine
-            // can read the omitted path by index in its own pass.
+        let Some(count) = children.filter(|&count| count <= PROGRAM_TREE_CHILDREN) else {
             probes += 1;
             chrome_probes += usize::from(chrome);
             cut.push((frontier, CUT_CHILD_LIMIT));
             continue;
-        }
-        let listed: Vec<ObjectRefOwned> =
-            call(bus, app, node_path, ACC, "GetChildren", &()).await?;
-        require(
-            listed
-                .iter()
-                .all(|n| n.name_as_str() == Some(app) && !n.is_null()),
-            TREE_INCOMPLETE,
-        )?;
+        };
+        let role = frontier.probe.as_ref().map(|probe| probe.role);
+        let listed = list_children(bus, app, node_path, role, count).await?;
         if listed.len() > PROGRAM_TREE_CHILDREN {
-            // The list grew after its count was read, or had no readable
-            // count. The focus spine still requires a proved child index.
             cut.push((frontier, CUT_CHILD_LIMIT));
             continue;
         }
@@ -2247,17 +2005,14 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
         probes += listed.len();
         chrome_probes += usize::from(chrome) * listed.len();
         let probed = probe_nodes(bus, app, &listed).await?;
-        unbounded |= probed.iter().any(unbounded_probe);
         for (node, probe) in listed.into_iter().zip(probed) {
             let entry = Frontier {
                 node,
                 parent: (probe.role == Role::RootPane as u32).then(|| node_path.into()),
-                index: None,
                 viewport,
                 frames: frames.clone(),
                 depth: depth + 1,
                 probe: Some(probe),
-                spine: false,
             };
             if chrome || chrome_root || entry.probe.as_ref().is_some_and(|p| chrome_role(p.role)) {
                 deferred.push(entry);
@@ -2296,22 +2051,11 @@ async fn walk_window(scope: &WalkScope<'_>, hint: &FocusHint, spine_only: bool) 
         menus,
         geometry_withheld,
         cut,
-        seen,
-        unbounded,
     })
 }
 
-/// Walk one window best first within count budgets, with `walk_end` as the
-/// outer safety bound. The order depends only on the tree: the focused path
-/// first, then menu, tool and status bars up to their reserved node and probe
-/// shares, then the content, then any chrome left. Two reads of an unchanged
-/// window that stop on a count stop at the same node.
-///
-/// AXP1 r2: the focus query is asked only after a walk without it was cut,
-/// found no spreadsheet and met no virtual container. LibreOffice answers it
-/// by traversing the whole window in its main loop, and a Calc sheet holds
-/// 2^31 - 1 cells, so the query is never sent where that can happen. When the
-/// first walk missed the focused path, that path alone is read and joined.
+/// Walk the window within count and time budgets. Read menu, tool and status
+/// bars within their reserved share, then content, then any chrome left.
 async fn program_tree(
     bus: &Connection,
     app: &str,
@@ -2319,12 +2063,10 @@ async fn program_tree(
     surface: Rect,
     editable_window: std::result::Result<Rect, &str>,
     walk_end: Instant,
-    focus_end: Instant,
 ) -> Result<ProgramWindow> {
-    let had_walk_time = Instant::now() < walk_end;
     let path = window.path_as_str();
     let window_children = child_count(bus, app, path).await.ok();
-    let mut scope = WalkScope {
+    let scope = WalkScope {
         bus,
         app,
         window,
@@ -2332,23 +2074,6 @@ async fn program_tree(
         walk_end,
         window_children,
     };
-    let mut walk = walk_window(&scope, &FocusHint::default(), false).await?;
-    let mut focus_first = false;
-    if had_walk_time
-        && !walk.cut.is_empty()
-        && walk.spreadsheet.is_none()
-        && !walk.unbounded
-        && Instant::now() < focus_end
-    {
-        scope.walk_end = focus_end;
-        let hint = focus_hint(bus, app, path, focus_end).await;
-        focus_first = hint.answered;
-        if Instant::now() < focus_end && hint.spine.values().any(|child| !walk.seen.contains(child))
-        {
-            let spine = walk_window(&scope, &hint, true).await?;
-            walk.join_spine(spine)?;
-        }
-    }
     let Walk {
         mut focused,
         mut documents,
@@ -2358,8 +2083,7 @@ async fn program_tree(
         menus,
         geometry_withheld,
         cut,
-        ..
-    } = walk;
+    } = walk_window(&scope).await?;
     if spreadsheet.is_some() {
         // Only window menus survive the spreadsheet cut, so only they spend its budget.
         clicks = ClickInventory::new();
@@ -2376,7 +2100,6 @@ async fn program_tree(
         count: cut.len(),
         reasons: cut.iter().map(|(_, reason)| *reason).collect(),
         subtrees,
-        focus_first,
         document: None,
     };
     // The focused editable owns typed input. Without one, a single editable stands.
@@ -2925,12 +2648,44 @@ pub(crate) async fn children(
     app: &str,
     path: &str,
 ) -> Result<Vec<ObjectRefOwned>> {
-    let nodes: Vec<ObjectRefOwned> = call(bus, app, path, ACC, "GetChildren", &()).await?;
+    let count = child_count(bus, app, path).await?;
     require(
-        nodes.len() <= PROGRAM_TREE_CHILDREN
-            && nodes
-                .iter()
-                .all(|n| n.name_as_str() == Some(app) && !n.is_null()),
+        (0..=PROGRAM_TREE_CHILDREN as i32).contains(&count),
+        TREE_INCOMPLETE,
+    )?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let role = call(bus, app, path, ACC, "GetRole", &()).await?;
+    let nodes = list_children(bus, app, path, Some(role), count as usize).await?;
+    require(nodes.len() <= PROGRAM_TREE_CHILDREN, TREE_INCOMPLETE)?;
+    Ok(nodes)
+}
+
+async fn list_children(
+    bus: &Connection,
+    app: &str,
+    path: &str,
+    role: Option<u32>,
+    count: usize,
+) -> Result<Vec<ObjectRefOwned>> {
+    // A table can synthesize its entire grid for a bulk request.
+    let nodes: Vec<ObjectRefOwned> =
+        if matches!(
+            role.and_then(|role| Role::try_from(role).ok()),
+            Some(Role::Table | Role::TreeTable)
+        ) {
+            run_ax::pipelined((0..count as i32).map(|index| async move {
+                call(bus, app, path, ACC, "GetChildAtIndex", &index).await
+            }))
+            .await?
+        } else {
+            call(bus, app, path, ACC, "GetChildren", &()).await?
+        };
+    require(
+        nodes
+            .iter()
+            .all(|n| n.name_as_str() == Some(app) && !n.is_null()),
         TREE_INCOMPLETE,
     )?;
     Ok(nodes)

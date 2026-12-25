@@ -121,7 +121,7 @@
     "Envelope": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schema", "request_id", "dry_run", "op", "context", "args"],
+      "required": ["schema", "op", "context", "args"],
       "properties": {
         "schema": {"const": "standpoint.control.req/v1"},
         "request_id": {"type": "string", "minLength": 1},
@@ -150,7 +150,7 @@
     "SessionOpen": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["launch", "pace", "risk_ceiling"],
+      "required": ["launch"],
       "properties": {
         "launch": {"$ref": "launch-v1.schema.json#/$defs/Launch"},
         "pace": {"$ref": "#/$defs/Pace"},
@@ -228,10 +228,11 @@
         "observation_id": {"$ref": "#/$defs/Id"},
         "frame_id": {"$ref": "#/$defs/Id"},
         "targets": {
-          "type": "array", "minItems": 1, "maxItems": 24,
+          "type": "array", "minItems": 1, "maxItems": 60,
           "items": {"$ref": "observation-v1.schema.json#/$defs/Target"}
         },
         "targets_omitted": {"type": "integer", "minimum": 0, "description": "Retained rows after this page."},
+        "outside_view": {"$ref": "observation-v1.schema.json#/$defs/OutsideView"},
         "limitations": {"type": "array", "items": {"type": "string", "minLength": 1}}
       }
     },
@@ -406,7 +407,7 @@
     "LegacyOpen": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["site_group", "kind", "browser", "pace", "risk_ceiling"],
+      "required": ["site_group", "kind", "browser"],
       "properties": {
         "site_group": {"type": "string", "minLength": 1},
         "kind": {"enum": ["browser", "app"]},
@@ -429,7 +430,8 @@
           "properties": {
             "op": {"const": "standpoint.capabilities"},
             "context": {"$ref": "#/$defs/Empty"},
-            "args": {"$ref": "#/$defs/Empty"}
+            "args": {"type": "object", "additionalProperties": false, "required": [],
+                     "properties": {"detail": {"type": "boolean"}, "topic": {"type": "string", "minLength": 1}}}
           }
         },
         {
@@ -741,6 +743,7 @@
         {
           "properties": {
             "stage": {"enum": ["browser_input", "browser_observe"]},
+            "options": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 120}},
             "covering": {"$ref": "#/$defs/BrowserCovering"},
             "position_hit": {
               "description": "Named element at the last qualified pre-press hit of a delivered position gesture with unproved effect.",
@@ -854,6 +857,12 @@
       ]
     },
     "ChosenAction": {
+      "oneOf": [
+        {"type": "string", "maxLength": 120},
+        {"$ref": "#/$defs/NumberedAction"}
+      ]
+    },
+    "NumberedAction": {
       "type": "object",
       "additionalProperties": false,
       "required": ["n", "kind"],
@@ -904,6 +913,7 @@
         },
         "decision_sha256": {"$ref": "#/$defs/Digest"},
         "chosen": {"$ref": "#/$defs/ChosenAction"},
+        "popup_closed": {"enum": ["select", "suggestion"]},
         "planner_calls": {"type": "array", "maxItems": 0},
         "retry_after_ms": {"type": "integer", "minimum": 0},
         "next_action": {"$ref": "#/$defs/DiagnosticText"},
@@ -937,7 +947,7 @@
         "required": ["status", "dispatch_count", "reason"],
         "properties": {"status": {"const": "REFUSED"}},
         "propertyNames": {"enum": ["status", "dispatch_count", "reason", "next_action",
-                                   "original_request_id", "proposal_id", "chosen"]}
+                                   "original_request_id", "proposal_id", "chosen", "popup_closed"]}
       }
     },
     "McpCompactReply": {
@@ -964,6 +974,10 @@
           "description": "Unnamed visual rows removed from this MCP view in addition to the ordinary target limits."},
         "capabilities": {"type": "object", "description": "A view repeats capabilities when they change for this session on this MCP connection."}
       }
+    },
+    "ViewerNumber": {
+      "description": "The live session viewer's desktop-local number. Omitted when the session has no live managed viewer.",
+      "type": "integer", "minimum": 1, "maximum": 4294967295
     },
     "Reply": {
       "type": "object",
@@ -1020,6 +1034,7 @@
         "result": {
           "type": "object",
           "properties": {"chosen": {"$ref": "#/$defs/ChosenAction"}, "human_return": {"$ref": "#/$defs/HumanReturn"},
+            "popup_closed": {"enum": ["select", "suggestion"]},
             "ready_view": {"description": "Recovery when the default first view could not be captured.",
                            "const": "First view unavailable. Call standpoint_observe."},
             "observation": {
@@ -1116,9 +1131,16 @@
         {
           "description": "A nested open view is bound by the raw session context in the same result.",
           "if": {"properties": {"ok": {"const": true}, "op": {"const": "standpoint.session.open"}, "code": {"const": "OK"}}},
-          "then": {"properties": {"result": {"dependentSchemas": {"observation": {
+          "then": {"properties": {"result": {"properties": {"window": {"$ref": "#/$defs/ViewerNumber"}},
+            "dependentSchemas": {"observation": {
             "required": ["context"], "properties": {"context": {"$ref": "#/$defs/Session"}}
           }}}}}
+        },
+        {
+          "if": {"properties": {"ok": {"const": true}, "op": {"const": "standpoint.session.list"}, "code": {"const": "OK"}}},
+          "then": {"properties": {"result": {"properties": {"sessions": {"items": {
+            "properties": {"window": {"$ref": "#/$defs/ViewerNumber"}}
+          }}}}}}
         },
         {
           "description": "A receiver open publishes only its closed public receiver state.",

@@ -50,7 +50,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HEADER: usize = 16 * 1024;
+const HEADER: usize = 256 * 1024;
 fn request_kind(op: Option<&str>) -> Kind {
     match op {
         Some("open_owned_browser" | "open_program") => Kind::OwnedOpen,
@@ -456,23 +456,48 @@ impl Control {
     }
 
     fn take_on(path: &Path, frame: &Frame, pin: Option<PeerPin>) -> Result<Self> {
-        let budget = request_budget(Kind::Ordinary);
-        let mut stream = authenticate_budgeted(path, pin, &budget)?;
         let op = Operation::HumanControl {
             session: frame.session.clone(),
             host: frame.host.clone(),
             geometry: frame.geometry_epoch,
             epoch: frame.control_epoch,
         };
+        let (control, _) = Self::request(path, pin, op)?;
+        require(
+            frame.control_epoch.checked_add(1) == Some(control.epoch),
+            "invalid_reply",
+        )?;
+        Ok(control)
+    }
+
+    pub fn take_viewer(
+        path: &Path,
+        pin: PeerPin,
+        session: &str,
+        host: &str,
+    ) -> Result<(Self, u64)> {
+        let op = Operation::HumanControl {
+            session: session.into(),
+            host: host.into(),
+            geometry: 0,
+            epoch: 0,
+        };
+        let (control, result) = Self::request(path, Some(pin), op)?;
+        let geometry = result["geometry_epoch"]
+            .as_u64()
+            .ok_or_else(|| Fault::refuse("invalid_reply"))?;
+        Ok((control, geometry))
+    }
+
+    fn request(path: &Path, pin: Option<PeerPin>, op: Operation) -> Result<(Self, Value)> {
+        let budget = request_budget(Kind::Ordinary);
+        let mut stream = authenticate_budgeted(path, pin, &budget)?;
         let result = exchange(&mut stream, &op, &budget)?;
         let epoch = result["control_epoch"]
             .as_u64()
             .ok_or_else(|| Fault::refuse("invalid_reply"))?;
-        require(
-            result["holder"] == "human" && frame.control_epoch.checked_add(1) == Some(epoch),
-            "invalid_reply",
-        )?;
-        Ok(Self { stream, epoch })
+        require(result["holder"] == "human", "invalid_reply")?;
+        Ok((Self { stream, epoch }, result))
     }
     pub fn input(&mut self, input: crate::authority::custody::Input) -> Result<Value> {
         let returning = matches!(input, crate::authority::custody::Input::Return);
@@ -784,7 +809,7 @@ fn run_capabilities() -> Value {
     caps["max_request_bytes"] = json!(run::MAX_REQUEST_BYTES);
     caps["max_reply_bytes"] = json!(run::MAX_REPLY_BYTES);
     caps["max_receipt_bytes"] = json!(run::MAX_RECEIPT_BYTES);
-    caps["max_steps"] = json!(run::MAX_STEPS);
+    caps["max_steps"] = json!(run::PUBLIC_STEPS);
     // Unoffered actions and direct select steps refuse before input.
     // A first click can infer an effect when its proof route is unavailable.
     // Enter still requires its requested route before input.
@@ -975,7 +1000,7 @@ fn run_budget(
     wire: Option<&WireBudget>,
 ) -> RequestBudget {
     let budget = match request {
-        run::Request::Execute(plan) if plan.long_page_wait() => budget.for_long_run(),
+        run::Request::Execute(_) => budget.for_long_run(),
         _ => budget,
     };
     let budget = wire.map_or(budget, |wire| budget.admit_wire(wire));
@@ -3764,6 +3789,17 @@ fn handle_queued<'a>(
         drop(guard);
         return respond(&mut s, Err(error));
     }
+    let owner = session.and_then(|id| state.run_owner(id));
+    if (action.is_some()
+        || matches!(op, Operation::Propose { .. })
+        || observation
+            .as_ref()
+            .is_some_and(|(_, kind)| *kind != crate::authority::Observation::View))
+        && owner.is_some_and(Owner::taking)
+    {
+        drop(guard);
+        return respond(&mut s, Err(Fault::refuse("session_busy")));
+    }
     let rejoin = matches!(op, Operation::Rejoin { .. });
     if let Operation::Propose { proposal } | Operation::Rejoin { proposal } = op {
         let principal = if req.proposal_control {
@@ -3822,27 +3858,37 @@ fn handle_queued<'a>(
     } = op
     {
         let _flight = flights.enter(&session);
-        let reservation = state.reserve(&session, &host);
-        if reservation
+        let viewer = viewer_window(p.pid());
+        let owner = owner.filter(|_| host == state.incarnation).cloned();
+        let keeper = viewer.as_ref().map(|_| p.pid());
+        let requested = (geometry, epoch);
+        let current = keeper.is_some() && requested == (0, 0);
+        let reservation = owner
             .as_ref()
-            .is_err_and(|error| error.code == "session_busy")
-            && let Some(binding) = flights.runs.get(&session)
-            && let Ok(owner) = state.run_job(&binding.principal, &session, budget).owner()
+            .map_or(Ok(()), |o| o.request_take(keeper))
+            .and_then(|_| state.reserve(&session, &host));
+        // A refused reservation must release its request before observers enter.
+        let mut guard = Some(guard);
+        let taken = reservation.and_then(|lease| {
+            drop(guard.take());
+            let (geometry, epoch) = if current { lease.epochs } else { requested };
+            lease.acquire(geometry, epoch, keeper.is_some())
+        });
+        if let Some(owner) = owner
+            && !matches!(&taken, Err(e) if matches!(e.code.as_str(), "session_busy" | "held_input" | "stale_view"))
         {
-            // The viewer's normal busy retry can acquire once the read yields.
-            owner.yield_page_wait();
+            owner.clear_take(p.pid());
         }
         drop(guard);
-        let viewer = viewer_window(p.pid());
-        let (lease, epoch) =
-            match reservation.and_then(|lease| lease.acquire(geometry, epoch, viewer.is_some())) {
-                Ok(pair) => pair,
-                Err(error) => return respond(&mut s, Err(error)),
-            };
-        send_reply(
-            &mut s,
-            Ok((json!({"holder":"human","control_epoch":epoch}), vec![])),
-        )?;
+        let (lease, epoch) = match taken {
+            Ok(pair) => pair,
+            Err(error) => return respond(&mut s, Err(error)),
+        };
+        let mut granted = json!({"holder":"human","control_epoch":epoch});
+        if current {
+            granted["geometry_epoch"] = json!(lease.epochs.0);
+        }
+        send_reply(&mut s, Ok((granted, vec![])))?;
         loop {
             wait_message(&s, stop, || {
                 if viewer.as_ref().is_some_and(|viewer| {
@@ -4504,13 +4550,19 @@ mod budget_tests {
                         .remove("_native_timing")
                         .unwrap();
                 }
-                let sent = reply(&mut server, &id, Ok((value.clone(), body.clone())), end);
+                let output = Ok((value.clone(), body.clone()));
                 if !fits {
-                    assert_eq!(sent.unwrap_err().code, "invalid_length");
+                    assert_eq!(
+                        reply(&mut server, &id, output, end).unwrap_err().code,
+                        "invalid_length"
+                    );
                     continue;
                 }
-                sent.unwrap();
-                let response: Reply<Value> = header(&mut client, end).unwrap();
+                let response: Reply<Value> = thread::scope(|scope| {
+                    let receiver = scope.spawn(|| header(&mut client, end));
+                    reply(&mut server, &id, output, end).unwrap();
+                    receiver.join().unwrap().unwrap()
+                });
                 let mut delivered = response.result.unwrap();
                 let transient = delivered.as_object_mut().unwrap().remove("_native_timing");
                 assert_eq!(response.native_timing.or(transient).is_some(), keeps_timing);

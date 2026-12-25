@@ -171,7 +171,6 @@ def manifest(out: Path, wheel: Path, installer: Path, helper: Path, wheelhouse: 
     return result
 
 
-DISPLAY_RANGE = "140-159"
 X86_TAG = "cp312-abi3-linux_x86_64"
 X86_SOABI = "abi3"
 # Releases published before the stable-ABI wheel; they keep the exact interpreter rule.
@@ -768,7 +767,7 @@ def _private_env(directory):
         path.mkdir(mode=0o700)
     return {"HOME": str(home), "XDG_CONFIG_HOME": str(config), "XDG_RUNTIME_DIR": str(runtime),
             "XDG_DATA_HOME": str(home / ".local/share"), "XDG_CACHE_HOME": str(home / ".cache"),
-            "XDG_STATE_HOME": str(home / ".local/state"), "STANDPOINT_DISPLAY_RANGE": DISPLAY_RANGE,
+            "XDG_STATE_HOME": str(home / ".local/state"),
             "DISPLAY": "", "WAYLAND_DISPLAY": "", "XAUTHORITY": "", "DBUS_SESSION_BUS_ADDRESS": ""}
 
 
@@ -886,11 +885,10 @@ def _smoke(launcher, work, runs, env, expected_revision):
                                  pace={"min_interval_ms": 0}, risk_ceiling="preparar")
             editor = _EditorProbe(client, opened["context"])
             try:
-                first, last = map(int, DISPLAY_RANGE.split("-"))
                 endpoint = opened["context"].get("display_endpoint")
                 display = re.fullmatch(r"display:([1-9][0-9]{0,4})", endpoint) if isinstance(endpoint, str) else None
-                _require(display and first <= int(display[1]) <= last,
-                         f"gedit did not use a private display: expected {DISPLAY_RANGE}, got {endpoint!r}")
+                _require(display and 121 <= int(display[1]) <= 65535,
+                         f"gedit did not use a private display: got {endpoint!r}")
                 _require(opened.get("state") in ("AGENT", "VISUAL_ONLY"),
                          f"gedit did not reach AGENT or VISUAL_ONLY: state={opened.get('state')!r}")
                 editor.act("type", "visible-buffer-insert", text=marker)

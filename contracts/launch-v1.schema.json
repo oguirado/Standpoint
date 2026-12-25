@@ -118,7 +118,7 @@
     "Browser": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "executable", "profile", "url"],
+      "required": ["kind", "url"],
       "properties": {
         "kind": {"const": "browser"},
         "executable": {"$ref": "#/$defs/Executable"},

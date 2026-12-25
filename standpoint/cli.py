@@ -11,6 +11,7 @@ from dataclasses import asdict, replace
 import fcntl
 from functools import partial
 import grp
+from itertools import chain
 import json
 import math
 import os
@@ -55,8 +56,9 @@ from standpoint.runtime_identity import (
     checkout_revision,
 )
 from standpoint.session import (
-    ENV, TIMEOUT, AttachedFixture, LaunchPrerequisiteError, ROOT, _display_address, _display_paths,
-    _host_socket, _private_directory_unavailable, _require_private_mode, _reserve_display, _x_socket_absent,
+    ENV, TIMEOUT, AttachedFixture, DisplayRangeExhausted, LaunchPrerequisiteError, ROOT, _display_address, _display_paths,
+    _host_socket, _private_directory_unavailable, _require_private_mode, _reserve_display as _reserve_display_candidates,
+    _x_socket_absent,
     digest, fixture_manifest, json_bytes,
     private_directory, program_screen, program_seed_name, require,
 )
@@ -69,6 +71,7 @@ OPERATION_ERRORS = (WireError, OSError, ValueError, TimeoutError, subprocess.Sub
 VIEWER_TOOLS = ("Xvfb", "openbox", "xmessage", "xdotool")
 GRAPHICAL_VM_TOOLS = ("Xvfb", "dbus-daemon")
 VIEWER_ENV = {"LANG": "C.UTF-8", "PATH": os.defpath}
+BOARD_LETTERS = tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 CALLER_DISPLAY = re.compile(r"(?:unix)?:([0-9]+)(?:\.0)?")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DEFAULT_MAX_RETAINED_RUNS = 16
@@ -229,15 +232,18 @@ def _parser(*, host_errors=False):
                      help=argparse.SUPPRESS)
     run.add_argument("--reset-stratum", choices=("cold", "warm"), default="cold", help="record the episode reset stratum in its evidence")
     mcp = commands.add_parser("mcp", help="serve Standpoint tools over stdio")
+    mcp.add_argument("--board", choices=BOARD_LETTERS, metavar="LETTER",
+                     help="group this conversation's desktop windows under one capital letter")
     mcp.add_argument("--receiver-grant", type=Path,
                      help="allow one handoff from an operator-selected private receiver JSON file")
     mcp.add_argument("task", nargs="?", help=argparse.SUPPRESS)
     control = commands.add_parser("control", help="dispatch Standpoint control requests as JSON lines")
     control.add_argument("task", nargs="?", help=argparse.SUPPRESS)
     for command in (mcp, control):
-        command.add_argument("--viewer", choices=("private", "desktop", "none"), default="none",
-                             help="none (default), a live window on this desktop for each new session, "
-                                  "or a passive viewer on a private Xvfb seat")
+        command.add_argument("--viewer", choices=("private", "desktop", "none"),
+                             default="desktop" if command is mcp else "none",
+                             help="a live desktop window (default for mcp), a private Xvfb viewer, "
+                                  "or none (default for control)")
         command.epilog = (
             "Task-free sessions retain the newest proved-closed runs. Set STANDPOINT_MAX_RETAINED_RUNS "
             "to a nonnegative decimal integer (0 prunes every proved-closed run). "
@@ -1020,7 +1026,7 @@ class _Display:
                  run_fd=None, reservation=None, viewer_stdout=None):
         check = cancel.check if check is None else check
         check()
-        self.name = name = _private_display() if name is None else name
+        self.name = name = _private_display(stack) if name is None else name
         self.processes, self._targets, self._sup_buf, self._closed = [], {}, b"", False
         self.work_name = self.work_id = self.auth_id = self.supervisor = None
         if not managed:
@@ -1238,7 +1244,7 @@ class _SessionViewer:
 
     def __init__(self):
         self.reservation, self.display = ExitStack(), ExitStack()
-        self.name = self.seat = self.viewer_pid = self.viewer_start = self.run_fd = None
+        self.name = self.seat = self.viewer_pid = self.viewer_start = self.run_fd = self.number = None
         self._done = set()
 
     def start(self, allocation):
@@ -1272,7 +1278,12 @@ class _SessionViewer:
         finally:
             os.close(viewer_r)
         return {"status": "passive", "display": seat.name, "xauthority": str(seat.auth),
-                "pid": self.viewer_pid, "xid": ready, "paint": paint}
+                "pid": self.viewer_pid, "xid": ready, "paint": paint, "window": self.number}
+
+    @property
+    def window(self):
+        if self.number is not None and _process_start(self.viewer_pid) == self.viewer_start:
+            return self.number
 
     def _first_paint(self, fd, binding, end):
         ready, pending = None, b""
@@ -1281,7 +1292,9 @@ class _SessionViewer:
                                            timeout_msg="viewer paint unproved")
             if row.get("event") == "ready":
                 ready = row.get("xid")
-                require(positive(ready) and row.get("pid") == self.viewer_pid, "foreign viewer receipt")
+                self.number = row.get("window")
+                require(positive(ready) and row.get("pid") == self.viewer_pid and positive(self.number),
+                        "foreign viewer receipt")
             elif row.get("event") == "paint" and row.get("visible") is True:
                 require(ready is not None and row.get("session") == binding["session"]
                         and row.get("host") == binding["host"]
@@ -1369,29 +1382,40 @@ def _window_line(session, reason=None):
 class _DesktopWindow:
     """Show a session in a live window on the display of whoever started this command."""
 
-    process = None
+    process = number = None
+
+    @property
+    def window(self):
+        if self.process is not None and self.process.poll() is None:
+            return self.number
 
     def start(self, allocation, focus="quiet"):
-        display = CALLER_DISPLAY.fullmatch(os.environ.get("DISPLAY", ""))
-        require(display is not None, "a window needs a local X display in DISPLAY")
+        display = os.environ.get("DISPLAY", "")
+        require(CALLER_DISPLAY.fullmatch(display) or re.fullmatch(r"localhost:[0-9]+(?:\.0)?", display),
+                "a window needs a local X display or an SSH-forwarded localhost display in DISPLAY")
         binding = allocation.binding
         argv = [_viewer_binary(), "--socket", allocation.socket, "--session", binding["session"],
-                "--display", f":{display[1]}", "--xauthority",
+                "--display", display, "--xauthority",
                 os.environ.get("XAUTHORITY") or Path.home() / ".Xauthority",
                 "--target", f"{binding['display']},{binding['xauthority']}", "--window", focus]
         # The window may outlive this command, so its log is not a file of the run.
+        env = VIEWER_ENV.copy()
+        if board := getattr(allocation, "board", None):
+            env["STANDPOINT_BOARD"] = board
         with os.fdopen(os.memfd_create("viewer"), "w+b") as log:
-            self.process = subprocess.Popen(argv, env=VIEWER_ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            self.process = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                             stderr=log, start_new_session=True)
             with self.process.stdout as ready:
                 try:
                     event, _ = _read_json_line(ready.fileno(), b"", time.monotonic() + 5, name="viewer")
-                    require(event.get("event") == "ready", "the viewer ended before it showed its window")
+                    require(event.get("event") == "ready" and event.get("pid") == self.process.pid
+                            and positive(event.get("window")), "the viewer ended before it showed its window")
+                    self.number = event["window"]
                 except WireError as error:
                     self.close()
                     log.seek(0)
                     raise WireError(log.read(4096).decode(errors="replace").strip() or str(error)) from error
-        return {"status": "desktop", "pid": self.process.pid}
+        return {"status": "desktop", "pid": self.process.pid, "window": self.number}
 
     def close(self, *, dispose=False):
         if self.process is not None:
@@ -1423,6 +1447,7 @@ def _live_sessions():
             run = Path(argv[argv.index("--work-dir") + 1]).parent
             private_directory(run)
             opened = json.loads((run / "allocation.json").read_bytes())
+            board = opened.get("board")
             binding, host = opened["session"], opened["resources"]["host"]
             socket = host["socket"]
             require(host["pid"] == int(process.name) and binding["mode"] == "owned", "foreign resident")
@@ -1438,6 +1463,7 @@ def _live_sessions():
         holder = "none" if status.get("input_fenced") else status["holder"]
         yield SimpleNamespace(
             id=binding["session"], binding=binding, socket=socket["path"],
+            board=board if board in BOARD_LETTERS else None,
             control={"ai": "AI", "human": "human"}.get(holder, "none"),
             title="".join(filter(str.isprintable, title)) or Path(binding["binding"]["executable"]).name)
 
@@ -1650,7 +1676,8 @@ class _RunViewer:
         require(type(row) is dict and self._exit is None, "invalid viewer receipt")
         kind = row.get("event")
         if kind == "ready":
-            require(row.keys() == {"event", "pid", "xid"} and self.xid is None
+            require(row.keys() - {"window"} == {"event", "pid", "xid"} and self.xid is None
+                    and ("window" not in row or positive(row["window"]))
                     and positive(row["pid"]) and row["pid"] == self.process.pid
                     and positive(row["xid"]) and row["xid"] <= 0xffffffff, "invalid viewer ready")
             self.xid = self.receipt["viewer_window_id"] = row["xid"]
@@ -2319,13 +2346,69 @@ def _host_exchange_fd(binding):
         yield fd
 
 
-def _private_display():
-    """Choose a candidate for legacy fixtures and viewers with native startup checks."""
-    for _ in range(64):
-        number = 121 + int.from_bytes(os.urandom(2), "big") % (32768 - 121)
-        if not any(os.path.lexists(path) for path in _display_paths(number)):
-            return f":{number}"
-    raise WireError("no unused private display")
+# The native X11 interface reserves displays below 121 and uses u16 numbers.
+_PRIVATE_DISPLAYS = range(121, 1 << 16)
+
+
+class _PrivateDisplayExhausted(DisplayRangeExhausted):
+    @property
+    def next_action(self):
+        return f"{self} Check the X11 and Standpoint owners before opening with a new request ID."
+
+
+def _display_blockers():
+    # This snapshot is diagnostic. The allocator's binds and X11 probes decide admission.
+    with Path("/proc/net/unix").open(encoding="utf-8", errors="surrogateescape") as table:
+        names = {fields[7] for line in table if len(fields := line.rstrip("\n").split(maxsplit=7)) == 8}
+    counts = Counter()
+    for number in _PRIVATE_DISPLAYS:
+        lock, path = _display_paths(number)
+        if os.fsdecode(_display_address(number)).replace("\0", "@", 1) in names:
+            counts["Standpoint reservations"] += 1
+        elif os.fspath(path) in names or f"@{path}" in names:
+            counts["bound X11 sockets"] += 1
+        elif os.path.lexists(lock):
+            counts["X11 locks"] += 1
+        elif os.path.lexists(path):
+            counts["leftover X11 socket paths"] += 1
+    return ", ".join(f"{kind} = {count}" for kind, count in sorted(counts.items()))
+
+
+@contextmanager
+def _reserve_display():
+    first, end = _PRIVATE_DISPLAYS.start, _PRIVATE_DISPLAYS.stop
+    configured = os.environ.get("STANDPOINT_DISPLAY_RANGE")
+    preferred_first, preferred_end = first, end
+    if configured is not None:
+        match = re.fullmatch(r"0*([0-9]{1,5})-0*([0-9]{1,5})", configured)
+        if match is None or not 1 <= int(match[1]) <= int(match[2]) < end:
+            message = f"invalid STANDPOINT_DISPLAY_RANGE: expected FIRST-LAST with 1 <= FIRST <= LAST <= {end - 1}"
+            raise LaunchPrerequisiteError(message, "invalid_display_range", message, stage="display_reservation")
+        preferred_first = max(first, int(match[1]))
+        preferred_end = max(first, int(match[2]) + 1)
+
+    # A cookie and the resident handoff both name the reserved display before Xvfb starts.
+    numbers = chain(range(preferred_end, end), range(first, preferred_first))
+    if preferred_first < preferred_end:
+        start = preferred_first + int.from_bytes(os.urandom(2), "big") % (preferred_end - preferred_first)
+        numbers = chain(range(start, preferred_end), range(preferred_first, start), numbers)
+    with ExitStack() as stack:
+        try:
+            seat = stack.enter_context(_reserve_display_candidates(numbers))
+        except DisplayRangeExhausted as error:
+            blockers = ""
+            with suppress(OSError):
+                blockers = _display_blockers()
+            detail = f"Observed blockers by display ({blockers})." if blockers else "Check for reservations and X11 paths."
+            raise _PrivateDisplayExhausted(
+                f"Private display pool :{first} through :{end - 1} was exhausted. {detail}"
+            ) from error
+        yield seat
+
+
+def _private_display(stack):
+    name, _ = stack.enter_context(_reserve_display())
+    return name
 
 
 def _open_refused(exc, *, program=None):
@@ -3296,11 +3379,12 @@ def _reclaim_transports(runs):
 class _DynamicAllocation:
     """One coordinator actor's private resident, display and application custody."""
 
-    def __init__(self, runs, launch, *, selected_release=None, show_viewer=False, desktop=False):
+    def __init__(self, runs, launch, *, selected_release=None, show_viewer=False, desktop=False, board=None):
         self.runs, self.launch = runs, launch
         self.selected_release = selected_release
         self.show_viewer, self.viewer = show_viewer, None
         self.desktop, self.window_line = desktop, None
+        self.board = board if desktop else None
         suffix = b64encode(uuid4().bytes, altchars=b"-_").decode("ascii").rstrip("=")
         self.run_id = f"s{suffix}"
         self.run = runs / self.run_id
@@ -3421,6 +3505,8 @@ class _DynamicAllocation:
             self.resources[key] = _resource_path(path, info)
 
     def _record(self, filename, **fields):
+        if self.board and filename == "allocation.json":
+            fields["board"] = self.board
         return _publish_output(self.run / filename, {**self.receipt, **fields}, self.run_fd,
                                self.receipt, "receipt_output_error")
 
@@ -3442,6 +3528,10 @@ class _DynamicAllocation:
             self.window_line = _window_line(self.binding["session"], receipt.get("reason"))
         self.resources["viewer"] = receipt
         _publish_output(self.run / "viewer.json", receipt, self.run_fd, self.receipt, "viewer_output_error")
+
+    @property
+    def window(self):
+        return getattr(self.viewer, "window", None)
 
     def _close_viewer(self, *, dispose=False):
         if self.viewer is None:
@@ -3831,7 +3921,7 @@ class _PreparedVmAllocation(_DynamicAllocation):
             require(len(binaries) == 2, "private viewer dependencies unavailable")
             # The endpoint qualification witnesses the viewer as an X11 root child.
             self.seat = _Display(binaries, self.run, None, self.host, check=self._check_paths, name=display,
-                                  managed=False)
+                                  managed=False, reservation=reservation)
             home = self.run / "viewer"
             home.mkdir(mode=0o700)
             bus_path = self.bus_path = self._claim_socket(home / "bus", "viewer_bus_directory")
@@ -4203,7 +4293,8 @@ def _serve_control(args, runs, *, selected_release=None):
             return _PreparedVmAllocation(runs, launch, selected_release=selected_release)
         viewer = getattr(args, "viewer", "none")
         return _DynamicAllocation(runs, launch, selected_release=selected_release,
-                                  show_viewer=viewer == "private", desktop=viewer == "desktop")
+                                  show_viewer=viewer == "private", desktop=viewer == "desktop",
+                                  board=getattr(args, "board", None))
 
     with cancel.signals():
         for name, reason in _reclaim_transports(runs).items():

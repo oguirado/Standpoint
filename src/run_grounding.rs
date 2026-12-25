@@ -954,7 +954,7 @@ impl VisualGuard<'_> {
                     && action.point() == Some(self.point)
                     && action.hold.as_ref() == Some(hold)
             }
-            RunAction::Type { text } => {
+            RunAction::Type { text, .. } => {
                 action.kind == "type_visible" && action.text.as_ref() == Some(text)
             }
             RunAction::Key { keysym } => {
@@ -2475,6 +2475,31 @@ impl Grounding<'_> {
             Key::Field(_) => {
                 let r = match relation {
                     None => anchor,
+                    Some(Relation::Child {
+                        anchor: Anchor::Step(_),
+                        role,
+                        name,
+                    }) if !name.trim().is_empty() => {
+                        let parent = anchor
+                            .browser_field()
+                            .ok_or_else(|| Fault::refuse("look_first"))?
+                            .backend();
+                        let child = unique(
+                            rows.iter().filter(|row| {
+                                row.browser_field().is_some_and(|field| {
+                                    field.popup_parent() == Some(parent)
+                                        && field.popup_child(role, name)
+                                })
+                            }),
+                            "look_first",
+                        )
+                        .map_err(|_| Fault::refuse("look_first"))?;
+                        require(
+                            by_key(self.targets.expected(), &child.key)?.native == child.native,
+                            "look_first",
+                        )?;
+                        child
+                    }
                     Some(Relation::FocusSuccessor { .. }) => {
                         let (from, to) = self
                             .targets
@@ -2615,7 +2640,7 @@ impl Grounding<'_> {
         let (f, bytes, _) = self.live()?;
         let frame = extent(f.width, f.height);
         require(contains(frame, area), "outside_frame")?;
-        let edit = if !step.is_read()
+        let checked = if !step.is_read()
             && let Some(browser) = &self.binding.owned_browser
         {
             let field = by_key(self.targets.expected(), &selected.previous)?
@@ -2632,13 +2657,29 @@ impl Grounding<'_> {
                 .offer_popups
                 .as_deref()
                 .ok_or_else(|| Fault::refuse("stale_frame"))?;
+            let at = browser
+                .publication
+                .as_ref()
+                .filter(|at| at.frame == f.frame_id)
+                .ok_or_else(|| Fault::refuse("stale_frame"))?;
+            let dismissible = !at.popups.is_empty()
+                && at.fields.as_deref().is_some_and(|fields| {
+                    fields.iter().any(|row| {
+                        row.row["focused"] == true
+                            && row.row.get("select").is_some()
+                            && row.backend() != field.backend()
+                    })
+                });
             let covered = popups.iter().any(|&p| x11::covers(p, field.center()));
             let select = field.row.get("select").is_some();
             let requested = matches!(step.expect, Some(Expect::Delivery {}));
             require(
-                (!select || step.wait_until.is_some() && !requested)
+                (!select
+                    || action == "type"
+                        && matches!(step.expect, Some(Expect::Value {} | Expect::Inferred {}))
+                    || step.wait_until.is_some() && !requested)
                     && browser_actions(
-                        browser.click && !covered,
+                        browser.click && (!covered || dismissible),
                         browser.type_text,
                         browser.key,
                         field,
@@ -2654,22 +2695,17 @@ impl Grounding<'_> {
                 "unsupported_expectation",
             )?;
             if action == "click" {
-                let at = browser
-                    .publication
-                    .as_ref()
-                    .filter(|at| at.frame == f.frame_id)
-                    .ok_or_else(|| Fault::refuse("stale_frame"))?;
                 let live = at.field(&selected.row.id)?;
                 require(
-                    !at.popups.iter().any(|&p| x11::covers(p, live.center())),
+                    dismissible || !at.popups.iter().any(|&p| x11::covers(p, live.center())),
                     "stale_browser_target",
                 )?;
             }
-            edit
+            edit || select && action != "click" || dismissible && action == "click"
         } else {
             false
         };
-        let surface = if edit {
+        let surface = if checked {
             // The CDP edit path qualifies the hit, focus and crop before input.
             None
         } else {
@@ -2702,6 +2738,9 @@ impl Grounding<'_> {
         let Some(field) = row.browser_field().filter(|field| field.editable()) else {
             return Ok(None);
         };
+        if field.row.get("select").is_some() && proof["kind"] == "select_value" {
+            return Ok(None);
+        }
         let (kind, pad) = match &guard.step.action {
             RunAction::Click {} => ("focused_control", 8),
             RunAction::Type { .. } => ("field_value", 0),
@@ -2936,8 +2975,11 @@ impl Grounding<'_> {
                 !proof.is_null() && proof["kind"] != "unproved",
                 "unjoined_effect",
             )?;
-            if proof["kind"] == "modal_opened" {
-                // A dialog pauses the page and has its own observation.
+            if proof["kind"] == "modal_opened"
+                || matches!(guard.step.action, RunAction::Type { .. })
+                    && proof["kind"] == "document_changed"
+            {
+                // No target set survives a dialog or a document replacement.
                 self.retire();
                 return Ok(proof);
             }

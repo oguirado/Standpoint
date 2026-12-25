@@ -31,7 +31,7 @@ _EFFECTS = {
     "structured-list-detail": ("state_changed", {"click"}),
     "painted-target-selection": ("state_changed", {"click"}),
     "form-submitted": ("state_changed", {"click", "key"}),
-    "structured-document-change": ("state_changed", {"click", "key"}),
+    "structured-document-change": ("state_changed", {"click", "key", "type"}),
     "structured-dom-change": ("state_changed", {"click"}),
     "download-started": ("state_changed", {"click", "key", "click_at", "double_click", "key_visible", "type_visible"}),
     "structured-modal-opened": ("state_changed", {"click", "key", "type"}),

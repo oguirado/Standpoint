@@ -1626,7 +1626,7 @@
           ]
         },
         {
-          "start": "window_type",
+          "start": "window_atom",
           "summary": "Classifies windows, origin and ownership and inspects drawable and pointer geometry.",
           "links": [
             [

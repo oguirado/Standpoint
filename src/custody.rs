@@ -101,6 +101,7 @@ fn keyboard_layout(x: &X) -> Result<(Vec<u32>, Vec<u8>)> {
 }
 
 pub(crate) struct Lease {
+    pub(crate) epochs: (u64, u64),
     began: Instant,
     layout: Option<(Vec<u32>, Vec<u8>)>,
     ledger: Arc<Ledger>,
@@ -146,6 +147,7 @@ impl Service {
         }
         b.holder = Holder::Taking(id.clone());
         Ok(Lease {
+            epochs: (b.geometry, b.control),
             began: Instant::now(),
             layout: None,
             binding: handle.clone(),

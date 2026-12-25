@@ -55,7 +55,7 @@ shared_config() {
 entry() {
     jq -e --arg viewer "$viewer" --arg config "${2-}" '
         .mcpServers.standpoint |= (
-            .env |= del(.DISPLAY, .XAUTHORITY, .WAYLAND_DISPLAY, .DBUS_SESSION_BUS_ADDRESS) |
+            .env |= del(.DISPLAY, .XAUTHORITY, .WAYLAND_DISPLAY, .DBUS_SESSION_BUS_ADDRESS, .STANDPOINT_DISPLAY_RANGE) |
             (if $config == "" then . else .env.XDG_CONFIG_HOME = $config end) |
             .args |= ((if .[-2] == "--viewer" then .[:-2] else . end) +
                 (if $viewer == "" then [] else ["--viewer", $viewer] end))
@@ -80,13 +80,15 @@ already_installed() {
     printf '%s\n' "$printed"
     say "Standpoint $tag is already installed."
 }
-sync_skills() {
-    [ -z "$no_skill" ] || return 0
-    /usr/bin/python3 -IBS - "$HOME" "$base/$tag" "$uninstall" <<'PY' >&2
+sync_install_files() {
+    /usr/bin/python3 -IBS - "$HOME" "$base/$tag" "$uninstall" "$no_skill" <<'PY' >&2
 from hashlib import sha256
 from io import BytesIO
+import json
 import os
 from pathlib import Path
+import re
+from shlex import quote
 from tempfile import NamedTemporaryFile
 from zipfile import ZipFile, ZipInfo
 import sys
@@ -99,11 +101,12 @@ created = "user.standpoint-quick"
 def seal(lines):
     return marker + sha256(b"".join(lines)).hexdigest().encode() + b"\n"
 
-def publish(path, write, *, replace):
+def publish(path, write, *, replace, mode=0o600):
     with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
             write(stream)
+            os.fchmod(stream.fileno(), mode)
             stream.close()
             if replace:
                 temporary.replace(path)
@@ -138,6 +141,85 @@ def remove_directory(path):
             path.rmdir()
     except OSError:
         pass
+
+def launcher_entry(tag):
+    cache = tag / "mcp.json"
+    if tag.name == "home" or tag.is_symlink() or cache.is_symlink() or not cache.is_file():
+        return None
+    try:
+        entry = json.loads(cache.read_bytes())["mcpServers"]["standpoint"]
+        command = Path(entry["command"])
+        active = (tag / "native/current/app/bin/standpoint").resolve(strict=True)
+        if (command.is_absolute() and command.resolve(strict=True) == active
+                and active.is_relative_to(tag / "native") and active.is_file() and os.access(active, os.X_OK)):
+            return entry
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return None
+
+def release_order(tag):
+    match = re.fullmatch(r"v?(\d+(?:\.\d+)*)(?:-(.+))?", tag.name)
+    if match is None:
+        return (), False, (), (tag / "mcp.json").stat().st_mtime_ns
+    version, pre = match.groups()
+    identifiers = tuple((False, int(part)) if part.isdecimal() else (True, part)
+                        for part in pre.split(".")) if pre else ()
+    return tuple(map(int, version.split("."))), pre is None, identifiers, 0
+
+def sync_launcher():
+    path = home / ".local/bin/standpoint"
+    present = path.exists()
+    if any(part.is_symlink() for part in (path, path.parent, path.parent.parent)):
+        print(f"Kept {path} (foreign or edited).")
+        return
+    lines = path.read_bytes().splitlines(keepends=True) if path.is_file() else []
+    if present and (len(lines) < 3 or lines[1] != seal(lines[:1] + lines[2:])):
+        print(f"Kept {path} (foreign or edited).")
+        return
+    selected = target
+    if removing:
+        if not present or lines[2] != f"# {json.dumps(str(target))}\n".encode():
+            return
+        candidates = [(tag, entry) for tag in target.parent.iterdir() if (entry := launcher_entry(tag))]
+        if not candidates:
+            path.unlink()
+            remove_directory(path.parent)
+            remove_directory(path.parent.parent)
+            return
+        selected, entry = max(candidates, key=lambda candidate: release_order(candidate[0]))
+    else:
+        entry = launcher_entry(target)
+        if entry is None:
+            raise ValueError(f"No installed launcher at {target}.")
+
+    script = [f"# {json.dumps(str(selected))}", f"command={quote(entry['command'])}",
+              'if [ -n "${DISPLAY-}" ] && [ -z "${XAUTHORITY+x}" ] && [ -r "$HOME/.Xauthority" ]; then',
+              '    export XAUTHORITY="$HOME/.Xauthority"', 'fi']
+    inherited = {"DISPLAY", "XAUTHORITY", "LANG", "PATH"}
+    script.extend(f"export {quote(f'{key}={value}')}" for key, value in entry["env"].items()
+                  if key not in inherited and not key.startswith("SSH_"))
+    args = entry["args"]
+    if "--runs" in args:
+        runs = quote(args[args.index("--runs") + 1])
+        script.extend(['if [ "${1-}" = mcp ]; then', '    for option do',
+                       '        case $option in --runs|--runs=*) exec "$command" "$@";; --) break;; esac',
+                       '    done', '    shift', f'    set -- mcp --runs {runs} "$@"', 'fi'])
+    script.append('exec "$command" "$@"')
+    first, body = b"#!/bin/sh\n", ("\n".join(script) + "\n").encode()
+    wanted = first + seal((first, body)) + body
+    if b"".join(lines) != wanted or not os.access(path, os.X_OK):
+        home.mkdir(parents=True, exist_ok=True)
+        make_directory(path.parent.parent)
+        make_directory(path.parent)
+        publish(path, lambda stream: stream.write(wanted), replace=present, mode=0o700)
+    if not removing and str(path.parent) not in os.get_exec_path():
+        print("Run Standpoint as ~/.local/bin/standpoint from this shell.")
+
+try:
+    sync_launcher()
+except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+    print(f"Could not manage the Standpoint command: {error}")
+if sys.argv[4]:
+    sys.exit(0)
 
 if removing:
     candidates = [tag for tag in target.parent.iterdir() if tag != target.parent / "home"
@@ -245,7 +327,7 @@ except LaunchPrerequisiteError as error:
     sys.exit(1)
 ' "$config" || say "The printed entry's session directory check did not pass."
     say "Register the printed standpoint entry in your MCP client, then reload and check its status."
-    sync_skills || say "The Standpoint skill step did not finish."
+    sync_install_files || say "The Standpoint command and skill step did not finish."
     [ -z "$viewer" ] || say "For headless use, change --viewer desktop to --viewer none."
     if other_tag_installed; then
         say "Replace the older entry in your MCP client with the entry printed here, then remove the older version with --uninstall --tag OLD_TAG."
@@ -408,7 +490,7 @@ if [ -n "$uninstall" ]; then
     fi
     if [ -d "$target" ]; then
         rm -rf -- "$target"
-        sync_skills || say "The Standpoint skill removal did not finish."
+        sync_install_files || say "The Standpoint command and skill removal did not finish."
     fi
     say "Removed Standpoint $tag. Packages installed with apt and other tags stay."
     say "Persistent configuration stays at $base/home/config."

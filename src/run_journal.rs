@@ -284,6 +284,10 @@ impl Record {
             elapsed_ms: 0,
             evidence_policy: self.evidence_policy.clone(),
             matched: None,
+            chosen: None,
+            options: None,
+            popup_closed: None,
+            value: None,
         })
     }
 
@@ -1327,6 +1331,10 @@ pub(crate) mod overlap {
                 elapsed_ms: 0,
                 evidence_policy: self.header.evidence_policy.clone(),
                 matched: None,
+                chosen: None,
+                options: None,
+                popup_closed: None,
+                value: None,
             }
         }
 

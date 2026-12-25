@@ -96,6 +96,7 @@ SOURCE_ONLY = {
     "docs/CONTEXT.md",
     "docs/RUNBOOK.md",
     "docs/WHY.md",
+    "extras/standpoint-board",
     "install/linux/install.sh",
     "install/linux/quick.sh",
     "install/linux/release.py",

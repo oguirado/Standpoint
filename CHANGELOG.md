@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.0.47 — 2026-12-25
+
+### What you will notice
+
+- **Long office work gets done.** In office jobs of up to 50 minutes, a small open model on one GPU did 96 % of the parts right (403 of 418, 20 jobs), against 81 % with the code of 0.0.46 (677 of 836, 40 jobs) and 53 % with 0.0.45 (223 of 418, 20 jobs). A job took 11 minutes instead of 34 to 37.
+- **A whole form in one step.** The agent types into fields by their name, chooses from lists, replaces what stands there, and presses Save, up to 64 steps in one plan.
+- **It sees every control.** On a screen with 60 fields it was given 27 by name; now all of them, and it is told how many stand above and below the view.
+- **It believes what it sees.** When the screen stood still since the agent looked, the agent presses, and something else changes, the reply says so: `SETTLED`. In our 139 recorded tasks, with 1.2 seconds of thinking before each press, 323 of 382 acts were confirmed instead of 258, and none of 200 presses on dead buttons was.
+- **Take control works at once**, also while the agent waits for a page: 0.2 to 0.8 s in our tests. Before, a request could be lost after five seconds.
+- **Each window has a number** in its title, and the windows of several machines count together. `standpoint mcp` opens the window by itself.
+- **Tables go into LibreOffice Calc in one go**, with accents and `€`.
+- **LibreOffice Calc no longer hangs.** One question of ours made it search 17 billion cells for ever. A dialog that opens on top now gets the keyboard, such as the welcome window of a new LibreOffice.
+- **`standpoint` is a command** after installing, also over `ssh`.
+- **One agent can work in several machines at once.** [How to](docs/AGENT_INSTALL.md#one-ai-several-machines)
+- Leftovers of killed sessions no longer use up the private screens.
+
+### For the agent
+
+- **PICK9** (`2e3b18b6`) `type` on a list chooses the option with that text, alone or in a plan. In long jobs with the code of 0.0.46, 22% of the turns were arrows, Return or Escape for a list, or a refusal because one was open.
+- **PRESS9** (`e5723e53`), **FREE9** (`200bd9c7`) A plan presses any control at any step and may end with the button that sends the form. `request_id` and `dry_run` are optional. A window can be forwarded to another computer with `ssh -Y`.
+- **FORM9** (`b8c27265`) `type` with a target focuses the field and types, in one call. `replace` changes what stands there. If a field was not empty, the receipt says how it reads now. A plan has up to 64 steps, counted as the agent wrote them (before: 16, with the focus of each field counted too).
+- **WIDE9** (`af946e11`) A native message holds 256 KiB instead of 16, so a look names up to about 300 controls. A short reply shows 60 instead of 24. `outside_view` counts the controls above and below. The warning `browser_targets_truncated` came in 96% of the replies of our long jobs with nothing missing, and now comes only when something is. A look took 0.12 s instead of 0.11 on a quiet machine.
+- **STILL9** (`0bb5dde2`) The rule above, for pages, programs, canvases and remote screens. The reply names what changed and where.
+- **HELP9** (`609e04ea`) A look that asks for the picture keeps it when names are asked too. `pageup` and `pagedown` are keys. A refusal for a region that has moved says what to do next.
+- **DELTA9** (`9236b405`) `"view":"changes"` returns only what changed since the last view. One look at a LibreOffice sheet went from 26,042 to 1,034 letters.
+- **CELLS9** (`60bf700c`) `type_visible` takes tabs and line breaks for a sheet, stops after a whole row if a dialog opens, and says how many rows arrived.
+- **PAGE9** (`932fd79b`) The page behind `/sp` is short again. On 95 web tasks with the code of 0.0.46 the shipped page needed 413 and 416 turns, a shorter draft 382 and 388. `{"kind":"scroll","dy":5}` is enough to scroll.
+- **SAY9** (`03c9c441`) If the click into a field arrived and the text did not, the receipt says both; before, it said that nothing was sent.
+- **FOUND9** (`3bb5f15a`) Three faults that explorers found in pages of ours: after a link opened another tab nothing could be done in it; things to drag and the boxes for them had no name; and `click` refused the ID of a mark in the picture that we had given.
+
+### For the person
+
+- **HAND9** (`175b93c7`), **SAY9** (`03c9c441`) A request for control stays until it is granted or withdrawn, also while a click, a text or a key waits for its result. What already arrived keeps its receipt.
+- **NUM9** (`a2b2f6d9`) The lowest free number on the desktop, for as long as the window lives.
+- **ROWS9** (`f3f9dc51`) `standpoint mcp --board A` puts a letter before the number (`A5`), and the optional [`extras/standpoint-board`](extras/standpoint-board) shows one row for each letter. Give the same letter to all machines of one agent.
+
+### Programs and sessions
+
+- **CALC9** (`d38e471d`) Standpoint no longer asks a program for a search through a tree that it has not seen whole (`Collection.GetMatches`). LibreOffice 26.2 on Ubuntu 26.04 used a whole processor for ever and answered no input.
+- **MODAL9** (`5a21c6a5`) A modal window over the window with the keyboard gets the keyboard, and the look shows it in front.
+- **DISP9** (`dcaf26d6`) A private display whose owner is dead is used again after a check that nothing listens on it.
+- **PATH9** (`7f40e121`) The quick installer writes `~/.local/bin/standpoint`. A file there that is not ours is kept.
+
+### Tests
+
+- **What the builds are.** The three measures below used build `0bb5dde2`. After it came the repair for LibreOffice Calc and three small ones for receipts and for taking control. One model, and pages and programs that we made ourselves: your work will differ.
+- **139 recorded tasks**, repeated without a model on three kinds of machine: 133, 130 and 128 were solved, as many as with 0.0.46 on the same machines. They were recorded on another desktop, and some windows have another size on these.
+- **Office jobs** with a small open model (Muse Glimmer 1.5, 30B) on one GPU, up to 50 minutes each: 403 of 418 parts right, 12 of 20 jobs without a mistake, 50 answers a job, on build `0bb5dde2`. A build of an hour before did 777 of 836 parts, 24 of 40 jobs without a mistake; the difference between the two may be chance. With the code of 0.0.46: 677 of 836 parts, 12 of 40 jobs. The mistakes that we looked at were sums, clashes of times and misread data of the model.
+- **Forms with 60 fields on one screen**, ten jobs: on build `0bb5dde2` all ten were done without a mistake (350 of 350 parts). Filling the 60 fields took 13 answers on average and 2 to 4 minutes, against 137 answers and 20 to 25 minutes on an earlier build that named only 27 controls of a page.
+- **95 short web tasks**: 93 solved, 365 answers, 42.5 seconds a task, on build `0bb5dde2`. With 0.0.46 as shipped: 413 and 416 answers, 52 seconds. No task that was solved before is lost.
+- **One agent in three machines.** A strong model did three office jobs, one in each virtual machine, in 6.9 minutes and 20 answers, reading 3.9 million tokens. In one machine, one job after another, it took 11.3 minutes, 70 answers and 6.2 million tokens. Three agents with one machine each took 4.8 minutes and 5.4 million tokens. All nine results were right. One trial of each, on a build shortly before this release.
+
+### Known limits
+
+- `SETTLED` with `screen_answered` says that the screen stood still, that the press went out and that something else changed then. A part of the page that changes by itself at that very moment counts too. The reply names the part that changed.
+- `UNPROVED` still comes when the screen moves by itself, or when less than a second passed between the look and the press.
+- If a page is blocked or its server does not answer, **Take control** can wait until the page moves again, up to the time that the agent gave the step. A text that is already under way is typed to its end first.
+- When the agent types into a field that already held text, the receipt shows up to 80 letters of what stands there now. Fields for passwords, codes and cards are not offered, if the page marks them as such.
+- While you have the control, the agent can still ask for a picture. Close its turn first if you type something that it should not see.
+- Text with accents or symbols does not arrive in Visual Studio Code and other Electron programs; plain letters do. The next version repairs it. These programs name their controls if you add `--force-renderer-accessibility` to `argv`.
+- In programs without names, such as Godot or Blender, a plan of several steps often stops early although each step worked. The reply says what arrived.
+- One connection serves the calls of its sessions one after another. Different machines work side by side.
+- The agent gets names for what is in view. It has to scroll for the rest, and `outside_view` tells how much there is.
+- Selecting a sentence with the mouse still takes a small model between 3 and 35 turns.
+
 ## 0.0.46 — 2026-12-24
 
 ### What you will notice
@@ -42,7 +107,7 @@
 
 ### Tests
 
-On 95 web tasks with a small local model on one GPU and 32 tasks in flight, release testers measured 459 and 457 turns on 0.0.45 and 392 and 391 with the skill page, solving 94 in each pass. The model read 14% less text and used 11% fewer turns with one highly variable task excluded. With both the skill and the view after a plan, the two passes took 390 and 395 turns.
+On 95 web tasks with a small local model on one GPU and 32 tasks in flight, release testers measured 459 and 457 turns on 0.0.45 and 392 and 391 with an earlier draft of the skill page, solving 94 in each pass. The model read 14% less text and used 11% fewer turns with one highly variable task excluded. With both the skill and the view after a plan, the two passes took 390 and 395 turns.
 
 In the first agent session for a person, a tester used a chat site for 20 minutes on 0.0.45. All 41 delivered actions reached the right control, each once, and 446,370 tokens passed through the agent's context. A second session has not been measured.
 
@@ -423,7 +488,7 @@ The Product integration range is `ce1570a..deeb1ca`. `lab.lock` matches the Lab 
 
 ### Runs
 
-- **BRAKE1** Browser and Program Runs now send a press only as the first step, with later steps still able to wait, assert, scroll, focus an editor, type and use its supported editing keys. A later press that v0.0.40 could send now stops with `STOPPED`, `look_first` and `dispatch_count: 0`, preserving earlier steps (timing not measured, Product `17e7d2f`, Lab `fe267c0` and `290771f`) [CITED]. [Press only in the first step](docs/RUNBOOK.md#press-only-in-the-first-step)
+- **BRAKE1** Browser and Program Runs now send a press only as the first step, with later steps still able to wait, assert, scroll, focus an editor, type and use its supported editing keys. A later press that v0.0.40 could send now stops with `STOPPED`, `look_first` and `dispatch_count: 0`, preserving earlier steps (timing not measured, Product `17e7d2f`, Lab `fe267c0` and `290771f`) [CITED]. [Press only in the first step](docs/RUNBOOK.md#presses-in-a-plan)
 
 ### Replies
 

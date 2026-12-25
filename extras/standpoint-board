@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Arrange existing Standpoint viewer windows on an X11 desktop."""
+import ctypes as C
+import math
+import os
+import re
+from select import select
+import sys
+import time
+
+if sys.argv[1:]:
+    sys.exit('Usage: standpoint-board (run from an X11 desktop)')
+if C.sizeof(C.c_long) != 8 or sys.byteorder != 'little':
+    sys.exit('standpoint-board requires little-endian 64-bit X11.')
+X, F, fixes, test = map(C.CDLL, ('libX11.so.6', 'libXft.so.2', 'libXfixes.so.3', 'libXtst.so.6'))
+P, L, I, ref = C.c_void_p, C.c_ulong, C.c_int, C.byref
+for fn in X.XOpenDisplay, X.XDefaultVisual, X.XDefaultGC, F.XftFontOpenName, F.XftDrawCreate:
+    fn.restype = P
+for fn in X.XRootWindow, X.XDefaultColormap, X.XCreateSimpleWindow, X.XCreateWindow, X.XInternAtom:
+    fn.restype = L
+D = P(X.XOpenDisplay(None))
+if not D:
+    sys.exit('X11 display unavailable.')
+screen = X.XDefaultScreen(D)
+root, fd = X.XRootWindow(D, screen), X.XConnectionNumber(D)
+if not fixes.XFixesQueryExtension(D, ref(I()), ref(I())) or not fixes.XFixesQueryVersion(D, ref(I()), ref(I())):
+    sys.exit('XFixes root save sets are required.')
+if not test.XTestQueryExtension(D, *(ref(I()) for _ in range(4))):
+    sys.exit('XTEST is required for viewer controls.')
+unit = {'2': 2, '3': 3, '4': 4}.get(os.getenv('GDK_SCALE'), 1)
+W, H = [int(f(D, screen)*.86) for f in (X.XDisplayWidth, X.XDisplayHeight)]
+gap, bar = 10*unit, 36*unit
+bg, panel = 0x101114, 0x1F2125
+errors = []
+
+@C.CFUNCTYPE(I, P, P)
+def failed(_display, event):
+    code = C.c_ubyte.from_address(event+32).value
+    # A client can disappear or become unviewable while the board is focusing it.
+    if code != 3 and (code, C.c_ubyte.from_address(event+33).value) != (8, 42):
+        errors.append(code)
+    return 0
+
+X.XSetErrorHandler(failed)
+
+def check():
+    X.XSync(D, False)
+    if errors:
+        sys.exit(f'X11 request failed: {errors}')
+
+def prop(w, key):
+    kind, fmt, n, tail, data = L(), I(), L(), L(), P()
+    X.XGetWindowProperty(D, w, X.XInternAtom(D, key, False), 0, 262144, False, 0,
+                         ref(kind), ref(fmt), ref(n), ref(tail), ref(data))
+    try:
+        if data and fmt.value == 8:
+            return C.string_at(data, n.value)
+        if data and fmt.value == 32:
+            return tuple((L*n.value).from_address(data.value))
+    finally:
+        if data:
+            X.XFree(data)
+
+def parent(w):
+    r, up, children, count = L(), L(), P(), I()
+    X.XQueryTree(D, w, ref(r), ref(up), ref(children), ref(count))
+    if children:
+        X.XFree(children)
+    return up.value
+
+def geometry(w):
+    a = [I() for _ in range(6)]
+    r = L()
+    X.XGetGeometry(D, w, ref(r), *map(ref, a))
+    X.XTranslateCoordinates(D, w, root, 0, 0, ref(a[0]), ref(a[1]), ref(r))
+    return tuple(i.value for i in a[:4])
+
+def window(p, color):
+    return X.XCreateSimpleWindow(D, p, 0, 0, 1, 1, 0, 0, color)
+
+def title(w):
+    return (prop(w, b'_NET_WM_NAME') or prop(w, b'WM_NAME') or b'').decode(errors='replace')
+
+def viewer(w):
+    if prop(w, b'WM_CLASS') != b'standpoint-viewer\0Standpoint\0':
+        return
+    *parts, identity = title(w).split(' · ')
+    if not re.fullmatch('[a-f0-9]{6}', identity):
+        return
+    if parts and (tag := re.fullmatch('([A-Z])([1-9][0-9]{0,9})', parts[0])):
+        return (identity, tag[1], int(tag[2])), next(iter(parts[1:]), '')
+    numbered = next((p for p in parts[:2] if re.fullmatch('[1-9][0-9]{0,5}', p)), '')
+    if numbered and numbered == parts[0]:
+        parts.pop(0)
+    return (identity, '', int(numbered or 0)), next(iter(parts), '')
+
+def wm_state(w):
+    return (prop(w, b'WM_STATE') or (0,))[0]
+
+board = window(root, bg)
+X.XResizeWindow(D, board, W, H)
+X.XStoreName(D, board, b'Standpoint board')
+delete = L(X.XInternAtom(D, b'WM_DELETE_WINDOW', False))
+X.XSetWMProtocols(D, board, ref(delete), 1)
+X.XSelectInput(D, board, (1<<15)|(1<<17)|(1<<21))
+visual, cmap = P(X.XDefaultVisual(D, screen)), L(X.XDefaultColormap(D, screen))
+font, large = (P(F.XftFontOpenName(D, screen, f'Cantarell:style=Bold:pixelsize={size*unit}'.encode()))
+               for size in (14, 23))
+if not font or not large:
+    sys.exit('Font unavailable.')
+
+def ink(name):
+    col = (L*2)()
+    if not F.XftColorAllocName(D, visual, cmap, name, ref(col)):
+        sys.exit('Color unavailable.')
+    return col
+
+white = ink(b'#ffffff')
+gc = P(X.XDefaultGC(D, screen))
+actions = {'AI has control': ('Take control', ('Tab', '-Tab', 'Return', '-Return')),
+           'You have control': ('Return to AI',
+                                ('Control_L', 'Shift_L', 'Pause', '-Pause', '-Shift_L', '-Control_L'))}
+pending = {'Taking control…': 'AI has control', 'Returning to AI…': 'You have control'}
+active, focused = None, 0
+
+def label(draw, x, text, face=font):
+    data = text.encode()
+    F.XftDrawStringUtf8(draw, ref(white), face, x, 25*unit, data, len(data))
+
+def set_focus(w):
+    X.XSetInputFocus(D, w, 2, 0)
+
+def control(t):
+    X.XGrabServer(D)
+    try:
+        info = viewer(t.xid)
+        if info != (t.identity, t.status) or parent(t.xid) != t.clip:
+            return
+        if t.status not in actions or time.monotonic() < t.sent_until:
+            return
+        keys = [(X.XKeysymToKeycode(D, X.XStringToKeysym(key.lstrip('-').encode())), key[0] != '-')
+                for key in actions[t.status][1]]
+        held = (C.c_ubyte*32)()
+        X.XQueryKeymap(D, held)
+        if any(not key for key, _ in keys) or any(held):
+            return
+        set_focus(t.xid)
+        if input_focus() != t.xid:
+            return
+        # The viewer ignores SendEvent. Its native shortcuts handle the same
+        # control turn as its footer button, including refusals and handback.
+        for key, down in keys:
+            test.XTestFakeKeyEvent(D, key, down, 0)
+        t.sent_until = time.monotonic() + 1
+    finally:
+        X.XUngrabServer(D)
+        X.XFlush(D)
+
+def input_focus():
+    w, revert = L(), I()
+    X.XGetInputFocus(D, ref(w), ref(revert))
+    return w.value
+
+class Tile:
+    def __init__(self, xid, identity, number):
+        self.xid, self.identity, self.number = xid, identity, number
+        self.group = identity[1]
+        self.inside, self.status, self.sent_until = False, '', 0
+        self.header, self.clip = window(board, panel), window(board, panel)
+        self.draw = P(F.XftDrawCreate(D, self.header, visual, cmap))
+        self.shield = X.XCreateWindow(D, self.clip, 0, 0, 1, 1, 0, 0, 2, None, 0, None)
+        X.XSelectInput(D, self.shield, 4 | 8)
+        X.XSelectInput(D, self.header, 4 | 8 | (1<<15))
+        X.XSelectInput(D, xid, (1<<17)|(1<<21)|(1<<22))
+
+    def join(self):
+        info = viewer(self.xid)
+        if not info or info[0] != self.identity or wm_state(self.xid) not in (1, 3):
+            return False
+        self.original = geometry(self.xid)
+        # Root/Map is what restores the client when our connection disappears.
+        fixes.XFixesChangeSaveSet(D, self.xid, 0, 1, 0)
+        check()
+        X.XWithdrawWindow(D, self.xid, screen)
+        deadline = time.monotonic()+2
+        while up := parent(self.xid):
+            if up == root and wm_state(self.xid) == 0:
+                break
+            if time.monotonic() > deadline:
+                sys.exit('Window manager did not release a viewer.')
+            time.sleep(.01)
+        if not up:
+            return False
+        X.XReparentWindow(D, self.xid, self.clip, 0, 0)
+        X.XMapWindow(D, self.xid)
+        check()
+        self.inside = parent(self.xid) == self.clip
+        return self.inside
+
+    def leave(self):
+        X.XReparentWindow(D, self.xid, root, *self.original[:2])
+        X.XMoveResizeWindow(D, self.xid, *self.original)
+        X.XMapWindow(D, self.xid)
+        check()
+        if parent(self.xid) == self.clip:
+            sys.exit('Window manager did not recover a viewer.')
+        fixes.XFixesChangeSaveSet(D, self.xid, 1, 1, 0)
+        self.inside = False
+
+    def destroy(self):
+        F.XftDrawDestroy(self.draw)
+        for child in (self.header, self.clip):
+            X.XDestroyWindow(D, child)
+
+    def paint(self):
+        X.XClearWindow(D, self.header)
+        self.button_x = max(55*unit, self.width-145*unit)
+        if self is active:
+            label(self.draw, gap, 'Back')
+        label(self.draw, 64*unit if self is active else gap, f'{self.group}{self.number}', large)
+        action = actions.get(pending.get(self.status, self.status))
+        if self.inside and action and self.width-self.button_x >= 130*unit:
+            X.XSetForeground(D, gc, 0x383B41)
+            X.XFillRectangle(D, self.header, gc, self.button_x, 4*unit, 108*unit, 28*unit)
+            label(self.draw, self.button_x+8*unit, action[0])
+        left, right = max(0, self.width-25*unit), max(0, self.width-13*unit)
+        top, bottom = 12*unit, 24*unit
+        tip_x, tip_y = (right, top) if self.inside else (left, bottom)
+        X.XSetForeground(D, gc, 0xffffff)
+        X.XDrawLine(D, self.header, gc, left, bottom, right, top)
+        X.XDrawLine(D, self.header, gc, tip_x, tip_y, (left+right)//2, tip_y)
+        X.XDrawLine(D, self.header, gc, tip_x, tip_y, tip_x, (top+bottom)//2)
+        if self.inside and focused == self.xid and self.human():
+            X.XSetForeground(D, gc, 0xffffff)
+            X.XDrawRectangle(D, self.header, gc, 0, 0, self.width-1, self.height-1)
+
+    def place(self, x, y, w, h):
+        self.width, self.height = w, max(h, bar) if self.inside else bar
+        X.XMoveResizeWindow(D, self.header, x, y, w, self.height)
+        X.XMapRaised(D, self.header)
+        self.paint()
+        if not self.inside:
+            X.XUnmapWindow(D, self.clip)
+            return
+        w, h = max(1, w-2), max(1, h-bar-1)
+        X.XMoveResizeWindow(D, self.clip, x+1, y+bar, w, h)
+        X.XMapRaised(D, self.clip)
+        if self is active:
+            X.XUnmapWindow(D, self.shield)
+            X.XMoveResizeWindow(D, self.xid, 0, 0, w, h)
+        else:
+            # Show the fitted picture while keeping the viewer's footer below the clip.
+            sw, sh = max(1, self.original[2]), max(1, self.original[3]-60*unit)
+            k = min(w/sw, h/sh, 1)
+            pw, ph = max(1, round(sw*k)), max(1, round(sh*k))
+            footer = max(32, round(60*min(unit, pw/280 if pw<280 else (pw//70)/4)))
+            X.XMoveResizeWindow(D, self.clip, x+1, y+bar+(h-ph)//2, w, ph)
+            X.XMoveResizeWindow(D, self.xid, (w-pw)//2, 0, pw, ph+footer)
+            X.XMoveResizeWindow(D, self.shield, 0, 0, w, ph)
+            self.shield_input()
+
+    def human(self):
+        return self.status in ('You have control', 'Returning to AI…')
+
+    def shield_input(self):
+        if self is active or self.human():
+            X.XUnmapWindow(D, self.shield)
+        else:
+            X.XMapRaised(D, self.shield)
+
+    def update(self):
+        info = viewer(self.xid)
+        status = info[1] if info and info[0] == self.identity else ''
+        if status != self.status:
+            self.status, self.sent_until = status, 0
+            if self.inside:
+                self.shield_input()
+            self.paint()
+
+tiles = {}
+numbers = set()
+arrived = 0
+empty_draw = P(F.XftDrawCreate(D, board, visual, cmap))
+
+def layout():
+    X.XClearWindow(D, board)
+    if not tiles:
+        label(empty_draw, gap, 'No Standpoint windows')
+    groups = {}
+    for t in tiles.values():
+        groups.setdefault(t.group, []).append(t)
+    if len(groups) > 1:
+        rows = [groups[group] for group in sorted(groups, key=lambda group: (not group, group))]
+    else:
+        cols = max(1, math.ceil(math.sqrt(len(tiles))))
+        row = list(tiles.values())
+        rows = [row[i:i+cols] for i in range(0, len(row), cols)]
+    for i, row in enumerate(rows):
+        cols = len(row) if len(groups) > 1 else len(rows[0])
+        for j, t in enumerate(row):
+            if active and active != t:
+                X.XUnmapWindow(D, t.header)
+                X.XUnmapWindow(D, t.clip)
+            else:
+                dx, dy = (W-gap, H-gap) if active else ((W-gap)//cols, (H-gap)//len(rows))
+                x, y = (0, 0) if active else (j*dx, i*dy)
+                t.place(x+gap, y+gap, max(1, dx-gap), max(1, dy-gap))
+    X.XFlush(D)
+
+def click(t, w, x, y):
+    global active
+    if w == t.shield:
+        active = t
+    elif y >= bar:
+        return
+    elif x >= t.width-34*unit:
+        if t.inside:
+            t.leave()
+        else:
+            t.join()
+        active = None
+    elif t.button_x <= x < t.button_x+108*unit and t.inside and t.width-t.button_x >= 130*unit:
+        control(t)
+        return
+    elif t.inside and x < 60*unit:
+        active = None if active else t
+    else:
+        return
+    layout()
+    set_focus(t.xid if t.inside and (active or t.human()) else board)
+
+X.XMapWindow(D, board)
+layout()
+e = (L*24)()
+a = (I*48).from_buffer(e)
+scan_at = 0
+while True:
+    if time.monotonic() >= scan_at:
+        before = len(tiles)
+        for w in prop(root, b'_NET_CLIENT_LIST') or ():
+            if w not in tiles and (info := viewer(w)) and wm_state(w) in (1, 3):
+                identity, status = info
+                _, group, explicit = identity
+                number = explicit or arrived+1
+                while not group and number in numbers:
+                    number += 1
+                t = Tile(w, identity, number)
+                t.status = status
+                if t.join():
+                    tiles[w] = t
+                    arrived += 1
+                    if not group:
+                        numbers.add(number)
+                else:
+                    t.destroy()
+        if len(tiles) != before:
+            layout()
+        check()
+        scan_at = time.monotonic()+.25
+    if not X.XPending(D):
+        select([fd], [], [], max(0, scan_at-time.monotonic()))
+        continue
+    X.XNextEvent(D, ref(e))
+    kind, w = a[0], e[4]
+    if w == board:
+        if kind == 33 and e[7] == delete.value:
+            break
+        if kind == 22 and (W, H) != (a[14], a[15]):
+            W, H = a[14], a[15]
+            layout()
+        if kind == 12 and not tiles:
+            label(empty_draw, gap, 'No Standpoint windows')
+        if kind == 9 and active and a[11] != 2:
+            set_focus(active.xid)
+        continue
+    if kind == 17 and w in tiles:
+        t = tiles.pop(w)
+        t.destroy()
+        if t is active:
+            active = None
+        layout()
+        continue
+    if kind in (9, 10) and w in tiles:
+        old, focused = focused, input_focus()
+        for xid in {old, focused} & tiles.keys():
+            tiles[xid].paint()
+    for t in tiles.values():
+        if kind == 5 and a[21] == 1 and w in (t.shield, t.header):
+            click(t, w, a[16], a[17])
+            break
+        if kind == 12 and w == t.header:
+            t.paint()
+            break
+        if kind == 28 and w == t.xid:
+            t.update()
+            break
+for t in tiles.values():
+    if t.inside:
+        t.leave()
+X.XCloseDisplay(D)

@@ -10,7 +10,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
     thread::{self, ThreadId},
@@ -144,10 +144,20 @@ struct State {
     revision: u64,
     topology: u64,
     phase: Phase,
-    page_wait: Option<Stop>,
+    /// What only reads now, and why a request for the control ends it.
+    page_wait: Option<(Stop, &'static str)>,
+    // The viewer withdraws by closing its keeper. A dead keeper never reserves a turn.
+    taking: Option<(i32, std::os::fd::OwnedFd)>,
 }
 
 impl State {
+    fn taker(&self) -> Option<i32> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let (pid, fd) = self.taking.as_ref()?;
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
+        (poll(&mut fds, Some(&Timespec::default())) != Ok(1)).then_some(*pid)
+    }
+
     fn live(&self) -> Result<()> {
         self.stopped.map_or(Ok(()), |code| Err(Fault::refuse(code)))
     }
@@ -208,11 +218,38 @@ impl Owner {
         self.stop(&mut self.lock(), "takeover");
     }
 
-    pub(crate) fn yield_page_wait(&self) {
-        let state = self.lock();
-        if let Some(wait) = &state.page_wait {
-            let _ = wait.set("control_requested");
+    pub(crate) fn control(&self) -> Control {
+        Control {
+            owner: self.clone(),
+            stop: Stop::default(),
+        }
+    }
+
+    pub(crate) fn taking(&self) -> bool {
+        self.lock().taker().is_some()
+    }
+
+    pub(crate) fn request_take(&self, keeper: Option<i32>) -> Result<()> {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        let mut state = self.lock();
+        if let Some(active) = state.taker() {
+            return require(Some(active) == keeper, "session_busy");
+        }
+        if let Some(pid) = keeper {
+            let peer = Pid::from_raw(pid).ok_or_else(|| Fault::refuse("peer_pid_unavailable"))?;
+            state.taking = Some((pid, pidfd_open(peer, PidfdFlags::empty())?));
+        }
+        if let Some((wait, reason)) = &state.page_wait {
+            let _ = wait.set(reason);
             self.0.changed.notify_all();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_take(&self, keeper: i32) {
+        let mut state = self.lock();
+        if matches!(state.taking, Some((pid, _)) if pid == keeper) {
+            state.taking = None;
         }
     }
 
@@ -232,17 +269,14 @@ impl Owner {
         require(Instant::now() < clock.work, "deadline")?;
         // Capacity rejects only this request, even while a write awaits its reply.
         require(state.queue.len() < MAX_PENDING, "queue_overflow")?;
-        let stop = Stop::default();
+        let control = self.control();
         state.queue.push_back(Entry {
-            stop: stop.clone(),
+            stop: control.stop.clone(),
             end: clock.work,
             held: false,
         });
         Ok(Ticket {
-            control: Control {
-                owner: self.clone(),
-                stop,
-            },
+            control,
             clock,
             queued,
         })
@@ -256,18 +290,33 @@ pub struct Control {
     stop: Stop,
 }
 
-struct PageWait<'a>(&'a Owner);
+struct PageWait(Owner);
 
-impl Drop for PageWait<'_> {
+impl Drop for PageWait {
     fn drop(&mut self) {
         self.0.lock().page_wait = None;
     }
 }
 
 impl Control {
-    fn page_wait(&self) -> PageWait<'_> {
-        self.owner.lock().page_wait = Some(self.stop.clone());
-        PageWait(&self.owner)
+    fn page_wait(&self, reason: &'static str) -> PageWait {
+        let mut state = self.owner.lock();
+        if state.taker().is_some() {
+            let _ = self.stop.set(reason);
+        }
+        state.page_wait = Some((self.stop.clone(), reason));
+        PageWait(self.owner.clone())
+    }
+
+    pub(crate) fn taking(&self) -> bool {
+        self.owner.taking()
+    }
+
+    pub(crate) fn yield_proof(&self) -> bool {
+        if self.owner.taking() {
+            let _ = self.stop.set("interrupted");
+        }
+        self.stop.get().is_some()
     }
 
     fn interrupt(&self, reason: &'static str) {
@@ -415,6 +464,7 @@ impl Writer {
             end,
             read: step.is_read(),
             page_wait: step.page_wait() || matches!(step.action, Action::Wait {}),
+            reading: OnceCell::new(),
             browser_click: matches!(step.action, Action::Click {})
                 && matches!(step.expect, Some(Expect::State {}))
                 && step.wait_until.is_none(),
@@ -544,10 +594,11 @@ pub trait Source {
 }
 
 pub struct StepWindow<'a> {
-    control: &'a Control,
+    pub(crate) control: &'a Control,
     end: Instant,
     read: bool,
     page_wait: bool,
+    reading: OnceCell<PageWait>,
     browser_click: bool,
     browser_checked: bool,
     ready: Option<(u64, u64)>,
@@ -567,6 +618,13 @@ impl<'writer> StepWindow<'writer> {
 
     pub fn check(&self) -> Result<()> {
         self.live().map(drop)
+    }
+
+    /// The input has its receipt, and the rest of the step only reads. From
+    /// here a request for the control ends the step, also an earlier one.
+    pub(crate) fn acknowledged(&self) {
+        self.reading
+            .get_or_init(|| self.control.page_wait("interrupted"));
     }
 
     fn callback_status<T>(&self, state: &mut State, outcome: &Result<T>) -> Result<()> {
@@ -616,7 +674,9 @@ impl<'writer> StepWindow<'writer> {
     }
 
     pub fn observe<S: Source + ?Sized>(&mut self, source: &mut S) -> Result<S::Output> {
-        let _wait = self.page_wait.then(|| self.control.page_wait());
+        let _wait = self
+            .page_wait
+            .then(|| self.control.page_wait("control_requested"));
         self.ready = None;
         self.browser_checked = false;
         let topology = self.arm(source)?;
@@ -714,6 +774,7 @@ impl<'writer> StepWindow<'writer> {
             return status.and(Err(self.control.owner.stop(state, "event_order")));
         }
         status?;
+        require(state.taker().is_none(), "control_requested")?;
         require(!self.read, "invalid_read_step")?;
         require(!self.dispatched, "already_dispatched")?;
         require(

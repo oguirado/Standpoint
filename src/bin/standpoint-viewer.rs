@@ -46,11 +46,10 @@ const FOOTER: u16 = 60;
 const OBSERVE: Duration = Duration::from_secs(3);
 /// Receipt lines that may wait behind a stalled stdout reader.
 const RECEIPT_QUEUE: usize = 1024;
+const FORWARDED: Duration = Duration::from_millis(100);
 const POLL: Duration = Duration::from_millis(80);
 /// Pace of a desktop window that is hidden, or whose picture stopped changing.
 const STILL: Duration = Duration::from_millis(250);
-/// How long a click on the button may wait for control, its acknowledgement included.
-const TAKE: Duration = Duration::from_secs(5);
 const LIVE: Duration = Duration::from_secs(2);
 const OWNER_REFRESH: Duration = Duration::from_millis(500);
 const WINDOW_CLOSED: &str = "\"window_closed\"\n";
@@ -72,10 +71,10 @@ struct Viewer {
     surface: Option<Surface>,
     frame: Option<Frame>,
     pixels: Vec<u8>,
+    uploaded: Vec<u8>,
     /// The human's turn.
     control: Option<Hold>,
     returning: bool,
-    checking_take: bool,
     keyboard_button: bool,
     owner: Option<(u64, Bar)>,
     owner_since: u64,
@@ -85,8 +84,6 @@ struct Viewer {
     bar: Bar,
     bar_height: u16,
     title: String,
-    /// When no event was waiting. A later click may have waited since then.
-    drained: u64,
     /// A click on the button that has no answer yet.
     asked: Option<Hold>,
     prior_focus: Option<u32>,
@@ -102,6 +99,7 @@ struct Viewer {
     ready: bool,
     dirty: bool,
     repaired: bool,
+    picture_dirty: bool,
     try_early: bool,
     invalidated: Option<&'static str>,
     paints: u64,
@@ -124,6 +122,7 @@ struct Seat {
     authority: PathBuf,
     /// The person's own display, which only this window uses.
     desktop: bool,
+    forwarded: bool,
 }
 /// What a window is for.
 enum Place {
@@ -941,6 +940,8 @@ struct Surface {
     protocols: Atom,
     delete: Atom,
     title_atoms: (Atom, Atom),
+    number: Option<(u32, Atom)>,
+    board: String,
 }
 
 impl Surface {
@@ -1087,11 +1088,24 @@ impl Surface {
             protocols,
             delete,
             title_atoms: (atom(x, b"_NET_WM_NAME")?, atom(x, b"UTF8_STRING")?),
+            number: None,
+            board: if matches!(place, Place::Desktop { .. }) {
+                std::env::var("STANDPOINT_BOARD")
+                    .ok()
+                    .filter(|value| matches!(value.as_bytes(), [b'A'..=b'Z']))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
         })
     }
 
     fn title(&self, x: &X, name: &str) -> Result<()> {
         let (net, utf8) = self.title_atoms;
+        let name = self.number.map_or_else(
+            || name.to_owned(),
+            |(n, _)| format!("{}{n} · {name}", self.board),
+        );
         x.change_property8(PropMode::REPLACE, self.xid, net, utf8, name.as_bytes())?;
         x.change_property8(
             PropMode::REPLACE,
@@ -1105,6 +1119,8 @@ impl Surface {
 
     fn closes(&self, event: &Event) -> bool {
         matches!(event, Event::DestroyNotify(e) if e.window == self.xid)
+            || matches!(event, Event::SelectionClear(e) if e.response_type & 0x80 == 0
+                && e.owner == self.xid && self.number.is_some_and(|(_, atom)| atom == e.selection))
             || matches!(event, Event::ClientMessage(e) if e.window == self.xid
                 && e.type_ == self.protocols && e.format == 32 && e.data.as_data32()[0] == self.delete)
     }
@@ -1116,13 +1132,17 @@ impl Surface {
         (width, height): (u16, u16),
         rgb: &[u8],
         (limit, dim): (usize, bool),
+        previous: Option<&[u8]>,
     ) -> Result<()> {
         let (w, h) = (usize::from(width), usize::from(height));
         let limit = limit / 4 * 4;
         // Core request length includes the 24-byte PutImage header and final protocol padding.
-        let columns = w.min((limit / self.layout.pad * self.layout.pad) / self.layout.bytes);
+        let tile = if previous.is_some() { 64 } else { usize::MAX };
+        let columns = w
+            .min(tile)
+            .min((limit / self.layout.pad * self.layout.pad) / self.layout.bytes);
         require(columns > 0, "image_request_too_small")?;
-        let rows = h.min(limit / self.layout.stride(columns));
+        let rows = h.min(tile).min(limit / self.layout.stride(columns));
         require(rows > 0, "image_request_too_small")?;
         // Tile origins are signed. At the far edge a full tile may overlap its predecessor.
         let (last_x, last_y) = (w - columns, h - rows);
@@ -1137,22 +1157,31 @@ impl Surface {
         loop {
             let mut left = 0;
             loop {
-                for (line, dst) in packed.chunks_exact_mut(stride).enumerate() {
-                    let start = 3 * ((y + line) * w + left);
-                    self.layout.row(&rgb[start..start + 3 * columns], dst, dim);
+                let unchanged = previous.is_some_and(|old| {
+                    (y..y + rows).all(|row| {
+                        let start = 3 * (row * w + left);
+                        let range = start..start + 3 * columns;
+                        old[range.clone()] == rgb[range]
+                    })
+                });
+                if !unchanged {
+                    for (line, dst) in packed.chunks_exact_mut(stride).enumerate() {
+                        let start = 3 * ((y + line) * w + left);
+                        self.layout.row(&rgb[start..start + 3 * columns], dst, dim);
+                    }
+                    uploads.push(x.put_image(
+                        ImageFormat::Z_PIXMAP,
+                        self.xid,
+                        self.gc,
+                        columns as u16,
+                        rows as u16,
+                        left as i16 + at_x as i16,
+                        y as i16 + at_y as i16,
+                        0,
+                        self.layout.depth,
+                        &packed,
+                    )?);
                 }
-                uploads.push(x.put_image(
-                    ImageFormat::Z_PIXMAP,
-                    self.xid,
-                    self.gc,
-                    columns as u16,
-                    rows as u16,
-                    left as i16 + at_x as i16,
-                    y as i16 + at_y as i16,
-                    0,
-                    self.layout.depth,
-                    &packed,
-                )?);
                 if left == last_x {
                     break;
                 }
@@ -1262,7 +1291,7 @@ struct Reader {
 
 impl Reader {
     fn start(socket: PathBuf, peer: ipc::PeerPin, session: String, target: Option<Seat>) -> Self {
-        let (request, work) = mpsc::channel();
+        let (request, work) = mpsc::channel::<Option<u64>>();
         let (done, reply) = mpsc::channel();
         thread::spawn(move || {
             let mut names = None;
@@ -1270,7 +1299,12 @@ impl Reader {
             let mut last_status = None::<Instant>;
             while let Ok(known) = work.recv() {
                 let sampled_ns = mono_ns();
-                let end = sampled_ns + 220_000_000;
+                let end = sampled_ns
+                    + if known.is_none() {
+                        800_000_000
+                    } else {
+                        220_000_000
+                    };
                 let sample = view(&socket, peer, &session, end).map(|(frame, pixels)| {
                     let refresh = known != Some(frame.control_epoch)
                         || last_status.is_none_or(|last| last.elapsed() >= OWNER_REFRESH);
@@ -1455,12 +1489,12 @@ impl Viewer {
     fn state(&self) -> Bar {
         if let Some(ended) = self.ended {
             ended
+        } else if self.asked.is_some() {
+            Bar::Taking
         } else if self.last_live.elapsed() >= LIVE {
             Bar::NoPicture
         } else if self.returning {
             Bar::Returning
-        } else if self.asked.is_some() || self.checking_take {
-            Bar::Taking
         } else if self.control.is_some() {
             Bar::Human
         } else {
@@ -1482,7 +1516,6 @@ impl Viewer {
         if sampled_ns >= self.owner_since {
             if let Some(Ok(owner)) = owner {
                 self.owner = Some((f.control_epoch, owner));
-                self.checking_take = false;
                 self.returning &= self.control.is_some();
             } else if self
                 .owner
@@ -1559,7 +1592,9 @@ impl Viewer {
         )?;
         let x = &self.x;
         let open = |position| -> Result<_> {
-            let surface = Surface::new(x, width as u16, height as u16, &self.place, position)?;
+            let mut surface = Surface::new(x, width as u16, height as u16, &self.place, position)?;
+            surface.number = Some(x11::claim_window_number(x, surface.xid)?);
+            surface.title(x, "Standpoint")?;
             x.map_window(surface.xid)?.check()?;
             Ok(surface)
         };
@@ -1599,7 +1634,7 @@ impl Viewer {
                 Ok(window)
             })?
         } else {
-            open(None)?
+            x11::grabbed(x, || open(None))?
         });
         Ok(())
     }
@@ -1659,7 +1694,16 @@ impl Viewer {
         let submitted_ns = mono_ns();
         let limit = (usize::from(self.x.setup().maximum_request_length) * 4).saturating_sub(24);
         let [left, top, width, height] = shown.picture;
-        let resized = (width > 0 && height > 0 && (width, height) != extent)
+        let clear = self
+            .presented
+            .is_none_or(|(old, _)| old.picture != shown.picture || old.footer != shown.footer);
+        // A button or title change leaves the desktop picture in place.
+        let picture = !self.desktop()
+            || clear
+            || self.picture_dirty
+            || self.bar.dim() != state.dim()
+            || sampled_ns.is_some() && self.still == 0;
+        let resized = (picture && width > 0 && height > 0 && (width, height) != extent)
             .then(|| resize(&self.pixels, extent, (width, height)));
         // Rasterize before grabbing the X server, only on UI changes.
         let footer = (self.dirty
@@ -1670,26 +1714,26 @@ impl Viewer {
             let hover = self.pointer.is_some_and(|point| shown.on_button(point));
             Footer::render(&shown, state, hover, self.pressed, self.keyboard_button)
         });
+        let rgb = resized.as_deref().unwrap_or(&self.pixels);
         let paint = || -> Result<()> {
-            if self
-                .presented
-                .is_none_or(|(old, _)| old.picture != shown.picture || old.footer != shown.footer)
-            {
+            if clear {
                 self.x.clear_area(false, s.xid, 0, 0, 0, 0)?;
             }
-            if width > 0 && height > 0 {
+            if picture && width > 0 && height > 0 {
                 s.put_rgb(
                     &self.x,
                     (left, top),
                     (width, height),
-                    resized.as_deref().unwrap_or(&self.pixels),
+                    rgb,
                     (limit, state.dim()),
+                    (!clear && self.bar.dim() == state.dim() && self.uploaded.len() == rgb.len())
+                        .then_some(self.uploaded.as_slice()),
                 )?;
             }
             if let Some(rgb) = &footer {
                 let [x, y, w, h] = shown.footer;
                 if !rgb.is_empty() {
-                    s.put_rgb(&self.x, (x, y), (w, h), rgb, (limit, false))?;
+                    s.put_rgb(&self.x, (x, y), (w, h), rgb, (limit, false), None)?;
                 }
                 let title = if state == Bar::Ai {
                     "AI has control"
@@ -1707,16 +1751,24 @@ impl Viewer {
             }
             Ok(())
         };
-        if self.dirty {
+        if self.dirty && !self.seat.forwarded {
             x11::grabbed(&self.x, paint)?;
         } else {
             paint()?;
         }
+        if picture && self.seat.forwarded {
+            self.uploaded.clear();
+            self.uploaded.extend_from_slice(rgb);
+            self.poll = self.poll.max(Instant::now() + FORWARDED);
+        }
+        self.picture_dirty = false;
         self.bar = state;
         self.dirty = false;
         self.presented = Some((shown, extent));
         if !self.hidden && !std::mem::replace(&mut self.ready, true) {
-            emit(json!({"event": "ready", "xid": s.xid, "pid": std::process::id()}));
+            emit(
+                json!({"event": "ready", "xid": s.xid, "pid": std::process::id(), "window": s.number.map(|(n, _)| n)}),
+            );
         }
         let Some(sampled_ns) = sampled_ns else {
             self.repaired = !self.desktop();
@@ -1814,7 +1866,9 @@ impl Viewer {
     fn recheck_owner(&mut self) {
         self.owner = None;
         self.owner_since = mono_ns();
-        self.poll = Instant::now();
+        if !self.seat.forwarded {
+            self.poll = Instant::now();
+        }
     }
     /// Codes only: a detail could carry what the human typed.
     fn report(&mut self, e: &Fault) {
@@ -1851,7 +1905,6 @@ impl Viewer {
         if let Some(mut hold) = self.asked.take_if(|hold| left(hold)) {
             self.dirty = true;
             if let Err(e) = hold.receive() {
-                self.checking_take = true;
                 self.recheck_owner();
                 return Err(e);
             }
@@ -1871,8 +1924,19 @@ impl Viewer {
         self.dirty |= std::mem::take(&mut self.keyboard_button);
         match self.state() {
             Bar::Human => self.begin_return(),
+            Bar::Taking => {
+                let mut hold = self.asked.take().unwrap();
+                // If the grant crossed the withdrawal, return it immediately.
+                let _ = hold.send(Some(Input::Return));
+                thread::spawn(move || {
+                    let _ = hold.keeper.wait();
+                    drop(hold);
+                });
+                self.recheck_owner();
+                self.dirty = true;
+            }
             Bar::Ai => {
-                self.asked = Some(Hold::ask(self.drained)?);
+                self.asked = Some(Hold::ask()?);
                 self.dirty = true;
             }
             _ => {}
@@ -1881,6 +1945,7 @@ impl Viewer {
     }
     fn invalidate(&mut self, reason: &'static str) {
         self.dirty = true;
+        self.picture_dirty = true;
         self.pressed = false;
         if self.pending.is_some() {
             self.invalidated = Some(reason);
@@ -1906,7 +1971,11 @@ impl Viewer {
         };
         let xid = s.xid;
         match event {
-            Event::Expose(e) if e.window == xid && e.count == 0 => self.dirty = true,
+            Event::Expose(e) if e.window == xid && e.count == 0 => {
+                self.uploaded.clear();
+                self.picture_dirty = true;
+                self.dirty = true;
+            }
             Event::ConfigureNotify(e)
                 if e.window == xid && (e.width, e.height) != (s.width, s.height) =>
             {
@@ -1925,6 +1994,7 @@ impl Viewer {
             }
             Event::VisibilityNotify(e) if e.window == xid => {
                 if e.state == Visibility::UNOBSCURED {
+                    self.picture_dirty = true;
                     self.dirty = true;
                 } else {
                     self.invalidate("drawable_obscured");
@@ -1985,7 +2055,7 @@ impl Viewer {
                 let down = e.response_type == BUTTON_PRESS_EVENT;
                 let point = point(e.event_x, e.event_y);
                 if e.detail == 1 {
-                    let on = matches!(state, Bar::Human | Bar::Ai)
+                    let on = matches!(state, Bar::Human | Bar::Ai | Bar::Taking)
                         && self
                             .presented
                             .is_some_and(|(shown, _)| shown.on_button((e.event_x, e.event_y)));
@@ -2017,7 +2087,7 @@ impl Viewer {
             Event::KeyPress(e) | Event::KeyRelease(e)
                 if e.event == xid
                     && e.response_type & 0x80 == 0
-                    && matches!(state, Bar::Human | Bar::Ai) =>
+                    && matches!(state, Bar::Human | Bar::Ai | Bar::Taking) =>
             {
                 let code = e.detail;
                 let symbols = self.x.get_keyboard_mapping(code, 1)?.reply()?.keysyms;
@@ -2038,6 +2108,7 @@ impl Viewer {
                     }
                 } else if down {
                     match symbols.first() {
+                        Some(0xff1b) if state == Bar::Taking => self.button()?,
                         Some(0xff09) => {
                             self.keyboard_button = true;
                             self.dirty = true;
@@ -2059,7 +2130,6 @@ impl Viewer {
             }
             x11::deadline(Instant::now() + OBSERVE);
             let Some(event) = self.x.poll_for_event()? else {
-                self.drained = mono_ns();
                 return Ok((true, false));
             };
             if self.surface.as_ref().is_some_and(|s| s.closes(&event)) {
@@ -2097,7 +2167,6 @@ impl Viewer {
             if closing {
                 return Ok(());
             }
-            self.redraw()?;
             if let Err(e) = self.answered() {
                 self.report(&e);
             }
@@ -2139,7 +2208,14 @@ impl Viewer {
                 reader.reading = true;
                 let still = self.still > 12 && self.control.is_none() && self.asked.is_none();
                 let slow = self.desktop() && (still || self.hidden || self.ended.is_some());
-                self.poll = Instant::now() + if slow { STILL } else { POLL };
+                self.poll = Instant::now()
+                    + if slow {
+                        STILL
+                    } else if self.seat.forwarded {
+                        FORWARDED
+                    } else {
+                        POLL
+                    };
             } else if drained {
                 // Keep a slow expose probe within the idle time before the next capture.
                 if std::mem::take(&mut self.try_early) && self.invalidated.is_none() {
@@ -2241,14 +2317,12 @@ impl Hold {
             ended: false,
         }
     }
-    /// Start a keeper that tries to take control until `TAKE` after `since`.
-    fn ask(since: u64) -> Result<Self> {
+    fn ask() -> Result<Self> {
         let (ours, theirs) = UnixStream::pair()?;
-        let end = since + TAKE.as_nanos() as u64;
         let keeper = Command::new("/proc/self/exe")
             .arg0("standpoint-viewer")
             .args(env::args_os().skip(1))
-            .args(["--hold", &end.to_string()])
+            .args(["--hold", "take"])
             .stdin(OwnedFd::from(theirs))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2280,16 +2354,25 @@ impl Hold {
 }
 
 impl Seat {
-    fn new(display: &str, authority: &str) -> Result<Self> {
+    fn new(display: &str, authority: &str, desktop: bool) -> Result<Self> {
         let authority = PathBuf::from(authority);
         require(authority.is_absolute(), "invalid_authority")?;
+        let forwarded = desktop && display.starts_with("localhost:");
         Ok(Self {
-            number: local_display(display)?,
+            number: local_display(if forwarded {
+                &display["localhost".len()..]
+            } else {
+                display
+            })?,
             authority,
-            desktop: false,
+            desktop,
+            forwarded,
         })
     }
     fn connect(&self) -> Result<X> {
+        if self.forwarded {
+            return x11::connect_forwarded(self.number, &self.authority);
+        }
         let cookie = x11::cookie(&self.authority, self.number)?;
         if self.desktop {
             return x11::connect_desktop(self.number, &cookie);
@@ -2298,7 +2381,11 @@ impl Seat {
     }
     /// Read this display's keyboard layout, or replace it, with the compiler of its X server.
     fn keyboard(&self, layout: Option<&[u8]>) -> Result<Vec<u8>> {
-        let display = format!(":{}", self.number);
+        let display = format!(
+            "{}:{}",
+            if self.forwarded { "localhost" } else { "" },
+            self.number
+        );
         let mut child = Command::new("xkbcomp")
             .env("XAUTHORITY", &self.authority)
             .args(match layout {
@@ -2416,46 +2503,31 @@ impl Kept {
         }
     }
 }
-/// Take control before `end` for the window at the other end of stdin, and return it when it closes.
-fn run_keeper(
-    socket: PathBuf,
-    session: String,
-    end: u64,
-    keyboard: Option<(X, Seat, Seat)>,
-) -> Result<()> {
+/// Take control for the window at the other end of stdin, and return it when it closes.
+fn run_keeper(socket: PathBuf, session: String, keyboard: Option<(X, Seat, Seat)>) -> Result<()> {
     let _ = rustix::process::setsid();
     let stdin = std::io::stdin().as_fd().try_clone_to_owned()?;
     let mut window = BufReader::new(UnixStream::from(stdin));
     let peer = ipc::pin_peer(&socket)?;
-    let identity = ipc::identity(&socket, Some(peer))?;
+    let identity = loop {
+        match ipc::identity(&socket, Some(peer)) {
+            Err(e) if e.code == "deadline" && !readable(window.get_ref(), 0) => continue,
+            result => break result?,
+        }
+    };
     let host = identity["host"]
         .as_str()
         .ok_or_else(|| Fault::refuse("invalid_reply"))?;
     let (control, geometry) = loop {
-        match view(&socket, peer, &session, end).and_then(|(frame, _)| {
-            require(mono_ns() < end, "take_expired")?;
-            Ok((
-                Control::take_pinned(&socket, &frame, peer)?,
-                frame.geometry_epoch,
-            ))
-        }) {
+        if readable(window.get_ref(), 0) {
+            return Ok(());
+        }
+        match Control::take_viewer(&socket, peer, &session, host) {
             Ok(taken) => break taken,
-            // An AI action in flight finishes first. A hold ends once it knows of the person.
             Err(e)
-                if (busy(&e) || matches!(e.code.as_str(), "stale_view" | "held_input"))
-                    && mono_ns() < end
-                    && !readable(window.get_ref(), 20) =>
-            {
-                if e.code == "session_busy" {
-                    let ask = Operation::HumanControl {
-                        session: session.clone(),
-                        host: host.into(),
-                        geometry: 0,
-                        epoch: 0,
-                    };
-                    let _ = ipc::call_pinned(&socket, ask, Some(peer));
-                }
-            }
+                if (busy(&e)
+                    || matches!(e.code.as_str(), "stale_view" | "held_input" | "deadline"))
+                    && !readable(window.get_ref(), 20) => {}
             Err(e) => return Err(e),
         }
     };
@@ -2484,9 +2556,6 @@ fn run_keeper(
             Err(e) => !over(peer, &e),
         }
     };
-    if mono_ns() > end {
-        return kept.input(json!(Input::Return));
-    }
     if !answer(&mut window, Ok(geometry)) {
         return kept.window_closed(live);
     }
@@ -2909,26 +2978,28 @@ fn run() -> Result<()> {
         },
         None => Place::Fixed(opts.get("--origin").map_or(Ok((0, 0)), |v| origin(v))?),
     };
-    let mut seat = Seat::new(&opts["--display"], &opts["--xauthority"])?;
+    let seat = Seat::new(
+        &opts["--display"],
+        &opts["--xauthority"],
+        matches!(place, Place::Desktop { .. }),
+    )?;
     let socket = PathBuf::from(&opts["--socket"]);
     x11::deadline(Instant::now() + Duration::from_secs(12));
     let target = opts
         .get("--target")
         .and_then(|v| v.split_once(','))
-        .map(|(display, authority)| Seat::new(display, authority))
+        .map(|(display, authority)| Seat::new(display, authority, false))
         .transpose()?;
-    if let Some(end) = opts.get("--hold") {
+    if opts.contains_key("--hold") {
         let keyboard = target
             .map(|session| Ok::<_, Fault>((session.connect()?, session, seat)))
             .transpose()?;
-        let end = end.parse().map_err(|_| Fault::refuse("invalid_option"))?;
-        return run_keeper(socket, opts["--session"].clone(), end, keyboard);
+        return run_keeper(socket, opts["--session"].clone(), keyboard);
     }
     require(
-        matches!(place, Place::Fixed(_)) || !reserved(seat.number)?,
+        matches!(place, Place::Fixed(_)) || seat.forwarded || !reserved(seat.number)?,
         "standpoint_display",
     )?;
-    seat.desktop = matches!(place, Place::Desktop { .. });
     let x = seat.connect()?;
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(SIGTERM, stop.clone())?;
@@ -2973,6 +3044,7 @@ fn run_viewer(
         stop,
         dirty: true,
         repaired: false,
+        picture_dirty: true,
         try_early: false,
         invalidated: None,
         paints: 0,
@@ -2997,7 +3069,6 @@ fn run_viewer(
         asked: None,
         control: None,
         returning: false,
-        checking_take: false,
         keyboard_button: false,
         owner: None,
         owner_since: 0,
@@ -3006,7 +3077,6 @@ fn run_viewer(
         bar: Bar::Unavailable,
         bar_height,
         title: "Standpoint".to_string(),
-        drained: mono_ns(),
         session,
         seat,
         x,
@@ -3014,6 +3084,7 @@ fn run_viewer(
         surface: None,
         frame: None,
         pixels: Vec::new(),
+        uploaded: Vec::new(),
         prior_focus: None,
         pressed: false,
         pointer: None,

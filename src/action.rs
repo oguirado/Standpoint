@@ -21,7 +21,8 @@ use run_journal::Spent;
 
 /// Proposals in one history segment. A full, settled segment is closed and the
 /// next proposal opens its successor.
-const MAX_ENTRIES: usize = 32;
+const MAX_ENTRIES: usize = crate::run_protocol::MAX_STEPS;
+const MAX_PROPOSALS: usize = 32;
 /// Closed segments that still answer with their terminals. The identities of
 /// older ones stay spent.
 const CLOSED_SEGMENTS: u32 = 32;
@@ -476,7 +477,7 @@ impl Action {
         Ok(match self.kind.as_str() {
             "scroll" => {
                 let point = self.point().ok_or_else(invalid)?;
-                let (dx, dy) = self.dx.zip(self.dy).ok_or_else(invalid)?;
+                let (dx, dy) = (self.dx.unwrap_or_default(), self.dy.unwrap_or_default());
                 require(
                     (1..=16)
                         .contains(&(u32::from(dx.unsigned_abs()) + u32::from(dy.unsigned_abs()))),
@@ -929,7 +930,7 @@ impl History {
         Ok(segment)
     }
     fn full(&self) -> Result<bool> {
-        Ok(self.entries.len() >= MAX_ENTRIES
+        Ok(self.entries.len() >= MAX_PROPOSALS
             || serde_json::to_vec(self)?.len() > MAX_JOURNAL_BYTES - ENTRY_ROOM)
     }
     pub(crate) fn settled(&self) -> Result<()> {
@@ -1115,7 +1116,7 @@ impl Ledger {
     pub fn write(&self, h: &History, create: bool) -> Result<()> {
         let _guard = self.transaction()?;
         let name = self.name(&h.run)?;
-        require(h.entries.len() <= MAX_ENTRIES, "proposal_limit")?;
+        require(h.entries.len() <= MAX_PROPOSALS, "proposal_limit")?;
         let segment = h.segment()?;
         if let Some(intent) = h.entries.last().filter(|e| e.terminal.is_none()) {
             let id = spent_proposal(&h.run, &intent.proposal.proposal_id)?;

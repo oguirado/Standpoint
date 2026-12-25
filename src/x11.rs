@@ -379,6 +379,9 @@ pub fn write_auth(path: &Path, n: u16, cookie: &[u8]) -> Result<()> {
 /// The secret of the first entry that fits display `n` here, chosen as the X library does: an
 /// entry of any host or of this one, and an empty number fits every display.
 pub fn cookie(path: &Path, n: u16) -> Result<Vec<u8>> {
+    display_cookie(path, n, false)
+}
+fn display_cookie(path: &Path, n: u16, forwarded: bool) -> Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let f = fs::OpenOptions::new()
@@ -414,8 +417,12 @@ pub fn cookie(path: &Path, n: u16) -> Result<Vec<u8>> {
             let size = u16::from_be_bytes(take(&mut s, 2)?.try_into().unwrap());
             fields.push(take(&mut s, size.into())?);
         }
-        if (family == [255, 255] || family == [1, 0] && fields[0] == host.trim_ascii())
-            && (fields[1].is_empty() || fields[1] == number.as_bytes())
+        if (family == [255, 255]
+            || family == [1, 0] && fields[0] == host.trim_ascii()
+            || forwarded
+                && (family == [0, 0] && fields[0] == std::net::Ipv4Addr::LOCALHOST.octets()
+                    || family == [0, 6] && fields[0] == std::net::Ipv6Addr::LOCALHOST.octets()))
+            && (!forwarded && fields[1].is_empty() || fields[1] == number.as_bytes())
             && fields[2] == AUTH
             && fields[3].len() == 16
         {
@@ -447,6 +454,24 @@ pub fn connect(n: u16, auth: &[u8], server: Option<u32>) -> Result<X> {
 /// display carries what the AI sees and does, so there `connect` asks for the X server itself.
 pub fn connect_desktop(n: u16, auth: &[u8]) -> Result<X> {
     connect_to(display_socket(&xsocket(n))?, auth, true, |_| Ok(true))
+}
+/// SSH proxies the desktop at a loopback port. Never send a display-independent cookie there.
+pub fn connect_forwarded(n: u16, path: &Path) -> Result<X> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    let port = n
+        .checked_add(6000)
+        .ok_or_else(|| Fault::refuse("invalid_display"))?;
+    let auth = display_cookie(path, n, true)?;
+    let socket = [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+    ]
+    .iter()
+    .find_map(|address| TcpStream::connect_timeout(address, Duration::from_secs(1)).ok())
+    .ok_or_else(|| Fault::refuse("display_unavailable"))?;
+    socket.set_nodelay(true)?;
+    let (stream, _) = DefaultStream::from_tcp_stream(socket)?;
+    authenticate_display(stream, &auth, true)
 }
 fn display_socket(path: &Path) -> Result<std::os::unix::net::UnixStream> {
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
@@ -481,6 +506,9 @@ fn connect_to(
         "display_peer_mismatch",
     )?;
     let (stream, _) = DefaultStream::from_unix_stream(stream)?;
+    authenticate_display(stream, auth, desktop)
+}
+fn authenticate_display(stream: DefaultStream, auth: &[u8], desktop: bool) -> Result<X> {
     let stream = TimedStream(stream, AtomicBool::new(false));
     let x = X::connect_to_stream_with_auth_info(stream, 0, AUTH.into(), auth.into()).map_err(
         |error| match error {
@@ -673,11 +701,12 @@ pub(crate) fn transient(x: &X, id: u32) -> Result<Option<u32>> {
     Ok(parent)
 }
 fn window_type_normal(x: &X, id: u32) -> Result<Option<bool>> {
-    window_type(x, id, b"_NET_WM_WINDOW_TYPE_NORMAL")
+    window_atom(x, id, b"_NET_WM_WINDOW_TYPE", b"_NET_WM_WINDOW_TYPE_NORMAL")
 }
-/// Whether a typed window declares `name`, or None if it is untyped.
-fn window_type(x: &X, id: u32, name: &[u8]) -> Result<Option<bool>> {
-    let kind = x.intern_atom(true, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
+
+/// Whether the window property contains `name`, or None if the property is absent.
+fn window_atom(x: &X, id: u32, property: &[u8], name: &[u8]) -> Result<Option<bool>> {
+    let kind = x.intern_atom(true, property)?.reply()?.atom;
     if kind == 0 {
         return Ok(None);
     }
@@ -837,6 +866,26 @@ pub(crate) fn modal_above(
     };
     Ok(!path.is_empty() && (target == main || path[1..].contains(&target)))
 }
+/// An owned modal stacked above the focused window on the same transient branch.
+pub(crate) fn modal_over(
+    x: &X,
+    main: u32,
+    focused: u32,
+    owned: impl Fn(u32) -> bool,
+) -> Result<u32> {
+    let children = x.query_tree(root(x))?.reply()?.children;
+    for id in children.into_iter().rev().take_while(|&id| id != focused) {
+        if window_atom(x, id, b"_NET_WM_STATE", b"_NET_WM_STATE_MODAL")? == Some(true)
+            && modal_above(x, main, focused, id, &owned)?
+            && accepts_keyboard(x, id)?
+            && !grabbed_input(x)?
+        {
+            return Ok(id);
+        }
+    }
+    Ok(focused)
+}
+
 /// The deepest live modal chained to `main` through owned WM_TRANSIENT_FOR links: a viewable
 /// InputOutput root child that is not override-redirect, topmost among equals; else `main`.
 pub(crate) fn owned_modal(x: &X, main: u32, owned: impl Fn(u32) -> bool) -> Result<u32> {
@@ -1312,6 +1361,24 @@ pub fn grabbed<T>(x: &X, work: impl FnOnce() -> Result<T>) -> Result<T> {
     let result = work();
     grab.release()?;
     result
+}
+
+/// Claim the first free viewer selection while the caller holds the server grab.
+pub fn claim_window_number(x: &X, window: Window) -> Result<(u32, Atom)> {
+    for number in 1..=u32::MAX {
+        let name = format!("_STANDPOINT_{number}");
+        let selection = x.intern_atom(false, name.as_bytes())?.reply()?.atom;
+        if x.get_selection_owner(selection)?.reply()?.owner == x11rb::NONE {
+            x.set_selection_owner(window, selection, x11rb::CURRENT_TIME)?
+                .check()?;
+            require(
+                x.get_selection_owner(selection)?.reply()?.owner == window,
+                "window_number_unavailable",
+            )?;
+            return Ok((number, selection));
+        }
+    }
+    Err(Fault::refuse("window_number_unavailable"))
 }
 
 /// Probe current grab availability under the server grab.

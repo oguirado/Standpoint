@@ -4770,8 +4770,8 @@ impl Owned {
                     let end = until.min(Instant::now() + Duration::from_millis(100));
                     let _ = server.wait_exit(None, end, Duration::from_millis(2));
                 }
-                // The slot was empty before launch. A signalled Xvfb can leave its
-                // socket before the ready line, without creating an X lock file.
+                // A failed startup can race a different X server for this number.
+                // A signalled child can leave its socket before announcing readiness.
                 if let Ok(pinned) = pin_path(&socket)
                     && let Ok(meta) = pinned.metadata()
                     && meta.file_type().is_socket()
@@ -4789,6 +4789,8 @@ impl Owned {
                         }
                         Err(_) => false,
                     }
+                    && fs::symlink_metadata(&socket)
+                        .is_ok_and(|entry| (entry.dev(), entry.ino()) == (meta.dev(), meta.ino()))
                 {
                     self.resources.push((socket, pinned));
                 }
@@ -4811,33 +4813,14 @@ impl Owned {
                 format!("the lock of the private display :{n}"),
             )
         };
-        // Xvfb with -displayfd creates no lock of its own.
-        let opened = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags((fd::OFlags::NOFOLLOW | fd::OFlags::NONBLOCK).bits() as i32)
-            .open(&lock);
-        if let Some(f) = existing(opened).map_err(lock_fault)? {
-            let m = f.metadata().map_err(lock_fault)?;
-            require(
-                m.is_file() && m.uid() == getuid().as_raw() && m.len() <= 32,
-                "invalid_display_lock",
-            )?;
-            let mut bytes = vec![];
-            (&f).take(33).read_to_end(&mut bytes).map_err(lock_fault)?;
-            #[cfg(test)]
-            if let Some(hook) = LOSTX1_LOCK_READ.take() {
-                hook(n, server_pid);
-            }
-            if let Some(entry) = existing(fs::symlink_metadata(&lock)).map_err(lock_fault)? {
-                require(
-                    bytes.len() <= 32
-                        && bytes.trim_ascii() == server_pid.to_string().as_bytes()
-                        && (entry.dev(), entry.ino()) == (m.dev(), m.ino()),
-                    "invalid_display_lock",
-                )?;
-                self.resources.push((lock, f));
-            }
+        // Xvfb with -displayfd creates no lock of its own. Leave any new lock to its owner.
+        #[cfg(test)]
+        if present(&lock).map_err(lock_fault)?
+            && let Some(hook) = LOSTX1_LOCK_READ.take()
+        {
+            hook(n, server_pid);
         }
+        require(!present(&lock).map_err(lock_fault)?, "invalid_display_lock")?;
         binary
             .image
             .witness(server_pid, server_start, "display_unproved")?;
@@ -5902,7 +5885,10 @@ impl Owned {
                 | fd::OFlags::CLOEXEC,
             fd::Mode::RUSR | fd::Mode::WUSR,
         )?;
-        fs::File::from(preferences).write_all(b"{}")?;
+        fs::File::from(preferences).write_all(
+            br#"{"autofill":{"profile_enabled":false,"credit_card_enabled":false,"enabled":false},
+                 "credentials_enable_service":false,"profile":{"password_manager_enabled":false}}"#,
+        )?;
         self.check_root()?;
         profile::fixture(&path)
     }

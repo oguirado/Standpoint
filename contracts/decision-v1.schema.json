@@ -180,7 +180,8 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["kind", "text"],
-          "properties": {"kind": {"const": "type"}, "text": {"$ref": "#/$defs/OwnedText"}}
+          "properties": {"kind": {"const": "type"}, "text": {"$ref": "#/$defs/OwnedText"},
+                         "target": {"$ref": "#/$defs/TargetId"}, "replace": {"type": "boolean"}}
         },
         {
           "type": "object",
@@ -242,7 +243,7 @@
     "Decision": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schema", "observation", "action", "expectation", "confidence", "need_reasoning"],
+      "required": ["schema", "observation", "action"],
       "properties": {
         "schema": {"const": "cu.action/v1"},
         "observation": {
@@ -315,16 +316,17 @@
         "text": {"$ref": "#/$defs/OwnedText"},
         "ms": {"type": "null"},
         "element_id": {
-          "oneOf": [{"type": "null"}, {"const": "browser-field"}],
-          "description": "The focused field of a Browser view. Required for text beyond TypeText."
+          "oneOf": [{"type": "null"}, {"$ref": "#/$defs/TargetId"}],
+          "description": "An issued Browser select ID or browser-field for the focused Browser text field."
         },
+        "replace": {"type": "boolean"},
         "mark_id": {"type": "null"}
       }
     },
     "OwnedDecision": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schema", "observation", "action", "expectation", "confidence", "need_reasoning"],
+      "required": ["schema", "observation", "action"],
       "properties": {
         "schema": {"$ref": "#/$defs/Decision/properties/schema"},
         "observation": {"$ref": "#/$defs/Decision/properties/observation"},

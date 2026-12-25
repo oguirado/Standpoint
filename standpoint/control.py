@@ -38,6 +38,7 @@ from standpoint.session import (
 )
 
 
+NATIVE_HEADER_LIMIT = 256 * 1024
 MAX_LINE = 1024 * 1024
 WAIT_SECONDS = 5
 # Persist the deadline with the reply and strip it at the transport boundary.
@@ -1981,7 +1982,7 @@ def _program_registration(config):
 def _program_open_request(config, run):
     request = {"run": run, **{key: config[key] for key in ("placement", "launch", "seeds") if key in config}}
     header = dict(version=1, request_id="0" * 48, body_len=0, op="open_program", args=request)
-    require(len(json_bytes(header)) <= 16 * 1024, "resident Program request exceeds host header")
+    require(len(json_bytes(header)) <= NATIVE_HEADER_LIMIT, "resident Program request exceeds host header")
     return request
 
 

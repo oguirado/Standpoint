@@ -1287,6 +1287,8 @@ type Resting = ((u64, u64), u32, (i16, i16));
 
 #[derive(Default)]
 struct WatchedWindows {
+    /// Time of the visual publication held by the agent.
+    look: Option<Instant>,
     surface: Surface,
     main_lost: bool,
     transient: Option<Watch>,
@@ -1581,11 +1583,14 @@ fn owners(x: &X, member: impl Fn(u32) -> bool) -> Result<Owners> {
 
 impl Program {
     fn owned(&self, pid: u32) -> bool {
-        self.alone
-            || environment::member(pid, self.group)
-                && self
-                    .process_root
-                    .is_none_or(|root| x11::descends_from(pid, root))
+        self.alone || self.app_member(pid)
+    }
+
+    fn app_member(&self, pid: u32) -> bool {
+        environment::member(pid, self.group)
+            && self
+                .process_root
+                .is_none_or(|root| x11::descends_from(pid, root))
     }
 
     /// Whether the window belongs to this session. It is asked only while two share the display.
@@ -1828,6 +1833,7 @@ type ViewRequest = (Instant, Box<dyn FnOnce(&mut Binding) + Send>);
 
 #[derive(Default)]
 struct ViewIo {
+    owner: crate::run_reactor::Owner,
     pending: StdMutex<VecDeque<ViewRequest>>,
     credit: StdMutex<ViewCredit>,
     requested: AtomicU64,
@@ -1865,7 +1871,12 @@ impl ViewCredit {
     }
 }
 
+fn run_shortcut(keys: &[u32]) -> bool {
+    matches!(keys, [0xffe3, 0x73 | 0xff0d | 0xff8d])
+}
+
 struct Binding {
+    run_step: bool,
     receiver: Option<Box<custody::Receiver>>,
     raster_history: RasterHistory,
     // Passive facts of the legacy semantic Program click being dispatched.
@@ -2245,6 +2256,7 @@ impl ProgramEdit {
                 Ok(edit) => reply = edit.view(frame),
                 Err(reason) => reply["reason"] = json!(reason),
             }
+            reply["view_keys"] = snapshot.view_keys();
             if !snapshot.targets.is_empty() {
                 reply["click_targets"] = snapshot.click_views();
             }
@@ -2273,6 +2285,11 @@ impl ProgramEdit {
         view.ax.project(&mut reply);
         // Our own screen always takes the mouse and the keys. A tree only adds names.
         reply["raster_input"] = json!({"pointer":true,"key":true,"text":true});
+        if reply.get("view_keys").is_some()
+            && serde_json::to_vec(&reply).ok()?.len() > crate::ipc::result_room()
+        {
+            reply.as_object_mut()?.remove("view_keys");
+        }
         Some(reply)
     }
 }
@@ -2638,6 +2655,7 @@ impl Binding {
             Surface::Window
         };
         Self {
+            run_step: false,
             raster_history: RasterHistory::default(),
             click_feedback: None,
             receiver: None,
@@ -3119,6 +3137,7 @@ impl Binding {
         }
         let root = x11::root(x);
         x11::grabbed(x, || {
+            let app_owns = |pid| owns(pid) && p.app_member(pid);
             drain_events(
                 x,
                 p.main.xid,
@@ -3142,12 +3161,12 @@ impl Binding {
             // Several windows at the opening: the first one starts. Afterwards the keyboard tells.
             let unselected_focus = self.sequence == 0
                 && focused.is_some_and(|base| windows.unselected.contains(&base.xid));
+            let ai_focus =
+                matches!(self.holder, Holder::Ai) && self.watching.is_none() && !self.uncertain;
             let rehome = select.is_none()
-                && (unselected_focus || top.is_none() && !windows.live.contains_key(&self.w.xid))
-                && matches!(self.holder, Holder::Ai)
-                && self.watching.is_none()
-                && !self.uncertain;
-            let (target, base, with_focus) = if let Some((index, frame)) = select {
+                && ai_focus
+                && (unselected_focus || top.is_none() && !windows.live.contains_key(&self.w.xid));
+            let (target, base, with_focus, activate) = if let Some((index, frame)) = select {
                 let target = windows
                     .index(index)
                     .ok_or_else(|| Fault::refuse("stale_window"))?;
@@ -3166,9 +3185,15 @@ impl Binding {
                     x11::owned_modal(x, base.xid, owns)? == target,
                     "modal_blocks_window",
                 )?;
-                (target, base, true)
+                (target, base, true, true)
             } else if let Some(base) = focused.filter(|_| !unselected_focus) {
-                (top.unwrap(), base, true)
+                let current = top.unwrap();
+                let target = if ai_focus && d.idle().is_ok() {
+                    x11::modal_over(x, base.xid, current, app_owns)?
+                } else {
+                    current
+                };
+                (target, base, true, target != current)
             } else {
                 let mut roots = windows.live.values().collect::<Vec<_>>();
                 roots.sort_unstable_by_key(|(index, w)| (w.xid != p.main.xid, *index));
@@ -3183,11 +3208,11 @@ impl Binding {
                     .transpose()?
                     .ok_or_else(|| Fault::refuse("stale_target"))?;
                 let target = if rehome {
-                    x11::owned_modal(x, base.xid, owns)?
+                    x11::owned_modal(x, base.xid, app_owns)?
                 } else {
                     base.xid
                 };
-                (target, base, rehome)
+                (target, base, rehome, rehome)
             };
             let w = owned_drawable(x, target, &owned)?;
             let (_, known) = windows
@@ -3198,7 +3223,7 @@ impl Binding {
             let known_base = base;
             let base = owned_drawable(x, known_base.xid, &owned)?;
             same_target(&base, known_base)?;
-            if rehome || select.is_some() {
+            if activate {
                 d.idle()?;
                 x11::give_keyboard(x, target)?;
             }
@@ -3227,7 +3252,7 @@ impl Binding {
                 x,
                 (&self.w, &w),
                 (path, stamp),
-                (departures, rehome || select.is_some()),
+                (departures, activate),
                 (&mut self.geometry, &mut self.control, self.sequence != 0),
                 self.dead.surface,
             )?;
@@ -3282,12 +3307,15 @@ impl Binding {
             if keyboard.is_some_and(|id| id != parent) {
                 return Ok(None);
             }
-            let windows = x11::shown(x, |id| program.ours(x, id))?;
+            let app_owns = |id| -> Result<bool> {
+                Ok(x11::client_pid(x, id)?.is_some_and(|pid| program.app_member(pid)))
+            };
+            let windows = x11::shown(x, |_| Ok(true))?;
             let Some(window) = windows
                 .iter()
                 .rev()
                 .find(|window| !window.popup)
-                .filter(|window| window.ours && !input.shown.contains(&window.id))
+                .filter(|window| !input.shown.contains(&window.id))
             else {
                 return Ok(None);
             };
@@ -3297,7 +3325,8 @@ impl Binding {
                 return Ok(None);
             };
             if !input.shown.contains(&transient_for)
-                || !program.ours(x, transient_for)?
+                || !app_owns(window.id)?
+                || !app_owns(transient_for)?
                 || !x11::accepts_keyboard(x, window.id)?
             {
                 return Ok(None);
@@ -3491,11 +3520,11 @@ impl Binding {
         }
         b.port
             .check_owned_document(&b.profile, &self.x, &self.w, &at.document)?;
-        let (fields, truncated) = if at.document.tab_selected {
+        let (fields, truncated, outside_view) = if at.document.tab_selected {
             b.port
                 .owned_field_projection(&at.document, &self.w, id, self.sequence)?
         } else {
-            (Vec::new(), false)
+            (Vec::new(), false, Value::Null)
         };
         let protected_popup = !at.popups.is_empty()
             && b.port
@@ -3605,6 +3634,18 @@ impl Binding {
                 ns(started),
             )
         });
+        let view_keys = fields
+            .iter()
+            .map(|field| {
+                let key = json!([
+                    document_id,
+                    field.backend(),
+                    field.row["role"],
+                    field.rich_editor()
+                ]);
+                frame::digest(key.to_string().as_bytes())
+            })
+            .collect::<Vec<_>>();
         at.fields = Some(fields);
         let paint_pending =
             current && (at.paint_pending || matches!(paint_check, Some((_, true, _, _, _))));
@@ -3628,6 +3669,9 @@ impl Binding {
         projection["sequence"] = json!(self.sequence);
         projection["document_id"] = json!(document_id);
         projection["targets"] = json!(targets);
+        if !outside_view.is_null() {
+            projection["outside_view"] = outside_view;
+        }
         if truncated {
             projection["targets_truncated"] = json!(true);
         }
@@ -3670,6 +3714,10 @@ impl Binding {
                 projection.as_object_mut().unwrap().remove("untold");
             }
         }
+        projection["view_keys"] = json!(view_keys);
+        if serde_json::to_vec(&projection)?.len() > crate::ipc::result_room() {
+            projection.as_object_mut().unwrap().remove("view_keys");
+        }
         Ok(projection)
     }
 
@@ -3705,6 +3753,8 @@ impl Binding {
     }
 
     fn browser_input(&mut self, id: &str, input: BrowserInput) -> Result<Output> {
+        let _proof = matches!(input, BrowserInput::Click { .. })
+            .then(|| crate::cdp::DocumentProof::watch(self.view_io.owner.control()));
         self.browser_input_checked(id, input, None)
     }
 
@@ -3752,6 +3802,12 @@ impl Binding {
         } else {
             Some(at.field(input.target())?)
         };
+        let keys = match &input {
+            BrowserInput::Key { keysym, .. } => Some(crate::action::chord(keysym)?.0),
+            _ => None,
+        };
+        let activation =
+            press.is_some() && (keys.is_some() || matches!(input, BrowserInput::Click { .. }));
         let room = match (&press, modal_key) {
             (_, Some(_)) => Duration::ZERO,
             // A run reserves a document only for the step that proves one.
@@ -3766,6 +3822,7 @@ impl Binding {
             .ok_or_else(|| Fault::refuse("epoch_exhausted"))?;
         self.grant.take();
         let mut attempted = false;
+        let mut popup_closed = false;
         let click = matches!(input, BrowserInput::Click { .. });
         let clipboard = input.clipboard_action();
         if clipboard == Some("paste") {
@@ -3800,6 +3857,7 @@ impl Binding {
                     accept,
                     &mut attempted,
                 )?;
+                // This proves only that the observed dialog was answered.
                 (effect, None)
             } else if tab {
                 require(input.target() == at.document_id, "stale_target")?;
@@ -3818,6 +3876,14 @@ impl Binding {
                 phase = "pre_project";
                 require(at.document.tab_selected, "unsupported_capability")?;
                 let (can_click, can_type, can_key) = (b.click, b.type_text, b.key);
+                let issued = at.field(input.target())?;
+                let focus = press.is_none()
+                    && matches!(input, BrowserInput::Type { .. })
+                    && issued.text_receiver().is_some()
+                    && issued.row["focused"] != true;
+                let focus_click = BrowserInput::Click {
+                    target: input.target().to_owned(),
+                };
                 let admit = |field: &BrowserField, focus_changed| {
                     if clipboard.is_some() {
                         return require(
@@ -3828,23 +3894,14 @@ impl Binding {
                             "clipboard_receiver_unproved",
                         );
                     }
-                    if click
-                        && at
-                            .popups
-                            .iter()
-                            .any(|&rect| x11::covers(rect, field.center()))
-                    {
-                        x11::grabbed(&self.x, || x11::require_browser_page(&self.x, &self.w))?;
-                        return Err(Fault::refuse("stale_browser_target"));
-                    }
                     require(
                         (click && can_click && focus_changed)
+                            || (focus && can_click && can_type && field.editable())
                             || browser_actions(can_click, can_type, can_key, field)
                                 .contains(&input.kind()),
                         "unsupported_capability",
                     )
                 };
-                let issued = at.field(input.target())?;
                 admit(issued, false)?;
                 // A page can re-render the published node on focus, input or an
                 // unrelated mutation. Bind its current stable-identity node, then
@@ -3855,7 +3912,9 @@ impl Binding {
                     id,
                     self.sequence,
                     issued,
-                    press.is_none().then_some(&input),
+                    press
+                        .is_none()
+                        .then_some(if focus { &focus_click } else { &input }),
                 )?;
                 require(clipboard.is_none() || !replaced, "stale_browser_target")?;
                 admit(
@@ -3863,19 +3922,44 @@ impl Binding {
                     !replaced && field.row["focused"] != issued.row["focused"],
                 )?;
                 let field = &field;
+                if activation {
+                    require(
+                        field.popup_parent() == issued.popup_parent()
+                            && (!click || field.editable() || !replaced),
+                        "stale_browser_target",
+                    )?;
+                }
                 reresolved = replaced;
+                if clipboard.is_none()
+                    && !at.popups.is_empty()
+                    && let Some(open) = at.fields.as_deref().into_iter().flatten().find(|row| {
+                        row.row["focused"] == true
+                            && row.row.get("select").is_some()
+                            && row.backend() != field.backend()
+                    })
+                    && b.port.select_open(&at.document, open)?
+                {
+                    if let Some(press) = &mut press {
+                        press.check()?;
+                    }
+                    b.port.preflight_select_type(&at.document, field, &input)?;
+                    b.port
+                        .close_select(surface, &at.document, open, &mut attempted)?;
+                    popup_closed = true;
+                }
                 b.port.trace_click_phase("projection_ms");
                 let window = (0, 0, self.w.width, self.w.height);
                 let mut before_hover = None;
                 let after;
-                let field = if click {
+                let focus = focus && field.row["focused"] != true;
+                let field = if click || focus {
                     x11::grabbed(&self.x, || {
                         let popups = x11::browser_surface(&self.x, &self.w)?;
                         if popups.iter().any(|&rect| x11::covers(rect, field.center())) {
                             x11::require_browser_page(&self.x, &self.w)?;
                             return Err(Fault::refuse("stale_browser_target"));
                         }
-                        if press.is_none() {
+                        if click && press.is_none() {
                             feedback = crate::cdp::ClickFeedback::for_field(
                                 &self.x, &self.w, field, &popups,
                             );
@@ -3905,13 +3989,24 @@ impl Binding {
                     after =
                         b.port
                             .pressed_field(&at.document, &self.w, id, self.sequence, field)?;
+                    require(
+                        !activation
+                            || field.backend() == after.backend()
+                                && !b.port.field_redrawn(field)
+                                && issued.popup_parent() == after.popup_parent(),
+                        "stale_browser_target",
+                    )?;
                     &after
                 } else {
                     field
                 };
                 phase = "pre_input";
                 if let Some(press) = &mut press {
-                    press.before_send(&self.x, &self.w)?;
+                    if !at.popups.is_empty() && b.port.select_open(&at.document, field)? {
+                        press.check()?;
+                    } else {
+                        press.before_send(&self.x, &self.w)?;
+                    }
                 } else if let Some(before_hover) = before_hover {
                     pressed = x11::grabbed(&self.x, || {
                         let popups = x11::browser_surface(&self.x, &self.w)?;
@@ -3921,7 +4016,54 @@ impl Binding {
                     .ok();
                 }
                 sent = Instant::now();
+                let focused;
+                let field = if focus {
+                    let mut clicked = false;
+                    let result = b.port.owned_input(
+                        surface,
+                        &at.document,
+                        field,
+                        &focus_click,
+                        next,
+                        &mut clicked,
+                    );
+                    attempted |= clicked;
+                    let binding = result.and_then(|(effect, _)| {
+                        require(
+                            effect["kind"] == "focused_control",
+                            effect["reason"].as_str().unwrap_or("focus_unproved"),
+                        )?;
+                        let mut fields =
+                            b.port
+                                .owned_fields(&at.document, &self.w, id, self.sequence)?;
+                        fields.retain(|candidate| {
+                            candidate.row["focused"] == true
+                                && candidate.text_receiver() == field.text_receiver()
+                                && (candidate.backend() == field.backend()
+                                    && candidate.row["name"] == field.row["name"]
+                                    && candidate.row["role"] == field.row["role"]
+                                    || effect["reresolved"] == true
+                                        && field.same_control(candidate))
+                        });
+                        require(fields.len() == 1, "focus_unproved")?;
+                        Ok(fields.pop().unwrap())
+                    });
+                    focused = match binding {
+                        Ok(field) => field,
+                        Err(error) if clicked && b.port.input_answered() => {
+                            return Ok(json!({"kind":"type_not_sent","reason":error.code}));
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    &focused
+                } else {
+                    field
+                };
+                let mut typed = false;
                 let delivered = match &mut feedback {
+                    _ if press.is_some() && keys.as_deref().is_some_and(run_shortcut) => b
+                        .port
+                        .owned_shortcut(surface, &at.document, field, &input, &mut attempted),
                     Some(feedback) => b.port.owned_click_observed(
                         surface,
                         &at.document,
@@ -3947,9 +4089,16 @@ impl Binding {
                         field,
                         &input,
                         next,
-                        &mut attempted,
+                        if focus { &mut typed } else { &mut attempted },
                     ),
                 };
+                if focus
+                    && !typed
+                    && let Err(error) = &delivered
+                {
+                    return Ok(json!({"kind":"type_not_sent","reason":error.code}));
+                }
+                attempted |= typed;
                 match delivered {
                     Err(error) if attempted && error.code == "js_dialog_open" => {
                         phase = "post_dialog";
@@ -3959,9 +4108,9 @@ impl Binding {
                 }
             };
             phase = "post_epoch";
-            if let Some((before_hover, pressed, [left, top, right, bottom], mut hidden)) =
-                pressed.take()
+            if let Some((before_hover, pressed, bounds, mut hidden)) = pressed.take()
                 && effect["kind"] == "unproved"
+                && !self.view_io.owner.taking()
                 && owned_cdp_deadline(&mut b.port).is_ok()
                 && let Ok(page) = b.port.owned_document(surface.0, surface.1, surface.2)
                 && page.same_loader(&at.document)
@@ -3974,27 +4123,32 @@ impl Binding {
                 let view = &at.document_id;
                 let size = (window.2, window.3);
                 let look = self.visual.as_ref().and_then(|v| v.publication.as_ref());
-                if let Some((_, look, _)) = look.filter(|(look, ..)| look.frame_id == id) {
+                let look = look.filter(|(frame, ..)| frame.frame_id == id);
+                let quiet = look.and_then(|(_, rgb, _)| {
+                    still_ms(self.dead.look, entry, size, rgb, &before_hover)
+                });
+                if let Some((_, look, _)) = look.filter(|_| quiet.is_none()) {
                     let look = (&look[..], &before_hover[..]);
                     self.dead.moved_by_itself(view, size, look, None, None);
                 }
-                let point = (
-                    u16::try_from((left + right) / 2),
-                    u16::try_from((top + bottom) / 2),
-                );
-                let point = point.0.ok().zip(point.1.ok());
+                let [left, top, right, bottom] = bounds;
+                let middle = |a: i64, b: i64| u16::try_from((a + b) / 2).ok();
+                let point = middle(left, right).zip(middle(top, bottom));
                 self.dead
                     .moved_by_itself(view, size, (&before_hover, &pressed), None, point);
                 // The control itself answers with another text or mark. Its new colours are
                 // those of its hover, press and focus.
-                let control = inside([left, top, right, bottom]);
-                let marked = run_grounding::reshaped(window, control, &pressed, &now);
-                if !marked {
+                if !run_grounding::reshaped(window, inside(bounds), &pressed, &now) {
                     hidden.push([left - 8, top - 8, right + 8, bottom + 8]);
                 }
                 let mut changes =
                     ClickChanges::new(pressed, size, None, self.dead.restless(view, None));
                 changes.take(&now, size, &hidden, None, sent.elapsed());
+                if let Some((ms, (frame, ..))) = quiet.zip(look)
+                    && changes.elsewhere(Some(bounds), &[], &frame.moving)
+                {
+                    effect = json!({"kind":"screen_answered","still_ms":ms});
+                }
                 let (boxes, _) = changes.boxes();
                 if !boxes.is_empty() {
                     effect["changed"] = json!(boxes);
@@ -4058,7 +4212,10 @@ impl Binding {
                 .port
                 .finish_click_trace();
         }
-        let effect = self.finish_browser_input(result, attempted, click, phase)?;
+        let mut effect = self.finish_browser_input(result, attempted, click, phase)?;
+        if popup_closed {
+            effect["popup_closed"] = json!("select");
+        }
         // The input spends its epoch. The events of its window have their own.
         self.control += 1;
         // Only the issued node newly focused by this acknowledged click
@@ -4326,7 +4483,13 @@ impl Binding {
             queue.pop_front()
         });
         if let Some((end, serve)) = pending {
-            let end = end.min(now + VIEW_SLICE);
+            // The passive browser reader can use the rest of the view request
+            // while a document is on its way. It holds no input.
+            let end = if self.view_browser.is_some() {
+                end.min(until)
+            } else {
+                end.min(now + VIEW_SLICE)
+            };
             if now < end {
                 self.next_view = Some(now + Duration::from_millis(32));
                 let current = AuthorityDeadline::admit(Kind::Ordinary);
@@ -4370,7 +4533,7 @@ impl Binding {
     }
 
     fn browser_view(&self) -> Option<Binding> {
-        if !self.viewer_recent() || self.surface() != Surface::Screen {
+        if self.surface() != Surface::Screen {
             return None;
         }
         let profile = self.view_browser_profile()?.clone();
@@ -4981,6 +5144,7 @@ impl Binding {
             })));
             self.raster_history
                 .published(visual.publication.take(), &f, source, started);
+            self.dead.look = Some(Instant::now());
             visual.publication = Some((f, rgb, window));
             if let Some(fixture) = &mut self.fixture {
                 fixture.document = document;
@@ -5091,16 +5255,33 @@ impl Binding {
         self.refresh()?;
         let mut transfer = None;
         let mut browser_insert = None;
-        let strokes = match g {
+        let batch = match g {
+            Gesture::VisualText(text)
+                if raster.is_some()
+                    && self.on_screen()
+                    && !matches!(program_target, Some(ProgramTarget::Editable(_)))
+                    && (text.contains('\t') || text.is_ascii() && text.contains('\n')) =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        };
+        require(batch.is_none() || program_target.is_none(), "look_first")?;
+        let mut strokes = match g {
+            Gesture::VisualText(_) if batch.is_some() => vec![],
             Gesture::Text(text) => x11::strokes(&self.x, Some(text))?,
             Gesture::VisualText(text)
                 if self.owned_browser.is_some() && (!text.is_ascii() || text.contains('\t')) =>
             {
+                require(!self.run_step || !text.contains('\t'), "invalid_text")?;
                 browser_insert = Some(text.as_str());
                 vec![]
             }
             Gesture::VisualText(text) if text.contains('\t') => {
-                require(raster.is_some(), "literal_tab_unsupported")?;
+                require(
+                    raster.is_some() && matches!(program_target, Some(ProgramTarget::Editable(_))),
+                    "literal_tab_unsupported",
+                )?;
                 transfer = Some(text.as_str());
                 vec![x11::chord(&self.x, &[0xffe3, 0x76])?]
             }
@@ -5158,6 +5339,7 @@ impl Binding {
             _ => None,
         };
         let mut browser_hit = None;
+        let mut guarded_click = None;
         let mut browser_caret = None;
         let mut native_popup = None;
         let mut popup_caret = None;
@@ -5207,6 +5389,14 @@ impl Binding {
                 self.sequence,
                 browser_click,
             )?;
+            if self.run_step
+                && !popup_input
+                && let Gesture::Click(x, y) | Gesture::Pointer(PointerAction::DoubleClick((x, y))) =
+                    *g
+            {
+                let target = browser.port.press_at(&at.document, &fields, (x, y))?;
+                guarded_click = Some(((x, y), target));
+            }
             let readback = if popup_input {
                 let field = browser
                     .port
@@ -5338,10 +5528,7 @@ impl Binding {
                 if let (Some(proof), Some(current)) = (raster, &current) {
                     let spreadsheet = current.receiver.spreadsheet();
                     let current = &current.snapshot;
-                    require(
-                        ProgramEdit::raster_target(current, local)? == program_target,
-                        "ax_target_changed",
-                    )?;
+                    require(ProgramEdit::raster_target(current, local)? == program_target, "ax_target_changed")?;
                     if program_target.is_none()
                         && matches!(g, Gesture::Chord(keys) if matches!(keys.as_slice(), [0xff55 | 0xff56]))
                         && let Some(document) = &current.cut.document
@@ -5443,9 +5630,7 @@ impl Binding {
             });
             // Text that no key can type is for the field that the picture named, if it named one.
             let elsewhere = |error: &Fault| {
-                transfer.is_some()
-                    && matches!(g, Gesture::VisualText(_))
-                    && program_target.is_some()
+                (batch.is_some() || transfer.is_some() && program_target.is_some())
                     && matches!(
                         error.code.as_str(),
                         "ax_target_changed" | "ax_receiver_changed" | "ax_editable_changed"
@@ -5541,6 +5726,7 @@ impl Binding {
         let mut attempted = false;
         // The last release of this input has its reply. No later event takes that back.
         let mut acknowledged = false;
+        let (mut sent_strokes, mut typed_lines) = (0, 0);
         let mut opening = None;
         // The server of a Browser drag whose release is not proved.
         let mut held = None;
@@ -5805,16 +5991,14 @@ impl Binding {
                     };
                     guard.recheck(&self.x, picture, focused, owned, phase)?;
                 }
-                let clicks = matches!(
-                    g,
-                    Gesture::Click(..)
-                        | Gesture::Pointer(
-                            PointerAction::RightClick(_) | PointerAction::DoubleClick(_)
-                        )
-                );
-                let whole = if self.program.is_some() && run_hover.is_none() && clicks
-                    || browser.is_some() && (clicks || matches!(g, Gesture::Pointer(_)))
-                {
+                let extra = dead
+                    .look
+                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(1))
+                    && matches!(
+                        g,
+                        Gesture::Click(..) | Gesture::Chord(_) | Gesture::Pointer(_)
+                    );
+                let whole = if report_changes(g, browser.is_some(), run_hover.is_some()) || extra {
                     Some(raster_pixels(whole_picture)?)
                 } else {
                     None
@@ -6403,6 +6587,110 @@ impl Binding {
                 acknowledged = true;
                 return Ok((None, None));
             }
+            if let Some(text) = batch {
+                let (d, p) = d.as_ref().zip(program).expect("owned Program batch");
+                let windows = || x11::shown(&self.x, |_| Ok(true));
+                let shown = windows()?;
+                if !text.is_ascii() {
+                    let keys = self.x.setup().min_keycode..=self.x.setup().max_keycode;
+                    let first = *keys.start();
+                    let map = self
+                        .x
+                        .get_keyboard_mapping(first, keys.len() as u8)?
+                        .reply()?;
+                    let modifiers = self.x.get_modifier_mapping()?.reply()?.keycodes;
+                    let rows = map
+                        .keysyms
+                        .chunks_exact(usize::from(map.keysyms_per_keycode));
+                    let spare: Vec<_> = keys
+                        .zip(rows.clone())
+                        .rev()
+                        .filter(|(key, row)| {
+                            !modifiers.contains(key) && row.iter().all(|&sym| sym == 0)
+                        })
+                        .map(|(key, _)| key)
+                        .collect();
+                    let mut symbols: HashSet<_> =
+                        rows.flat_map(|row| row.iter().take(2).copied()).collect();
+                    let missing: Vec<_> = text
+                        .chars()
+                        .filter(|ch| !ch.is_ascii())
+                        .map(u32::from)
+                        .map(|code| {
+                            if code <= 0xff {
+                                code
+                            } else {
+                                0x01000000 | code
+                            }
+                        })
+                        .filter(|&sym| symbols.insert(sym))
+                        .collect();
+                    if missing.len() > spare.len() {
+                        return Err(Fault {
+                            detail: format!(
+                                "Only {} more distinct characters fit in this display's keymap; use paste for this table.",
+                                spare.len()
+                            ),
+                            ..Fault::refuse("unicode_keymap_full")
+                        });
+                    }
+                    // A receiver can translate queued key events after the X server acknowledges them.
+                    for (key, sym) in spare.into_iter().zip(missing) {
+                        self.x.change_keyboard_mapping(1, key, 1, &[sym])?.check()?;
+                    }
+                }
+                strokes = x11::text(&self.x, &text.replace('\t', "\n"))?;
+                require(strokes.len() == text.chars().count(), "invalid_text")?;
+                if text.contains('\t') {
+                    let tab = x11::chord(&self.x, &[0xff09])?;
+                    for (stroke, ch) in strokes.iter_mut().zip(text.chars()) {
+                        if ch == '\t' {
+                            *stroke = tab.clone();
+                        }
+                    }
+                }
+                let line_wait = Duration::from_millis(100);
+                let tab_wait = Duration::from_millis(40);
+                for row in text.split_inclusive('\n') {
+                    let tabs = row.bytes().filter(|&byte| byte == b'\t').count() as u32;
+                    // Leave time for the whole row, repeated keys and the X11 checks.
+                    let ready = Instant::now()
+                        + 2 * line_wait
+                        + tabs * tab_wait
+                        + Duration::from_millis(row.len() as u64);
+                    require(before_work_end(ready) == ready, "deadline")?;
+                    for part in row.split_inclusive('\t') {
+                        let end = sent_strokes + part.chars().count();
+                        crate::ipc::proposal_input(|| {
+                            authority_live()?;
+                            require(!self.asked.load(Ordering::Acquire), "control_requested")?;
+                            self.grant.take();
+                            attempted = true;
+                            acknowledged = false;
+                            x11::deliver(&self.x, &strokes[sent_strokes..end])
+                        })?;
+                        acknowledged = true;
+                        sent_strokes = end;
+                        let row_end = part.ends_with('\n') || end == strokes.len();
+                        typed_lines += usize::from(row_end);
+                        self.x.ungrab_server()?.check()?;
+                        let wait = authority_sleep(if row_end { line_wait } else { tab_wait });
+                        self.x.grab_server()?.check()?;
+                        wait?;
+                        d.idle()?;
+                        require(
+                            !self.asked.load(Ordering::Acquire) && (d.revision, d.focus) == p.focus,
+                            "control_requested",
+                        )?;
+                        require(
+                            self.x.get_input_focus()?.reply()?.focus == focus.focus
+                                && windows()? == shown,
+                            "program_window_changed",
+                        )?;
+                    }
+                }
+                return Ok((None, None));
+            }
             crate::ipc::proposal_input(|| {
                 // The time of the request may have ended since the aim was tested.
                 authority_live()?;
@@ -6536,6 +6824,17 @@ impl Binding {
                             browser.port.raster_hit(&at.document, &self.w, point)? == Some(hit),
                             "stale_browser_target",
                         )?;
+                    }
+                    if let Some((point, before)) = &guarded_click {
+                        let fields = browser.port.raster_fields(
+                            &at.document,
+                            &self.w,
+                            frame,
+                            self.sequence,
+                            Some(*point),
+                        )?;
+                        let after = browser.port.press_at(&at.document, &fields, *point)?;
+                        require(*before == after, "stale_browser_target")?;
                     }
                     let press = match *g {
                         Gesture::Click(x, y) if browser_path.is_some() && run_hover.is_none() => {
@@ -6794,6 +7093,7 @@ impl Binding {
         }
         // The keys arrived, but nobody took the text that they were to bring.
         let untaken = selected && result.is_err();
+        let batch_stop = batch.and_then(|_| result.as_ref().err().map(|error| error.code.clone()));
         let _delivery = if acknowledged {
             result.unwrap_or_default()
         } else {
@@ -6838,7 +7138,12 @@ impl Binding {
         if let Some(feedback) = self.click_feedback.as_mut() {
             feedback.acknowledged();
         }
+        let strokes = &strokes[..batch.map_or(strokes.len(), |_| sent_strokes)];
         let mut ack = json!({"frame_id":frame,"control_epoch":self.control,"native":"checked_xtest","strokes":strokes.len()});
+        if batch.is_some() {
+            ack["typed_lines"] = json!(typed_lines);
+            ack["text_stopped"] = json!(batch_stop);
+        }
         if browser_insert.is_some() {
             ack["native"] = json!("checked_cdp");
         }
@@ -7303,7 +7608,6 @@ impl Binding {
 }
 struct Live {
     view_io: Arc<ViewIo>,
-    run_owner: crate::run_reactor::Owner,
     display: u16,
     pid: u32,
     start_time: u64,
@@ -7338,6 +7642,10 @@ pub struct Service {
     pending: HashMap<String, Pending>,
 }
 impl Service {
+    pub(crate) fn run_owner(&self, id: &str) -> Option<&crate::run_reactor::Owner> {
+        self.live.get(id).map(|live| &live.view_io.owner)
+    }
+
     pub fn new(work: &Path) -> Result<Self> {
         Ok(Self {
             work: work.into(),
@@ -7362,7 +7670,6 @@ impl Service {
             id,
             Live {
                 view_io: Arc::clone(&b.view_io),
-                run_owner: crate::run_reactor::Owner::default(),
                 display,
                 pid: b.w.pid,
                 start_time: b.w.start_time,
@@ -8400,7 +8707,7 @@ impl Service {
             // Each socket and pixel transfer stays on its receiving thread.
             let (send, receive) = mpsc::sync_channel(1);
             let now = Instant::now();
-            let end = end.min(now + Duration::from_millis(170));
+            let end = end.min(now + Duration::from_millis(if capture { 320 } else { 170 }));
             let mut queue = io.pending.lock().map_err(Fault::runtime)?;
             queue.retain(|(end, _)| now < *end);
             require(queue.len() < 4, "session_busy")?;
@@ -9800,7 +10107,7 @@ fn check_browser_raster_surface(
     )
 }
 
-fn browser_menu(x: &X, id: u32) -> Result<bool> {
+pub(crate) fn browser_menu(x: &X, id: u32) -> Result<bool> {
     let kind = x.intern_atom(true, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
     let menu = x
         .intern_atom(true, b"_NET_WM_WINDOW_TYPE_MENU")?
@@ -9889,7 +10196,12 @@ fn browser_actions(
     key: bool,
     field: &BrowserField,
 ) -> Vec<&'static str> {
-    if field.editable() && field.row["focused"] == true {
+    if field.row.get("select").is_some() && field.row["focused"] != true {
+        [click.then_some("click"), type_text.then_some("type")]
+            .into_iter()
+            .flatten()
+            .collect()
+    } else if field.editable() && field.row["focused"] == true {
         [type_text.then_some("type"), key.then_some("key")]
             .into_iter()
             .flatten()
@@ -10322,6 +10634,7 @@ mod raster_ax {
             if !interfaces.iter().any(|name| name == COMPONENT) {
                 break;
             }
+            atspi::check_hit_scope(bus, app, path).await?;
             let node: ObjectRefOwned =
                 call(bus, app, path, COMPONENT, "GetAccessibleAtPoint", &coords).await?;
             if node.is_null() || node.path_as_str() == NULL {
@@ -10921,7 +11234,33 @@ fn wider_than_caret([left, top, right, bottom]: &x11::SurfaceRect) -> bool {
     right - left > 2 && bottom - top > 2
 }
 
-/// What a click or gesture left changed in the picture. It is reported, never claimed.
+// These gestures already report changed boxes and may end their poll early.
+fn report_changes(gesture: &Gesture, browser: bool, run: bool) -> bool {
+    match gesture {
+        Gesture::Click(..)
+        | Gesture::Pointer(PointerAction::RightClick(_) | PointerAction::DoubleClick(_)) => {
+            browser || !run
+        }
+        Gesture::Pointer(_) => browser,
+        _ => false,
+    }
+}
+
+/// Compare the issued picture to the grab before motion. Never wait for it to age.
+fn still_ms(
+    look: Option<Instant>,
+    at: Instant,
+    size: (u16, u16),
+    pixels: &[u8],
+    live: &[u8],
+) -> Option<u64> {
+    let ms = at.saturating_duration_since(look?).as_millis() as u64;
+    (ms >= 1000
+        && CaretRegion::holds_width(pixels, live, (0, 0, size.0, size.1), Some(EVERYWHERE), 2))
+    .then_some(ms)
+}
+
+/// What a click or gesture left changed in the picture.
 struct ClickChanges {
     /// The picture under the press, and its size.
     pressed: Vec<u8>,
@@ -11030,6 +11369,21 @@ impl ClickChanges {
         };
         let areas = areas.into_iter().filter(told);
         self.areas = areas.map(aged).collect();
+    }
+
+    fn elsewhere(
+        &self,
+        control: Option<x11::SurfaceRect>,
+        points: &[[i64; 2]],
+        moving: &[RasterBox],
+    ) -> bool {
+        self.areas.iter().any(|(area, _, repeats)| {
+            !repeats
+                && wider_than_caret(area)
+                && !points.iter().any(|&p| x11::covers(*area, p))
+                && !control.is_some_and(|w| adjoin(area, &w, 4))
+                && !moving.iter().any(|&r| adjoin(area, &box_edges(r), 0))
+        })
     }
 
     /// The boxes of an answer, largest first, and whether one of them is new. Those of an
@@ -14868,6 +15222,10 @@ impl Visual {
             }
         }
         let dispatch = Instant::now();
+        let look = b.dead.look;
+        let prior_windows = (screen
+            && look.is_some_and(|at| at.elapsed() >= Duration::from_secs(1)))
+        .then(|| b.seen.windows.clone());
         let program_target = click
             .as_ref()
             .map(ProgramTarget::Click)
@@ -14971,7 +15329,10 @@ impl Visual {
         };
         let size = (before.width, before.height);
         let program_picture = b.program.as_ref().map(|_| &aimed_at);
-        if let Some(first) = windows.first() {
+        let quiet = windows
+            .first()
+            .and_then(|first| still_ms(look, dispatch, size, pixels, first));
+        if let Some(first) = windows.first().filter(|_| quiet.is_none()) {
             b.dead
                 .moved_by_itself(&view, size, (pixels, first), program_picture, None);
         }
@@ -14986,9 +15347,15 @@ impl Visual {
             browser.port.end_requests();
         }
         record["ack"] = ack?.0;
+        if let Some(run) = hover {
+            run.window.acknowledged();
+        }
         let opening = b.opening.take();
-        if let Some(reason) = record["ack"]["hold"]["stopped"].as_str().map(str::to_owned) {
-            // Whoever ended the hold gets the session without a wait for its effect.
+        if let Some(reason) = record["ack"]["text_stopped"]
+            .as_str()
+            .or_else(|| record["ack"]["hold"]["stopped"].as_str())
+            .map(str::to_owned)
+        {
             record["status"] = json!("unproved");
             record["reason"] = json!(reason);
             return Ok(());
@@ -15121,8 +15488,10 @@ impl Visual {
             before_document.is_some() || raster.as_ref().is_some_and(positioned)
         });
         let restless = b.dead.restless(&view, program_picture);
-        let mut changes =
-            pressed.map(|pressed| ClickChanges::new(pressed, size, point, restless.clone()));
+        let report = report_changes(&gesture, b.owned_browser.is_some(), hover.is_some());
+        let mut changes = pressed
+            .filter(|_| report || quiet.is_some())
+            .map(|pressed| ClickChanges::new(pressed, size, point, restless.clone()));
         // Another document or a dialog answers for itself, in its own time and without boxes.
         let replaced = Cell::new(false);
         // What the browser still has under way ends no wait.
@@ -15140,6 +15509,7 @@ impl Visual {
                     owned_cdp_deadline(&mut browser.port).is_ok() && browser.port.click_downloads()
                 })
         };
+        let mut screen_anchor = None;
         let settle = || -> Result<Option<Frame>> {
             if let Some(run) = hover {
                 run.window.check()?;
@@ -15468,6 +15838,18 @@ impl Visual {
                     let (x, y, w, h) = proof.region;
                     record["effect"] = json!({"after":f,"region":{"x":x,"y":y,"w":w,"h":h},
                         "before_region_sha256":proof.before_sha256,"region_changed":false});
+                    // Preserve the Run's regional contract. The final capture
+                    // in Grounding must independently confirm this same crop.
+                    if hover.is_some()
+                        && quiet.is_some()
+                        && let Some((id, hash)) =
+                            screen_anchor.replace((f.frame_id.clone(), sha256.clone()))
+                        && hash == sha256
+                        && hash != proof.before_sha256
+                    {
+                        record["effect"]["after_region_frame_id"] = json!(id);
+                        record["effect"]["recapture_region_sha256"] = json!(hash);
+                    }
                     if let Some(reason) = ax_fallback {
                         record["effect"]["ax_fallback"] = json!(reason);
                     }
@@ -15819,7 +16201,9 @@ impl Visual {
                     // A Program window opened by this input may still be at work.
                     let opened = given || left > 0;
                     early.set(
-                        over && (answered || unprovable)
+                        report
+                            && over
+                            && (answered || unprovable)
                             && !opened
                             && !replaced.get()
                             && !awaited(b),
@@ -16087,13 +16471,23 @@ impl Visual {
         }
         let settled = record["effect"]["region_changed"] == true;
         if let Some(changes) = changes.filter(|_| !replaced.get())
-            && (settled || record["reason"] == "region_change_unproved")
+            && (settled
+                || record["reason"] == "region_change_unproved"
+                || quiet.is_some()
+                    && matches!(
+                        record["reason"].as_str(),
+                        Some("program_window_changed" | "browser_scroll_unchanged")
+                    ))
         {
-            let point = match gesture {
-                Gesture::Click(x, y)
-                | Gesture::Pointer(
-                    PointerAction::RightClick((x, y)) | PointerAction::DoubleClick((x, y)),
-                ) => Some([i64::from(x), i64::from(y)]),
+            let xy = |(x, y): (u16, u16)| [i64::from(x), i64::from(y)];
+            let points: &[_] = match gesture {
+                Gesture::Click(x, y) => &[xy((x, y))],
+                Gesture::Pointer(PointerAction::Drag(a, b)) => &[xy(a), xy(b)],
+                Gesture::Pointer(p) => &[xy(p.destination())],
+                _ => &[],
+            };
+            let point = match points {
+                [p] if !matches!(gesture, Gesture::Pointer(PointerAction::Scroll(..))) => Some(*p),
                 _ => None,
             };
             let moving_hover = b.owned_browser.is_some()
@@ -16113,11 +16507,51 @@ impl Visual {
                     })
                     .zip(point)
                     .is_some_and(|((area, ..), point)| x11::covers(*area, point));
-            let (boxes, new) = changes.boxes();
+            let widget = raster.as_ref().and_then(|r| r.widget.get());
+            let small = widget.filter(|w| w[3] - w[1] < 2 * RASTER_CLICK_RADIUS as i64);
+            let control = browser_press.control.or(small);
+            let elsewhere = changes.elsewhere(control, points, &before.moving);
+            let window = prior_windows.as_ref().and_then(|old| {
+                let now = &b.seen.windows;
+                let shown = &opening.as_ref()?.shown;
+                let closed = |id| shown.contains(&id) && !now.iter().any(|w| w.id == id);
+                let opened = now.iter().find(|w| w.ours && !shown.contains(&w.id));
+                opened.or_else(|| old.iter().find(|w| w.ours && closed(w.id)))
+            });
+            let (mut boxes, new) = changes.boxes();
+            if !settled
+                && let Some(ms) = quiet
+                && effect.is_ok()
+                && record["effect"]["after"]["sequence"] == b.sequence
+                && (elsewhere || window.is_some())
+                && record["dispatch_count"] == 1
+                && (hover.is_none() || record["effect"]["recapture_region_sha256"].is_string())
+            {
+                if hover.is_some() {
+                    record["effect"]["region_changed"] = json!(true);
+                }
+                if let Some(window) = window {
+                    let p = &b.seen.picture;
+                    let (w, h) = (i64::from(p.width), i64::from(p.height));
+                    let [l, t, r, d] = placed(window.rect, p);
+                    let (x, y, r, d) = (l.max(0), t.max(0), r.min(w), d.min(h));
+                    let at = acknowledged.elapsed().as_millis() as u64;
+                    if x < r && y < d {
+                        boxes = vec![json!({"x":x,"y":y,"w":r-x,"h":d-y,"after_ms":at})];
+                    } else if !new {
+                        // Only the picture's extent changed.
+                        boxes = vec![json!({"x":0,"y":0,"w":w,"h":h,"after_ms":at})];
+                    }
+                }
+                record["effect"]["kind"] = json!("screen_answered");
+                record["effect"]["still_ms"] = json!(ms);
+                record["status"] = json!("settled");
+                record.as_object_mut().unwrap().remove("reason");
+            }
             if !boxes.is_empty() {
                 record["effect"]["changed"] = json!(boxes);
             }
-            if !settled && (new || at_point) {
+            if !settled && record["reason"] == "region_change_unproved" && (new || at_point) {
                 record["reason"] = json!(if at_point {
                     "changed_at_point"
                 } else {

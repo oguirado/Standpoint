@@ -4,6 +4,8 @@
 
 Open Terminal where your MCP client runs and paste the [README command](../README.md#quick-start). Run any required Ubuntu package command it prints, then repeat the install. It saves the printed entry in `${XDG_DATA_HOME:-$HOME/.local/share}/standpoint/<tag>/mcp.json`. The desktop entry uses `--viewer desktop`. Change it to `--viewer none` for headless use.
 
+The quick installer also provides `standpoint` in `~/.local/bin`. Run `standpoint doctor` to check the installation, or use `~/.local/bin/standpoint doctor` if that directory is outside your `PATH`.
+
 When installing as an AI agent, register the printed entry with the client, verify the server is connected and check that `/standpoint` and `/sp` are available through the installed skill or the server's MCP prompts. Tell the person both commands accept a task. For manual import, use `standpoint-skill.zip` beside `mcp.json` when the installer reports it. Use `--no-skill` to skip local skill installation and the ZIP.
 
 Add `--uninstall` after `sh "$quick"` to remove the only installed tag, or add `--uninstall --tag TAG` to select one. Remove the `standpoint` entry from your MCP client and reload it. [Published tags](https://github.com/oguirado/Standpoint/releases)
@@ -32,6 +34,19 @@ Reload your client and confirm it shows `standpoint` as connected. Try one of th
 > Open LibreOffice Calc, write a small budget of three lines with its sum, save it as budget.ods, and read it back.
 
 > Open wikipedia.org in Chrome, search for the James Webb telescope, and tell me the year of its launch.
+
+## One AI, several machines
+
+Install Standpoint on each machine with the [README command](../README.md#quick-start) and register one entry per machine in your MCP client.
+
+```json
+{"mcpServers": {
+  "m1": {"command": "ssh", "args": ["-Y", "m1", ".local/bin/standpoint", "mcp"]},
+  "m2": {"command": "ssh", "args": ["-Y", "m2", ".local/bin/standpoint", "mcp"]}
+}}
+```
+
+`-Y` enables trusted X11 forwarding so the windows from all machines appear on your desktop and share its viewer numbering. Use an SSH key that works without a password prompt, with the key already unlocked if you use an agent. The remote machine can be headless. Sign in to sites once on each machine using its persistent Browser profile. In Codex, set `supports_parallel_tool_calls = true` for each entry to let calls run together.
 
 ## Build from source or install from verified assets
 
@@ -62,7 +77,6 @@ R="$WORK/source"
 RELEASE="$WORK/release"
 MCP_HOME="$WORK/home"
 RUNS="$WORK/runs"
-DISPLAY_RANGE=140-159
 mkdir -m 700 "$MCP_HOME" "$MCP_HOME/.config" "$MCP_HOME/runtime" "$RUNS"
 
 uname -sm
@@ -264,7 +278,7 @@ Run outside the checkout with the private client environment.
 (
   cd "$WORK"
   export HOME="$MCP_HOME" XDG_CONFIG_HOME="$MCP_HOME/.config"
-  export XDG_RUNTIME_DIR="$MCP_HOME/runtime" STANDPOINT_DISPLAY_RANGE="$DISPLAY_RANGE"
+  export XDG_RUNTIME_DIR="$MCP_HOME/runtime"
   unset DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS
   "${SP[@]}" --help
   "${SP[@]}" tasks
@@ -293,8 +307,7 @@ For a manual wheel install, use this template. Set `command` to the absolute ven
   "env": {
     "HOME": "<absolute-path-to-private-home>",
     "XDG_CONFIG_HOME": "<absolute-path-to-private-config>",
-    "XDG_RUNTIME_DIR": "<absolute-path-to-private-runtime>",
-    "STANDPOINT_DISPLAY_RANGE": "<first-display>-<last-display>"
+    "XDG_RUNTIME_DIR": "<absolute-path-to-private-runtime>"
   }
 }
 ```
@@ -397,4 +410,4 @@ At an empty prompt, Ctrl+D requests poweroff. A clean, reaped launcher yields `S
 
 ## Run the broader installed smoke
 
-Follow the [installed smoke procedure](../README.md#smoke-test) for Browser and Program parity, stale-input refusal and teardown. It uses Bubblewrap and the offline wheelhouse. Use [release qualification](RUNBOOK.md#release-qualification) to record the exact revision and artifact evidence.
+Follow the [installed smoke procedure](RUNBOOK.md#smoke-test) for Browser and Program parity, stale-input refusal and teardown. It uses Bubblewrap and the offline wheelhouse. Use [release qualification](RUNBOOK.md#release-qualification) to record the exact revision and artifact evidence.

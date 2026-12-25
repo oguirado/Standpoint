@@ -1,5 +1,6 @@
 """Public observation projections and owner-private evidence."""
 
+from contextvars import ContextVar
 import json
 from io import BytesIO
 import os
@@ -12,6 +13,8 @@ from standpoint.program import _dispatch_span
 from standpoint.protocol import CLIPBOARD_ACTIONS, InvalidRequest, program_ax_state
 from standpoint.session import digest, json_bytes, require
 
+
+find_target = ContextVar("find_target", default=None)
 
 SCHEMA = "standpoint.observation/v1"
 TARGET_PAGE_SCHEMA = "standpoint.observation.targets-page/v1"
@@ -38,8 +41,7 @@ BROWSER_FIRST_PAINT_PENDING = "browser_first_paint_pending"
 # A joined native witness found an initial document barrier or a blank canvas.
 # OCR and visual labels wait for a successor frame while semantic targets remain available.
 BROWSER_VISUAL_PENDING = "browser_visual_pending"
-COMPACT_TARGET_LIMIT = 24
-_COMPACT_EDITABLE_PROGRAM_LIMIT = 12
+COMPACT_TARGET_LIMIT = 60
 OCR_PACKAGE_HINTS = {
     "ocr_binary_unavailable": "Install Ubuntu package tesseract-ocr to read text in pictures.",
     "ocr_data_unavailable": (
@@ -155,7 +157,7 @@ def public_target(identity, role, name, bounds, *, enabled, focused, editable, s
         actions = [action for action in actions if action != "key"]
     row = {"id": identity, "role": role, "name": name, "box": dict(zip(("x", "y", "w", "h"), bounds, strict=True)),
            "enabled": enabled, "focused": focused, "editable": editable, "source": source, "actions": actions}
-    if select is not None:
+    if select:
         row["select"] = select
     if covered:
         row["covered"] = True
@@ -173,10 +175,18 @@ def _read_program_witness(frame, meta):
         require(witness["frame_id"] == meta["frame_id"]
                 and all(_frame_box(box, meta) for key in ("popups", "untold") for box in witness.get(key, ())),
                 "foreign Program witness")
+        keys = witness.pop("view_keys", {})
         ax = program_ax_state(witness)
         require(ax or "raster_input" not in witness, "missing Program raster readiness")
         if ax.get("ax_readiness") in ("pending", "unavailable"):
             return witness, None, ax["reason"], ax
+        if "view_keys" in meta and isinstance(keys, dict):
+            # Join on this publication before clipping or sorting the public rows.
+            clicks = keys.get("clicks")
+            if isinstance(clicks, list) and len(clicks) == len(witness.get("click_targets", ())):
+                meta["view_keys"].update({f"click-{meta['frame_id']}-{i}": key for i, key in enumerate(clicks)})
+            if keys.get("edit") and witness.get("status") == "available":
+                meta["view_keys"][witness["element_id"]] = keys["edit"]
         return witness, witness, None, ax
     except (OSError, ValueError, KeyError, TypeError):
         reason = "ax_witness_unavailable"
@@ -616,6 +626,11 @@ def _compact_names(rows):
     return [dict(row, name=row["name"][:64]) for row in rows]
 
 
+def _select_summaries(rows):
+    return [dict(row, select=dict(select, options=[], options_omitted=bool(select["option_count"])))
+            if (select := row.get("select")) and "option_count" in select else row for row in rows]
+
+
 class CompactTargetPages:
     """Keep the compact tail in its capture order and label it as pages are read."""
 
@@ -638,14 +653,16 @@ class CompactTargetPages:
         limitations = self.label(frame, rows, expires_ns)
         if limitations is None:
             return None
-        result = {"targets": _compact_names(rows), "targets_omitted": len(self.rows) - start - len(rows)}
+        result = {"targets": _select_summaries(_compact_names(rows)),
+                  "targets_omitted": len(self.rows) - start - len(rows)}
         if limitations:
             result["limitations"] = sorted(limitations | _ocr_package_limitations(limitations))
         return rows, result
 
 
 def _target_order(row):
-    return not row["actions"], not row["focused"]
+    gesture = row["source"] == "cdp" and row["role"] in {"draggable", "dropzone", "pointer"}
+    return not (row["actions"] and row["source"] != "visual"), not gesture, not row["actions"], not row["focused"]
 
 
 def shows_view(include, compact):
@@ -723,7 +740,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
                        click_filter=None, windows=None, window_input=False, ocr_languages=None, ocr_expires_ns=None,
                        first_paint_pending=False, visual_pending=False, visual_lane=False,
                        untold=None, popups=(), text_receiver=None, clipboard=False, target_pages=None,
-                       retained_click_refusals=None, choice_bindings=None, submits=(), inherited_picture=False):
+                       retained_click_refusals=None, choice_bindings=None, submits=(), inherited_picture=False, semantic=False):
     include = {"image", "ocr", "structure", "targets", "description"} if include is None else set(include)
     choices_only = "choices" in include and not ({"targets", "labels"} & include)
     workable = shows_view(include, compact)
@@ -792,6 +809,14 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
         input_available = any(target["actions"] for target in targets)
     if window_clipped:
         limitations.append("window_beyond_screen")
+    if kind in {"browser", "program"} and (search := find_target.get()) is not None:
+        word, role = search
+        if not any(word in row["name"].casefold() and (not role or row["role"] == role) for row in targets):
+            include.add("image")
+            semantic = False
+    if semantic:
+        raster_actions.clear()
+        program_raster = False
     needs_marks = (
         "click_at" in raster_actions and not visual_pending and ("targets" in include or compact and not include)
         and not any(target["name"].strip() or target["actions"] or target["editable"] and target["enabled"]
@@ -804,9 +829,6 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     # Visual marks belong to the compact inventory. The full form keeps its AX rows.
     scan_marks = compact and "click_at" in raster_actions and not choices_only
     limit = COMPACT_TARGET_LIMIT
-    if kind == "program" and any("type" in target["actions"] for target in targets):
-        # Leave room for the editor value and its focus and readiness fields.
-        limit = min(limit, _COMPACT_EDITABLE_PROGRAM_LIMIT)
     labels_on_request = (source in {"cdp", "atspi"} and bool(targets) and not needs_marks
                          and not {"labels", "ocr"} & include)
     browser_complete = kind == "browser" and source == "cdp" and untold is not None
@@ -913,7 +935,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
     omitted = 0
     tail = []
     if compact:
-        inventory.sort(key=_target_order)
+        if "browser_targets_truncated" not in limitations:
+            inventory.sort(key=_target_order)
         if "targets" not in include:
             omitted = max(0, len(inventory) - limit)
             if target_pages is not None and omitted:
@@ -1014,6 +1037,8 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             retained_targets.extend(row for row in choice_targets if row["id"] not in known)
     if compact and "targets" not in include:
         inventory = _compact_names(inventory)
+    if compact:
+        inventory = _select_summaries(inventory)
     inventory_sha = digest(json_bytes(inventory))
     structure = {"source": "none"}
     if "structure" in include and source != "none":
@@ -1062,7 +1087,7 @@ def public_observation(context, identity, meta, frame, evidence, *, kind, modal=
             effects.append(TEXT_RECEIVER_EFFECTS[text_receiver])
         else:
             limitations.append("text_receiver_unproved")
-        if text_receiver != "multiline":
+        if text_receiver == "single_line" or kind == "browser" and text_receiver != "multiline":
             limitations.append("literal_tab_unsupported")
         if text_receiver == "single_line":
             limitations.append("multiline_text_unsupported")

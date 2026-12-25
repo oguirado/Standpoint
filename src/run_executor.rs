@@ -169,7 +169,7 @@ impl Service {
             live: self
                 .live
                 .get(session)
-                .map(|l| (l.run_owner.clone(), l.binding.clone())),
+                .map(|l| (l.view_io.owner.clone(), l.binding.clone())),
             principal: principal.to_owned(),
             incarnation: self.incarnation.clone(),
             session: session.to_owned(),
@@ -334,6 +334,7 @@ impl RunJob {
         let trigger_control = trigger.map(|_| ticket.control());
         queued(ticket.control());
         let mut writer = ticket.acquire()?;
+        require(!owner.taking(), "session_busy")?;
         // Never replace an earlier caller deadline with a new per-call budget.
         let _scope = DEADLINE
             .get()
@@ -451,8 +452,6 @@ impl RunJob {
             failed_barrier: false,
             #[cfg(test)]
             lab: None,
-            #[cfg(test)]
-            presses: LATER_PRESSES.take(),
         };
         #[cfg(test)]
         if let Some((digest, depth)) = selected
@@ -621,7 +620,7 @@ impl SettlementScheduler for SerialScheduler<'_> {
                     (receipt.status == Passed) == step.is_read()
                         && receipt.proved()
                             != (matches!(step.expect, Some(Expect::Delivery {}))
-                                || receipt.reason == "caret_unchanged")
+                                || observed_key(&receipt))
                         && out.last().is_none_or(|prior| {
                             prior.epoch[1] == receipt.epoch[0]
                                 && prior.sequence[1] <= receipt.sequence[0]
@@ -661,8 +660,6 @@ struct GuiExecutor<'a, 'b> {
     failed_barrier: bool,
     #[cfg(test)]
     lab: Option<Box<Lab<'a>>>,
-    #[cfg(test)]
-    presses: bool,
 }
 
 impl StepTrace {
@@ -680,7 +677,8 @@ impl StepTrace {
         }
     }
 
-    fn acknowledged(&mut self, r: &mut Receipt) {
+    fn acknowledged(&mut self, r: &mut Receipt, window: &StepWindow<'_>) {
+        window.acknowledged();
         self.ack_ns = Some(mono_ns());
         r.dispatch_count = Some(1);
         r.ack = Some(true);
@@ -702,6 +700,10 @@ fn joined_stability_ms(proved_ns: u64) -> u32 {
     duration_ms(Duration::from_nanos(mono_ns().saturating_sub(proved_ns)))
 }
 
+fn observed_key(receipt: &Receipt) -> bool {
+    matches!(receipt.reason.as_str(), "caret_unchanged" | "field_emptied")
+}
+
 fn reason(fault: &Fault) -> String {
     if fault.code == "click_proof_unavailable" {
         fault.detail.clone()
@@ -718,7 +720,24 @@ fn stop(r: &mut Receipt, fault: &Fault, uncertain: bool) {
     if fault.code != "wait_unmet" || uncertain {
         r.matched = None;
     }
-    r.reason = reason(fault);
+    if r.ack == Some(true) && fault.code == "interrupted" {
+        // The reading after this input ended early. Only the delivery stands.
+        r.native_outcome = Some("delivered".into());
+        r.wait_outcome = None;
+    }
+    r.reason = if r.delivered() && fault.code == "control_requested" {
+        "interrupted".into()
+    } else {
+        reason(fault)
+    };
+    if matches!(
+        fault.code.as_str(),
+        "browser_option_absent" | "browser_option_ambiguous" | "browser_option_disabled"
+    ) && let Ok(mut options) = serde_json::from_str::<Vec<String>>(&fault.detail)
+    {
+        options.truncate(10);
+        r.options = (!options.is_empty()).then_some(options);
+    }
     r.status = if uncertain {
         r.custody = Custody::Fenced;
         r.reason = "delivery_uncertain".into();
@@ -737,6 +756,84 @@ fn stop(r: &mut Receipt, fault: &Fault, uncertain: bool) {
     } else {
         Refused
     };
+    r.value = None;
+    fit_select_receipt(r);
+}
+
+fn fit_select_receipt(r: &mut Receipt) {
+    // Measure the whole terminal, including JSON escapes and receipt evidence.
+    while (r.options.is_some() || r.chosen.is_some() || r.value.is_some())
+        && serde_json::to_vec(r).is_ok_and(|bytes| bytes.len() > run_protocol::MAX_RECEIPT_BYTES)
+    {
+        if let Some(options) = &mut r.options {
+            options.pop();
+            if options.is_empty() {
+                r.options = None;
+            }
+        } else if let Some(chosen) = &mut r.chosen {
+            if chosen.pop().is_none() {
+                r.chosen = None;
+            }
+        } else if r.value.as_mut().is_some_and(|value| value.pop().is_none()) {
+            r.value = None;
+        }
+    }
+}
+
+#[test]
+fn pick9_select_receipt_fits_wire_budget() {
+    let mut r = Receipt {
+        index: 0,
+        proposal_id: Some("proposal".into()),
+        plan_digest: "a".repeat(64),
+        action_digest: "b".repeat(64),
+        expectation_digest: "c".repeat(64),
+        status: Refused,
+        reason: String::new(),
+        epoch: [u64::MAX - 1, u64::MAX],
+        sequence: [u64::MAX - 1, u64::MAX],
+        motion: false,
+        dispatch_count: Some(0),
+        ack: None,
+        evidence_digest: None,
+        stability_policy: None,
+        stability_ms: None,
+        native_outcome: None,
+        wait_outcome: None,
+        custody: Custody::Released,
+        elapsed_ms: u32::MAX,
+        evidence_policy: "v1".into(),
+        matched: None,
+        chosen: None,
+        options: None,
+        popup_closed: Some("select".into()),
+        value: None,
+    };
+    let mut fault = Fault::refuse("browser_option_absent");
+    let long = "\u{1}𐐷".repeat(60);
+    let mut options = vec!["Blue".to_owned()];
+    options.extend(std::iter::repeat_n(long.clone(), 9));
+    fault.detail = serde_json::to_string(&options).unwrap();
+    stop(&mut r, &fault, false);
+    let bytes = r.encode().unwrap();
+    assert!(bytes.len() <= 1024);
+    let decoded = Receipt::decode(&bytes).unwrap();
+    assert_eq!(decoded.options.unwrap(), ["Blue"]);
+    assert_eq!(decoded.popup_closed.as_deref(), Some("select"));
+    assert_eq!(decoded.dispatch_count, Some(0));
+
+    fault.detail = serde_json::to_string(&[&long]).unwrap();
+    stop(&mut r, &fault, false);
+    assert!(r.encode().is_ok() && r.options.is_none());
+
+    r.dispatch_count = Some(1);
+    r.ack = Some(true);
+    r.chosen = Some(long.clone());
+    stop(&mut r, &Fault::refuse("effect_unproved"), false);
+    let bytes = r.encode().unwrap();
+    assert!(bytes.len() <= 1024);
+    let chosen = Receipt::decode(&bytes).unwrap().chosen.unwrap();
+    assert!(!chosen.is_empty() && chosen.len() < long.len() && long.starts_with(&chosen));
 }
 
 fn reserve(r: &Receipt) -> Result<()> {
@@ -759,35 +856,6 @@ fn reserve(r: &Receipt) -> Result<()> {
         serde_json::to_vec(&bound)?.len() <= run_protocol::MAX_RECEIPT_BYTES,
         "receipt_too_large",
     )
-}
-
-/// The inputs a Run may send to a screen that nobody has looked at yet: focus
-/// a text field, type into it or use an editing key, each read back. Every
-/// other input is a press. It can send, pay, delete or overwrite, so it is only
-/// sent as the first step. A form can take Enter as its submit, even in a text
-/// area, and a letter can be a shortcut where no named field receives it.
-fn edits_text(step: &Step) -> bool {
-    match (&step.action, &step.expect) {
-        (Command::Click {}, Some(Expect::State {} | Expect::Inferred {}))
-        | (Command::Type { .. }, Some(Expect::Value {} | Expect::Inferred {})) => true,
-        (Command::Key { keysym }, Some(Expect::State {} | Expect::Inferred {})) => {
-            browser_edit_key(keysym)
-        }
-        _ => false,
-    }
-}
-
-/// Whether the live target is a text field. A drop-down or slider is not: a
-/// page can submit when its value changes.
-fn holds_text(b: &Binding, id: &str) -> bool {
-    match &b.owned_browser {
-        Some(browser) => browser
-            .publication
-            .as_ref()
-            .and_then(|at| at.field(id).ok())
-            .is_some_and(|field| field.text_receiver().is_some()),
-        None => matches!(Subject::from_binding(b, id), Ok(Subject::Editor(_))),
-    }
 }
 
 enum Ready<'s> {
@@ -878,19 +946,15 @@ impl GuiExecutor<'_, '_> {
         Ok(())
     }
 
-    /// `later` marks a step behind the first one, which may not be a press.
     fn prepare<'s>(
         &mut self,
         step: &'s Step,
         proposal: Option<&str>,
         window: &StepWindow<'_>,
-        later: bool,
     ) -> Result<Ready<'s>> {
         if let Some(error) = self.stop.take() {
             return Err(error);
         }
-        let later = later && !step.is_read() && !matches!(step.action, Command::Scroll { .. });
-        let inferred_region = matches!(step.expect, Some(Expect::InferredRegion { .. }));
         if let Some(Expect::InferredRegion { r#box: area }) = step.expect {
             let previous = self
                 .slots
@@ -910,7 +974,11 @@ impl GuiExecutor<'_, '_> {
                 "look_first",
             )?;
         }
-        require(!later || inferred_region || edits_text(step), "look_first")?;
+        let semantic = matches!(step.action, Command::Click {} | Command::Key { .. })
+            && !matches!(
+                step.expect,
+                Some(Expect::Region { .. } | Expect::InferredRegion { .. })
+            );
         let run = &mut self.grounding;
         if let Some(Expect::Region { r#box: area } | Expect::InferredRegion { r#box: area }) =
             step.expect
@@ -924,7 +992,18 @@ impl GuiExecutor<'_, '_> {
                 .and_then(|v| v.publication.as_ref())
                 .and_then(|p| run.binding.raster_history.train(p, rect(area).ok()?))
                 .map(Box::new);
+            // The first guard takes its own capture. It inherits the age of the
+            // issued view only when the two pictures agree.
+            let look = run.binding.dead.look.and_then(|at| {
+                let (frame, ..) = run.binding.visual.as_ref()?.publication.as_ref()?;
+                Some((at, frame.sha256.clone()))
+            });
             let guard = run.visual(step, window)?;
+            if let Some((at, digest)) = look
+                && run.frame()?.sha256 == digest
+            {
+                run.binding.dead.look = Some(at);
+            }
             let frame = run.frame()?;
             let visual = run
                 .binding
@@ -955,11 +1034,32 @@ impl GuiExecutor<'_, '_> {
             // before the live guards so caret paint cannot change the reason.
             require(
                 self.route != Route::Atspi
-                    || !matches!(&step.action, Command::Type { text } if text.contains('\n')),
+                    || !matches!(&step.action, Command::Type { text, .. } if text.contains('\n')),
                 "multiline_text_use_one_key_visible_per_call",
             )?;
             let guard = run.semantic(step, window)?;
-            require(!later || holds_text(run.binding, guard.id()), "look_first")?;
+            if semantic
+                && let Some(Locator::Relation {
+                    relation:
+                        run_protocol::Relation::Child {
+                            anchor: run_protocol::Anchor::Step(slot),
+                            ..
+                        },
+                }) = &step.target
+                && run.binding.owned_browser.is_some()
+            {
+                let opener = self
+                    .slots
+                    .get(usize::from(*slot))
+                    .ok_or_else(|| Fault::refuse("invalid_anchor"))?;
+                require(
+                    matches!(
+                        self.journal.plan().steps[usize::from(*opener)].action,
+                        Command::Click {}
+                    ),
+                    "look_first",
+                )?;
+            }
             Ok(Ready::Semantic(Box::new(guard)))
         }
     }
@@ -999,9 +1099,6 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                 .any(|p| matches!(text_target(p), Some(Locator::Id { id: later }) if later == id)),
             _ => false,
         };
-        let later = index > 0;
-        #[cfg(test)]
-        let later = later && !self.presses;
         let mut replacement = None;
         let mut raster = None;
         let mut handover = None;
@@ -1016,7 +1113,7 @@ impl StepExecutor for GuiExecutor<'_, '_> {
         let ready = with_child_deadline(window.deadline(), || match local.as_ref() {
             Ok(mapped) => {
                 let step = mapped.as_ref().unwrap_or(step);
-                self.prepare(step, proposal.as_deref(), window, later)
+                self.prepare(step, proposal.as_deref(), window)
             }
             Err(error) => Err(error.clone()),
         });
@@ -1051,6 +1148,7 @@ impl StepExecutor for GuiExecutor<'_, '_> {
         let (epoch, seq) = (run.binding.control, run.binding.sequence);
         trace.frame_id = run.binding.grant.as_ref().map(|g| g.0.clone());
         let review = self.review;
+        run.binding.run_step = true;
         let committed = self
             .journal
             .step(index, proposal.as_deref(), epoch, seq, |_, r| {
@@ -1099,14 +1197,18 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                         replacement = value;
                         r.custody = Custody::Released;
                         (r.status, r.reason) = if r.delivered() {
-                            let reason = if r.reason == "caret_unchanged" {
-                                "caret_unchanged"
+                            let reason = if observed_key(r) {
+                                &r.reason
                             } else if wait_only && step.wait_until.is_none() {
                                 "wait_only"
                             } else {
                                 "effect_unproved"
                             };
                             (Unproved, reason.into())
+                        } else if r.stability_policy.as_deref() == Some("screen_answered") {
+                            (Settled, "screen_answered".into())
+                        } else if navigated && r.chosen.is_some() {
+                            (Settled, "document_changed".into())
                         } else if step.is_read() {
                             (Passed, "verified".into())
                         } else if matches!(step.expect, Some(Expect::Inferred {}))
@@ -1118,6 +1220,7 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                         } else {
                             (Settled, "verified".into())
                         };
+                        fit_select_receipt(r);
                     }
                     Err(fault) => {
                         stop(
@@ -1145,6 +1248,7 @@ impl StepExecutor for GuiExecutor<'_, '_> {
                 }
                 Ok(())
             });
+        run.binding.run_step = false;
         if committed.is_err()
             && let Some(review) = review
         {
@@ -1915,7 +2019,7 @@ impl<'a> GuiExecutor<'a, '_> {
         }
         let proposal = token()?;
         let ready = with_child_deadline(window.deadline(), || {
-            self.prepare(step, Some(&proposal), window, false)
+            self.prepare(step, Some(&proposal), window)
         });
         let Ok(Ready::Visual(guard, p, _)) = ready else {
             // Nothing was journaled or sent. Stale grounding is not a stop.
@@ -2175,7 +2279,7 @@ impl<'a> GuiExecutor<'a, '_> {
         }
         let proposal = token()?;
         let ready = with_child_deadline(window.deadline(), || {
-            self.prepare(step, Some(&proposal), window, false)
+            self.prepare(step, Some(&proposal), window)
         });
         let Ok(Ready::Visual(guard, p, _)) = ready else {
             window.check()?;
@@ -2403,7 +2507,7 @@ impl<'a> GuiExecutor<'a, '_> {
         }
         self.lab()?.stale = false;
         let ready = with_child_deadline(window.deadline(), || {
-            self.prepare(step, Some(&proposal), window, false)
+            self.prepare(step, Some(&proposal), window)
         });
         let (guard, p) = match ready {
             Ok(Ready::Visual(guard, p, _)) => (guard, p),
@@ -2875,7 +2979,7 @@ fn visual_proposal(
             action["hold"] = json!(hold);
             ("hold", true)
         }
-        Command::Type { text } => {
+        Command::Type { text, .. } => {
             action["text"] = json!(text);
             ("type_visible", false)
         }
@@ -3054,6 +3158,10 @@ impl Attempt<'_, '_> {
                     {
                         trace.ack_ns = record["dispatch_end_mono_ns"].as_u64();
                         r.ack = Some(true);
+                        if let Some(lines) = ack["typed_lines"].as_u64() {
+                            r.chosen = Some(lines.to_string());
+                            r.native_outcome = Some("delivered".into());
+                        }
                     } else {
                         run.binding.uncertain = true;
                         return Err(Fault::refuse("delivery_uncertain"));
@@ -3080,7 +3188,15 @@ impl Attempt<'_, '_> {
                 let proved_ns = record["settle_end_mono_ns"]
                     .as_u64()
                     .ok_or_else(|| Fault::refuse("unjoined_effect"))?;
-                r.stability_policy = Some("full-region".into());
+                let screen = effect["kind"] == "screen_answered";
+                r.stability_policy = Some(
+                    if screen {
+                        "screen_answered"
+                    } else {
+                        "full-region"
+                    }
+                    .into(),
+                );
                 r.stability_ms = Some(joined_stability_ms(proved_ns));
                 trace.visible_sha256 = effect["recapture_region_sha256"]
                     .as_str()
@@ -3145,8 +3261,15 @@ impl Attempt<'_, '_> {
                             })?;
                         (proof, Some(Feedback::Stable(local)))
                     }
-                    (Some(Feedback::Dialog(dialog)), Ok(proof)) => {
-                        require(step.wait_until.is_none(), "js_dialog_open")?;
+                    (Some(Feedback::BrowserSuccessor(dialog)), Ok(proof)) => {
+                        require(
+                            step.wait_until.is_none(),
+                            if proof["kind"] == "modal_opened" {
+                                "js_dialog_open"
+                            } else {
+                                "rotated_document"
+                            },
+                        )?;
                         dialog_frame = Some(dialog.recapture(
                             run.binding,
                             window,
@@ -3161,7 +3284,11 @@ impl Attempt<'_, '_> {
                     }
                     (local, Ok(proof)) => (proof, local),
                 };
-                if !step.is_read() && proof["caret_unchanged"] != true {
+                if proof["caret_unchanged"] == true {
+                    r.reason = "caret_unchanged".into();
+                } else if proof["kind"] == "field_emptied" {
+                    r.reason = "field_emptied".into();
+                } else if !step.is_read() {
                     let stability = match local {
                         Some(Feedback::Stable(local)) => {
                             local.join(run.binding, window)?;
@@ -3215,12 +3342,16 @@ impl Attempt<'_, '_> {
                     && trace.frame_id.as_deref() != Some(&frame.frame_id),
                 "unjoined_effect",
             )?;
-            if proof["caret_unchanged"] == true {
-                require(step.wait_until.is_none(), "effect_unproved")?;
+            if observed_key(r) {
+                if let Some(predicate) = &step.wait_until {
+                    require(r.reason == "field_emptied", "effect_unproved")?;
+                    let selected =
+                        predicate_target(step, predicate, subject.as_ref(), self.subjects)?;
+                    wait(b, predicate, selected, self.owner, window, false)?;
+                }
                 r.native_outcome = Some("delivered".into());
-                // The freshly joined field and focus are the continuation condition.
+                // Only the local observation is verified. Neither key proves an effect.
                 r.wait_outcome = Some("verified".into());
-                r.reason = "caret_unchanged".into();
                 return Ok(None);
             }
             if b.owned_browser.is_some() && matches!(step.action, Command::Click {}) {
@@ -3651,7 +3782,7 @@ impl Subject {
             Self::Field {
                 frame, id, value, ..
             },
-            Command::Type { text },
+            Command::Type { text, .. },
         ) = (self, &step.action)
         else {
             return Ok(());
@@ -3792,9 +3923,6 @@ thread_local! {
     // The H0 lane's decisions and tracker audit for the latest fresh run
     // on this thread that opted in.
     pub(super) static H0_REPORT: RefCell<Option<Value>> = const { RefCell::new(None) };
-    // One-shot for the next run on this thread: later steps may be presses. The
-    // Lab drives its lanes, guards, journal and skills with plans of several.
-    pub(super) static LATER_PRESSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Named cuts of the lane, for the Lab to interrupt: "intent" after both
     // intents and before any motion, "terminal" before an ordinal's own
     // terminal and "publish" between it and the public record. H2 adds
@@ -4458,7 +4586,7 @@ enum Feedback {
     Navigation(Box<Navigation>),
     JoinedSince(u64),
     Readback,
-    Dialog(Box<DialogEffect>),
+    BrowserSuccessor(Box<BrowserSuccessor>),
     /// Acknowledged input that the caller asked for without proof.
     Delivered,
 }
@@ -4698,9 +4826,10 @@ impl Delivery<'_, '_> {
             Command::Click {} => BrowserInput::Click {
                 target: id.to_owned(),
             },
-            Command::Type { text } => BrowserInput::Type {
+            Command::Type { text, replace } => BrowserInput::Type {
                 target: id.to_owned(),
                 text: text.clone(),
+                replace: *replace,
             },
             Command::Key { keysym } => BrowserInput::Key {
                 target: id.to_owned(),
@@ -4759,13 +4888,13 @@ impl Delivery<'_, '_> {
             "unsupported_capability",
         )?;
         let click = matches!(input, BrowserInput::Click { .. });
-        require(
-            !click || !at.popups.iter().any(|&p| x11::covers(p, field.center())),
-            "stale_browser_target",
-        )?;
         let issued = RunField {
             document: &at.document,
             field,
+            fields: at
+                .fields
+                .as_deref()
+                .ok_or_else(|| Fault::refuse("stale_browser_target"))?,
             frame_id: &frame,
             sequence: b.sequence,
         };
@@ -4795,7 +4924,9 @@ impl Delivery<'_, '_> {
             other => other?,
         };
         require(attempted, "unjoined_effect")?;
-        self.trace.acknowledged(self.r);
+        self.trace.acknowledged(self.r, self.window);
+        self.r.popup_closed = effect["popup_closed"].as_str().map(str::to_owned);
+        self.r.value = effect["value"].as_str().map(str::to_owned);
         let refreshed = b.refresh();
         let kept = (b.geometry, b.control) == epoch;
         // The input spends its epoch. The events of its window have their own.
@@ -4859,7 +4990,7 @@ impl Delivery<'_, '_> {
             self.r.dispatch_count = None;
             return Err(Fault::refuse("delivery_uncertain"));
         }
-        self.trace.acknowledged(self.r);
+        self.trace.acknowledged(self.r, self.window);
         // The delivery window may have closed since the ACK. That stops the plan, not the session.
         self.window.check()?;
         Ok(baseline)
@@ -4934,13 +5065,20 @@ impl Delivery<'_, '_> {
             let area = self.b.framed(area)?;
             let target = ProgramTarget::Editable(&before);
             let gesture = match &step.action {
-                Command::Type { text }
+                Command::Type { text, .. }
                     if before.insertable() && crate::action::valid_text(text, false) =>
                 {
                     Gesture::VisualText(text.clone())
                 }
                 Command::Key { keysym } => {
                     let keys = key(keysym)?;
+                    if run_shortcut(&keys) {
+                        // Program file readback belongs to the single proposal path.
+                        // An ACK on this lane can establish delivery alone.
+                        self.send_program(step, &Gesture::Chord(keys), target, area)?;
+                        self.r.native_outcome = Some("delivered".into());
+                        return Err(Fault::refuse("effect_unproved"));
+                    }
                     require(
                         crate::action::caret_chord(&keys, false)
                             || RasterEditable::has_key_readback(target, &keys),
@@ -5111,13 +5249,13 @@ struct Navigation {
     readback: BrowserRasterReadback,
 }
 
-struct DialogEffect {
+struct BrowserSuccessor {
     session: String,
     host: String,
     document: String,
 }
 
-impl DialogEffect {
+impl BrowserSuccessor {
     fn recapture(
         self,
         b: &mut Binding,
@@ -5139,16 +5277,20 @@ impl DialogEffect {
             .as_ref()
             .filter(|at| Some(&at.frame) == held.as_ref() && at.document_id == self.document)
             .ok_or_else(|| Fault::refuse("rotated_document"))?;
-        owned_cdp_deadline(&mut browser.port)?;
-        require(
-            at.dialog.is_some()
-                && browser
-                    .port
-                    .check_owned_dialog((&browser.profile, &b.x, &b.w), &at.document)?
-                    == at.dialog
-                && browser.port.dialog_opened(&at.document)? == *effect,
-            "unjoined_effect",
-        )?;
+        if effect["kind"] == "modal_opened" {
+            owned_cdp_deadline(&mut browser.port)?;
+            require(
+                at.dialog.is_some()
+                    && browser
+                        .port
+                        .check_owned_dialog((&browser.profile, &b.x, &b.w), &at.document)?
+                        == at.dialog
+                    && browser.port.dialog_opened(&at.document)? == *effect,
+                "unjoined_effect",
+            )?;
+        } else {
+            require(at.dialog.is_none(), "unjoined_effect")?;
+        }
         window.check()?;
         Ok(frame)
     }
@@ -5265,6 +5407,17 @@ impl Delivery<'_, '_> {
         // A form step requires a postcondition on the same receiver. A handled
         // submit proves state only with the native trusted submit witness.
         let select = field.row.get("select").is_some();
+        let select_type = select
+            && matches!(input, BrowserInput::Type { .. })
+            && matches!(step.expect, Some(Expect::Value {} | Expect::Inferred {}));
+        let select_key = select
+            && matches!(&input, BrowserInput::Key { keysym, .. } if crate::cdp::select_menu_key(keysym));
+        let menu = if select_key && !at.popups.is_empty() {
+            owned_cdp_deadline(&mut browser.port)?;
+            browser.port.select_open(&at.document, field)?
+        } else {
+            false
+        };
         let same_target = matches!(&step.wait_until,Some(Predicate::Node{target:Locator::Id{id},..}) if matches!(&step.target,Some(Locator::Id{id:t}) if t==id));
         let form = same_target
             && matches!(step.expect, Some(Expect::State {} | Expect::Inferred {}))
@@ -5307,11 +5460,23 @@ impl Delivery<'_, '_> {
                 }
                 _ => false,
             };
-        let mut inferred = matches!(step.expect, Some(Expect::Inferred {}));
+        let keys = match &input {
+            BrowserInput::Key { keysym, .. } => Some(key(keysym)?),
+            _ => None,
+        };
+        let shortcut = keys.as_deref().is_some_and(run_shortcut);
+        let rich_enter = field.rich_editor() && matches!(keys.as_deref(), Some([0xff0d]));
+        let mut inferred = matches!(step.expect, Some(Expect::Inferred {}))
+            || matches!(step.expect, Some(Expect::State {}))
+                && field.script_activation()
+                && (field.popup_parent().is_some() || field.discloses());
         require(
             browser_actions(browser.click, browser.type_text, browser.key, field)
                 .contains(&input.kind())
-                && (!select || form || inferred && matches!(input, BrowserInput::Key { .. })),
+                && (!select
+                    || select_type
+                    || form
+                    || inferred && matches!(input, BrowserInput::Key { .. })),
             "unsupported_capability",
         )?;
         let navigation = browser_input_cap(&input, Some(field)) == Input::Navigation.room();
@@ -5320,6 +5485,7 @@ impl Delivery<'_, '_> {
         let click = matches!(input, BrowserInput::Click { .. });
         let rich = field.rich_editor()
             && (click
+                || rich_enter
                 || matches!(&input, BrowserInput::Type { .. })
                 || matches!(&input, BrowserInput::Key { keysym, .. } if field.edit_key(keysym)));
         let backend = field.backend();
@@ -5338,7 +5504,8 @@ impl Delivery<'_, '_> {
         require(supported || can_infer, "unsupported_expectation")?;
         inferred |= !supported;
         let inferred_document = inferred && document;
-        let mut fallback = inferred && !inferred_document && !form;
+        let mut fallback =
+            rich_enter || inferred && !inferred_document && !form && !select_type && !menu;
         let activation = click && !select && !field.editable();
         let document_click = document && browser_document_click(step);
         let mut kind = if document_click {
@@ -5385,7 +5552,7 @@ impl Delivery<'_, '_> {
         } else {
             None
         };
-        let readback = if form || requested || fallback {
+        let readback = if select_type || menu || form || requested || fallback || shortcut {
             None
         } else if script_state {
             owned_cdp_deadline(&mut browser.port)?;
@@ -5399,16 +5566,15 @@ impl Delivery<'_, '_> {
                 Err(error) => return Err(error),
             }
         } else {
-            let gesture = match &input {
-                BrowserInput::Key { keysym, .. } => {
-                    let keys = key(keysym)?;
+            let gesture = match keys {
+                Some(keys) => {
                     require(
                         !matches!(keys.as_slice(), [0xffe3, 0x63 | 0x76]),
                         "unsupported_capability",
                     )?;
                     Gesture::Chord(keys)
                 }
-                BrowserInput::Click { .. } => {
+                None if click => {
                     let [x, y] = field.center();
                     Gesture::Click(
                         u16::try_from(x).map_err(Fault::runtime)?,
@@ -5442,7 +5608,11 @@ impl Delivery<'_, '_> {
             readback
         };
         let control_bounds = field.bounds();
-        let cold = capture(b, area)?;
+        let cold = if menu || select_type {
+            Vec::new()
+        } else {
+            capture(b, area)?
+        };
         let mut pressed = Vec::new();
         let delivery = requested || fallback && click && !rich;
         let downgrade = inferred_document && !form && matches!(kind, Input::Navigation);
@@ -5464,6 +5634,7 @@ impl Delivery<'_, '_> {
             inferred,
         };
         self.trace.input_ns = Some(mono_ns());
+        let _proof = crate::cdp::DocumentProof::watch(press.window.control.clone());
         let result = b.browser_input_checked(&id, input, Some(press));
         if b.uncertain {
             self.r.dispatch_count = None;
@@ -5478,24 +5649,66 @@ impl Delivery<'_, '_> {
             b.uncertain = true;
             return Err(Fault::refuse("delivery_uncertain"));
         }
-        self.trace.acknowledged(self.r);
-        if document_click {
+        self.trace.acknowledged(self.r, self.window);
+        let delivered_key = shortcut || rich_enter && ack["effect"]["kind"] == "unproved";
+        if document_click || delivered_key {
             self.r.native_outcome = Some("delivered".into());
         }
         #[cfg(test)]
         if let Some(interpose) = AFTER_BROWSER_TRANSITION_ACK.take() {
             interpose();
         }
-        self.window.check()?;
         let mut effect = ack["effect"].clone();
+        self.r.chosen = effect["chosen"].as_str().map(str::to_owned);
+        self.r.popup_closed = effect["popup_closed"].as_str().map(str::to_owned);
+        self.r.value = effect["value"].as_str().map(str::to_owned);
+        self.window.check()?;
+        if select_type && effect["kind"] == "document_changed" {
+            let after = effect["after_document_id"]
+                .as_str()
+                .filter(|id| *id != before_doc)
+                .ok_or_else(|| Fault::refuse("unjoined_effect"))?;
+            require(
+                effect["before_document_id"] == before_doc,
+                "unjoined_effect",
+            )?;
+            let successor = BrowserSuccessor {
+                session,
+                host,
+                document: after.to_owned(),
+            };
+            return Ok((effect, Feedback::BrowserSuccessor(Box::new(successor))));
+        }
+        if select_type && effect["kind"] == "select_value"
+            || menu
+                && matches!(
+                    effect["kind"].as_str(),
+                    Some("select_menu_key" | "select_menu_closed")
+                )
+        {
+            return Ok((effect, Feedback::Readback));
+        }
+        if delivered_key {
+            if rich_enter
+                && effect["field"] == "emptied"
+                && effect["echoed"] == true
+                && effect["reresolved"] != true
+            {
+                return Ok((
+                    json!({"kind":"field_emptied","backend":backend}),
+                    Feedback::Delivered,
+                ));
+            }
+            return Err(Fault::refuse("effect_unproved"));
+        }
         if inferred && activation && effect["kind"] == "modal_opened" {
             self.r.native_outcome = Some("delivered".into());
-            let dialog = DialogEffect {
+            let dialog = BrowserSuccessor {
                 session,
                 host,
                 document: before_doc,
             };
-            return Ok((effect, Feedback::Dialog(Box::new(dialog))));
+            return Ok((effect, Feedback::BrowserSuccessor(Box::new(dialog))));
         }
         if fallback {
             if activation && !document && effect["kind"] == "dom_changed" {
@@ -5561,27 +5774,22 @@ impl Delivery<'_, '_> {
             )
             && let Some(proof) = &readback
         {
-            let browser = b.owned_browser.as_mut().expect("owned browser transition");
-            owned_cdp_deadline(&mut browser.port)?;
-            if browser.port.input_awaited() {
+            let check = || self.window.check();
+            let waited = (|| {
+                let browser = b.owned_browser.as_mut().expect("owned browser transition");
+                owned_cdp_deadline(&mut browser.port)?;
+                if !browser.port.input_awaited() {
+                    return Ok(());
+                }
                 let mut previous = None;
                 loop {
-                    self.window.check()?;
+                    check()?;
+                    b.serve_view(self.window.deadline());
+                    let browser = b.owned_browser.as_mut().expect("owned browser transition");
                     owned_cdp_deadline(&mut browser.port)?;
                     let surface = (&browser.profile, b.x.as_ref(), &b.w);
                     require(!browser.port.click_downloads(), "download_started")?;
-                    let after = match browser.port.owned_document(surface.0, surface.1, surface.2) {
-                        Ok(after) => Some(after),
-                        Err(error)
-                            if matches!(
-                                error.code.as_str(),
-                                "rotated_document" | "foreign_or_failed_reply"
-                            ) =>
-                        {
-                            None
-                        }
-                        Err(error) => return Err(error),
-                    };
+                    let after = browser.port.pending_document(surface)?;
                     require(!browser.port.click_downloads(), "download_started")?;
                     if let Some(after) = after
                         && browser.port.prove_raster_readback(surface, &after, proof)?
@@ -5589,7 +5797,7 @@ impl Delivery<'_, '_> {
                         if previous.as_ref() == Some(&after) {
                             effect = json!({"kind":"document_changed","before_document_id":before_doc,
                                             "after_document_id":browser.document_id(&after)?});
-                            break;
+                            return Ok(());
                         }
                         previous = Some(after);
                     } else {
@@ -5600,7 +5808,9 @@ impl Delivery<'_, '_> {
                         "unsettled_browser_input",
                     )?;
                 }
-            }
+            })();
+            // A stop during any proof read takes precedence over its transport result.
+            check().and(waited)?;
         }
         if effect["kind"] == "unproved" {
             return Err(Fault::refuse(
